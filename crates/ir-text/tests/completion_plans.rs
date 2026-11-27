@@ -816,3 +816,197 @@ fn a_guarded_even_loop_is_computed_in_place_by_a_local_split() {
         assert_eq!((outputs[&key(&p, "x")], outputs[&key(&p, "y")]), (c, !c));
     }
 }
+
+#[test]
+fn a_two_hop_fact_is_never_a_split_candidate() {
+    // f2 :- f1 with f1 a fact: f2 is known true on every path, so the stuck loop
+    // splits on the input i only.
+    let p = loaded(
+        "input i();relation f1();f1();relation f2();f2():-f1();relation x();relation y();\
+         x():-f2(),i(),!y();y():-f2(),i(),!x();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["x"], &Options::default());
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let Problem::Unresolved { path, .. } = &**problem else {
+        panic!("{result:?}")
+    };
+    assert_eq!(path, &vec![(key(&p, "i"), true)], "{result:?}");
+}
+
+#[test]
+fn a_rule_dead_through_a_path_known_value_stays_out_of_the_checker_scope() {
+    // The a_pinned_atom_.. repro with d's second rule dead on g = false only
+    // through k2 :- k1, k1 :- !g (known true there, never pinned). The driver
+    // treats d as pure and pins it; unless the checker also drops that rule,
+    // `bad` returns to the reachability question and hides the failure.
+    let p = loaded(
+        "input g();input raw();input k1();input k2();relation h();h():-!g();\
+         relation bad();bad():-raw(),!bad();\
+         relation n1();n1():-!g();relation n2();n2():-n1();\
+         relation d();d():-!g(),raw();d():-!n2(),bad();\
+         relation w1();w1():-g(),!w1(),k1();w1():-g(),!w1(),!k1();w1():-g(),!w1(),k2();w1():-g(),!w1(),!k2();\
+         relation c1();relation c2();relation c3();\
+         c1():-!d(),k1(),!c2();c1():-!d(),k2(),!c2();\
+         c2():-!d(),!k1(),!k2(),!c3();c2():-!d(),k1(),k2(),!c3();\
+         c3():-!d(),!k1(),!c1();c3():-!d(),!k2(),!c1();\
+         relation out();out():-w1();out():-!d(),c1();out():-d();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["out"], &Options::default());
+    let failure = |p: &Problem| matches!(p, Problem::MeaningFailure { .. });
+    match &result {
+        Build::Problem(p) => assert!(
+            failure(p)
+                || matches!(&**p, Problem::Paths { problems, .. } if problems.iter().any(failure)),
+            "{result:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_grouped_input_under_a_pure_selector_is_a_split_candidate() {
+    // The format is chosen by an at-most-one tag input, read only through the
+    // pure selector sel(F); each format admits itself through a positive loop
+    // (fr -> acc -> sat -> th -> fr) that only H settles once the format is
+    // fixed. Splitting on a tag (siblings false, their selectors folded false)
+    // beats splitting on a selector or a value, and the plan is exact: accept
+    // iff one tag is set and its value holds, with fr true for that format only.
+    let p = loaded(
+        "sort F;const f0,f1,f2:F;relation fmt(f:F);fmt(f0);fmt(f1);fmt(f2);\
+         input tag(f:F) within fmt;input val(f:F) within fmt;\
+         assumption one:at_most_one(tag,group_by:());\
+         relation sel(f:F);sel(F):-tag(F);\
+         relation eng();relation fr(f:F);relation th(f:F);relation acc(f:F);relation sat(f:F);\
+         th(F):-eng(),sel(F),sat(F);sat(F):-val(F),acc(F);acc(F):-fr(F);fr(F):-th(F);eng():-fr(F);\
+         relation recognized();recognized():-fr(F);\
+         verification checks{semantics:completion;hypothesis:recognized;decisions:[fr];assumptions:[one];obligations:[];}",
+    );
+    let of = |relation: &str, f: &str| {
+        let r = p
+            .corpus
+            .relations()
+            .find(|r| r.name == relation)
+            .unwrap()
+            .id;
+        let c = p.corpus.constants().find(|c| c.name == f).unwrap().id;
+        GroundAtom::new(r, [c])
+    };
+    let keyed = |a: GroundAtom| AtomKey::from_atom(&p.keys, &a).unwrap();
+    let formats = ["f0", "f1", "f2"];
+    let plan_with = |options: &Options| {
+        Planner::prepare(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            &Limits::default(),
+            Default::default(),
+        )
+        .unwrap()
+        .build(
+            &formats.map(|f| Output {
+                atom: of("fr", f),
+                priority: 0,
+            }),
+            options,
+        )
+        .unwrap()
+    };
+    // With a window of two candidates the pre-score decides: a tag reaches its
+    // siblings' rules through the W group, so it ranks above the selectors.
+    let narrow = plan_with(&Options {
+        max_split_candidates: 2,
+        ..Options::default()
+    });
+    let Build::Ready(narrow) = &narrow else {
+        panic!("{narrow:?}")
+    };
+    let Next::Split { on, .. } = &narrow.root().next else {
+        panic!("{narrow:?}")
+    };
+    assert_eq!(on.relation, keyed(of("tag", "f0")).relation, "{narrow:?}");
+    let result = Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Limits::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .build(
+        &formats.map(|f| Output {
+            atom: of("fr", f),
+            priority: 0,
+        }),
+        &Options::default(),
+    )
+    .unwrap();
+    let Build::Ready(plan) = &result else {
+        panic!("{result:?}")
+    };
+    let Next::Split { on, .. } = &plan.root().next else {
+        panic!("{plan:?}")
+    };
+    assert_eq!(on.relation, keyed(of("tag", "f0")).relation, "{plan:?}");
+    for chosen in [None, Some("f0"), Some("f1"), Some("f2")] {
+        for vals in 0..8 {
+            let val = |f: &str| vals & (1 << formats.iter().position(|g| *g == f).unwrap()) != 0;
+            let observed: BTreeMap<_, _> = formats
+                .iter()
+                .flat_map(|f| {
+                    [
+                        (keyed(of("tag", f)), chosen == Some(*f)),
+                        (keyed(of("val", f)), val(f)),
+                    ]
+                })
+                .collect();
+            let e = plan
+                .execute_permitted(&observed, Order::Semantic, 10_000)
+                .unwrap();
+            match (chosen.filter(|c| val(c)), e.outcome) {
+                (None, Outcome::Rejected) => {}
+                (Some(c), Outcome::Accepted { outputs }) => {
+                    for f in formats {
+                        assert_eq!(outputs[&keyed(of("fr", f))], f == c);
+                    }
+                }
+                (c, o) => panic!("{chosen:?} {vals}: {c:?} {o:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_value_folded_during_a_round_resimplifies_its_readers() {
+    // f1 is a fact: out's first rule is dead once f1 is known, so out := i.
+    // The round's queue simplified out before f1 was folded and still waits on
+    // the unsettled c1; with no split candidates at all, only another round
+    // computes out.
+    let p = loaded(
+        "input i();relation f1();f1();relation c1();relation c2();c1():-!c2();c2():-!c1();\
+         relation out();out():-!f1(),c1();out():-i();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let options = Options {
+        max_split_candidates: 0,
+        ..Options::default()
+    };
+    let result = build(&p, &["out"], &options);
+    let Build::Ready(plan) = &result else {
+        panic!("{result:?}")
+    };
+    for i in [false, true] {
+        let e = plan
+            .execute_permitted(&BTreeMap::from([(key(&p, "i"), i)]), Order::Semantic, 1000)
+            .unwrap();
+        let Outcome::Accepted { outputs } = e.outcome else {
+            panic!("{e:?}")
+        };
+        assert_eq!(outputs[&key(&p, "out")], i);
+    }
+}

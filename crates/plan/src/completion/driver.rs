@@ -97,7 +97,13 @@ impl Queue {
 }
 #[derive(Debug, Clone)]
 pub(super) struct State {
+    /// The runtime path: split pins and their W group consequences.
     pins: Vec<Option<bool>>,
+    /// Values of pure atoms that follow structurally from the pins (facts,
+    /// satisfied or dead rules), folded like pins on this path but not sent to
+    /// the checker except as witnesses (`runtime`). Only pins and pure atoms
+    /// feed it, never substituted constants.
+    known: Vec<Option<bool>>,
     available: Bits,
     /// Classification constants substituted on this path. At the leaf, exactly
     /// this set is either shown implied or checked at runtime; their bodies are
@@ -109,6 +115,8 @@ pub(super) struct State {
     pure: Bits,
     /// Plan splits on this path (group-propagated pins do not count).
     depth: usize,
+    /// Number of path-known values recorded so far (only grows).
+    folded: usize,
 }
 /// What the planner hands the driver, in key terms.
 pub(super) struct Inputs<'e, 'o, 'w> {
@@ -143,6 +151,13 @@ pub(super) struct Driver<'e, 'o, 'w> {
     outputs: Vec<A>,
     output_atoms: BTreeSet<GroundAtom>,
     groups: Vec<(bool, Vec<A>)>,
+    /// The W groups each atom belongs to.
+    group_of: Vec<Vec<usize>>,
+    /// Heads of rules reading each atom.
+    readers: Vec<Vec<A>>,
+    /// The checker's base scopes: C(H), and the output cones with C(H).
+    class_base: Bits,
+    output_base: Bits,
     options: &'o Options,
     pub work: Work<'w>,
     pub nodes: usize,
@@ -202,6 +217,34 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         for k in &i.inputs {
             input[of_key[k]] = true;
         }
+        let mut readers = vec![BTreeSet::new(); keys.len()];
+        for (head, rs) in &i.rules {
+            for r in rs {
+                for (a, _) in &r.body {
+                    readers[of_key[a]].insert(of_key[head]);
+                }
+            }
+        }
+        let groups: Vec<(bool, Vec<A>)> = i
+            .groups
+            .iter()
+            .map(|(exact, ms)| (*exact, ms.iter().map(|m| of_key[m]).collect()))
+            .collect();
+        let mut group_of = vec![vec![]; keys.len()];
+        for (g, (_, ms)) in groups.iter().enumerate() {
+            for m in ms {
+                group_of[*m].push(g);
+            }
+        }
+        let bits = |ks: &BTreeSet<AtomKey>| {
+            let mut b = Bits::new(keys.len());
+            for k in ks {
+                b.set(of_key[k]);
+            }
+            b
+        };
+        let class_base = bits(&i.class_scope);
+        let output_base = bits(&i.output_scope);
         Self {
             engine: i.engine,
             ground,
@@ -216,11 +259,14 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             output_scope: index(&i.output_scope),
             outputs: index(&i.outputs),
             output_atoms: i.output_atoms,
-            groups: i
-                .groups
-                .iter()
-                .map(|(exact, ms)| (*exact, ms.iter().map(|m| of_key[m]).collect()))
+            groups,
+            group_of,
+            readers: readers
+                .into_iter()
+                .map(|r| r.into_iter().collect())
                 .collect(),
+            class_base,
+            output_base,
             options: i.options,
             work: i.work,
             nodes: 0,
@@ -241,10 +287,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         }
         State {
             pins: vec![None; n],
+            known: vec![None; n],
             available,
             substituted: BTreeMap::new(),
             pure: Bits::new(n),
             depth: 0,
+            folded: 0,
         }
     }
     fn key(&self, a: A) -> AtomKey {
@@ -257,12 +305,70 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             .filter_map(|(a, v)| v.map(|v| (self.key(a), v)))
             .collect()
     }
-    fn runtime(&self, s: &State) -> q::RuntimePath {
-        s.pins
+    /// A pinned or path-known value.
+    fn value(s: &State, a: A) -> Option<bool> {
+        s.pins[a].or(s.known[a])
+    }
+    /// The runtime path for a checker question with base scope `base`, plus
+    /// witnesses: the checker extends derived pins outside the base through
+    /// rules the path pins do not falsify, so a rule dead here only through a
+    /// path-known value gets that value as a derived pin (a pure atom, so
+    /// allowed), recursively for the witness. Input-only paths get none.
+    fn runtime(&mut self, s: &State, base: &Bits) -> Result<q::RuntimePath> {
+        let mut path: q::RuntimePath = s
+            .pins
             .iter()
             .enumerate()
             .filter_map(|(a, v)| Some((self.ground[a].clone()?, (*v)?)))
-            .collect()
+            .collect();
+        let mut pending: Vec<A> = (0..s.pins.len())
+            .filter(|a| s.pins[*a].is_some() && !self.input[*a])
+            .collect();
+        let mut witness = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        while let Some(x) = pending.pop() {
+            self.work.tick(1)?;
+            if base.get(x) || self.input[x] || !seen.insert(x) {
+                continue;
+            }
+            self.work
+                .tick(self.rules[x].iter().map(|r| r.body.len() + 1).sum())?;
+            for r in &self.rules[x] {
+                let pinned = |b: A| s.pins[b].or(witness.get(&b).copied());
+                if r.body
+                    .iter()
+                    .any(|(b, p)| pinned(*b).is_some_and(|v| v != *p))
+                {
+                    continue;
+                }
+                if let Some(&(b, _)) = r
+                    .body
+                    .iter()
+                    .find(|(b, p)| s.known[*b].is_some_and(|v| v != *p))
+                {
+                    witness.insert(b, s.known[b].unwrap());
+                    pending.push(b);
+                    continue;
+                }
+                pending.extend(r.body.iter().map(|(b, _)| *b));
+            }
+        }
+        for (b, v) in witness {
+            let g = self.ground[b].clone().ok_or(CheckError::Internal(
+                "a path-known witness has no ground atom",
+            ))?;
+            path.insert(g, v);
+        }
+        Ok(path)
+    }
+    /// The checker's base scope for a question: C(H) for classification (and
+    /// for the empty-output reachability question), else the output cones with
+    /// C(H).
+    fn base(&self, outputs: Option<&BTreeSet<GroundAtom>>) -> Bits {
+        match outputs {
+            Some(o) if !o.is_empty() => self.output_base.clone(),
+            _ => self.class_base.clone(),
+        }
     }
     fn oracle(
         &mut self,
@@ -272,18 +378,19 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     ) -> Result<PathStep> {
         room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
         self.calls += 1;
-        let path = self.runtime(s);
+        let base = self.base(outputs);
+        let path = self.runtime(s, &base)?;
         self.engine.planning_path_step(&path, outputs, hypothesis)
     }
-    /// The rules of `a` on this path: a rule with a literal its pins falsify is
-    /// dead, and literals they satisfy are dropped.
+    /// The rules of `a` on this path: a rule with a literal its pins or
+    /// path-known values falsify is dead, and literals they satisfy are dropped.
     fn simplified(&mut self, a: A, s: &State) -> Result<Vec<IRule>> {
         let mut out = vec![];
         for r in &self.rules[a] {
             self.work.tick(r.body.len() + 1)?;
             if r.body
                 .iter()
-                .any(|(b, p)| s.pins[*b].is_some_and(|v| v != *p))
+                .any(|(b, p)| Self::value(s, *b).is_some_and(|v| v != *p))
             {
                 continue;
             }
@@ -291,13 +398,44 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 body: r
                     .body
                     .iter()
-                    .filter(|(b, _)| s.pins[*b].is_none())
+                    .filter(|(b, _)| Self::value(s, *b).is_none())
                     .copied()
                     .collect(),
                 source: r.source,
             });
         }
         Ok(out)
+    }
+    /// Record a pure atom's path-known value when its rules fold to a constant
+    /// (one satisfied, or none live). True if it became known.
+    fn fold(&mut self, s: &mut State, a: A) -> Result<bool> {
+        if !s.pure.get(a) || Self::value(s, a).is_some() {
+            return Ok(false);
+        }
+        let rs = self.simplified(a, s)?;
+        let v = if rs.is_empty() {
+            Some(false)
+        } else if rs.iter().any(|r| r.body.is_empty()) {
+            Some(true)
+        } else {
+            None
+        };
+        s.known[a] = v;
+        s.folded += usize::from(v.is_some());
+        Ok(v.is_some())
+    }
+    /// Fold forward from changed atoms through their pure readers.
+    fn propagate(&mut self, s: &mut State, mut changed: Vec<A>) -> Result<()> {
+        while let Some(x) = changed.pop() {
+            for i in 0..self.readers[x].len() {
+                let r = self.readers[x][i];
+                self.work.tick(1)?;
+                if self.fold(s, r)? {
+                    changed.push(r);
+                }
+            }
+        }
+        Ok(())
     }
     /// An expression over available values: true if a live rule is
     /// unconditional; none if any live rule reads an unavailable atom.
@@ -450,6 +588,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         // pass (not retried).
         let mut tried = BTreeSet::new();
         loop {
+            let folded = s.folded;
             let mut all: Vec<A> = targets.to_vec();
             if classification {
                 let bodies: Vec<A> = s.substituted.keys().copied().collect();
@@ -529,6 +668,13 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 }
                 self.drain(s, &mut queue, &mut ready, out)?;
             }
+            // A value folded this round may kill rules the round's queue
+            // simplified earlier: another round re-simplifies them (and may
+            // retry local splits on the smaller rules).
+            if s.folded != folded {
+                tried.clear();
+                continue;
+            }
             if !progress {
                 return Ok(stuck);
             }
@@ -578,12 +724,16 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             // Pure: every live rule (not only the expression the plan uses)
             // reads inputs and pure atoms, so the atom's live definition is
             // acyclic on this path down to inputs.
-            if self.reads_pure(rs, s) {
-                s.pure.set(a);
-            }
+            let pure = self.reads_pure(rs, s);
             let sources = rs.iter().map(|r| r.source).collect();
             self.emit(out, a, e, sources)?;
             s.available.set(a);
+            if pure {
+                s.pure.set(a);
+                if self.fold(s, a)? {
+                    self.propagate(s, vec![a])?;
+                }
+            }
             q.release(a, ready);
         }
         Ok(())
@@ -627,6 +777,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     fn pin(&mut self, s: &State, on: A, value: bool) -> Result<State> {
         let mut child = s.clone();
         child.pins[on] = Some(value);
+        let mut pinned = vec![on];
         loop {
             let mut changed = false;
             for (exact, members) in &self.groups {
@@ -635,6 +786,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     for m in members {
                         if child.pins[*m].is_none() {
                             child.pins[*m] = Some(false);
+                            pinned.push(*m);
                             changed = true;
                         }
                     }
@@ -646,28 +798,30 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                         .collect();
                     if open.len() == 1 {
                         child.pins[open[0]] = Some(true);
+                        pinned.push(open[0]);
                         changed = true;
                     }
                 }
             }
             if !changed {
-                return Ok(child);
+                break;
             }
         }
+        // Pure atoms computed on the parent path fold under the new pins.
+        self.propagate(&mut child, pinned)?;
+        Ok(child)
     }
     /// An unpinned input, or a pure computed atom, whose value cuts the stuck
     /// atoms' rules or lets them sequence in at least one arm; the most rules
-    /// killed plus atoms sequenced over both arms, then the first in key order.
+    /// killed plus atoms sequenced over both arms, then the first by pre-score
+    /// (`candidates`).
     fn split_input(&mut self, s: &State, stuck: &[A]) -> Result<Option<A>> {
         if s.depth >= self.options.max_split_depth {
             return Ok(None);
         }
         let (candidates, seen) = self.candidates(s, stuck)?;
         let mut best: Option<(usize, A)> = None;
-        for c in candidates
-            .into_iter()
-            .take(self.options.max_split_candidates)
-        {
+        for c in candidates {
             let mut score = 0;
             for value in [true, false] {
                 let mut child = self.pin(s, c, value)?;
@@ -692,30 +846,40 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         }
         Ok(best.map(|(_, c)| c))
     }
-    /// Unpinned inputs and pure computed atoms not constant on the path, in the
-    /// rules the stuck atoms still need, with the atoms of that closure.
-    fn candidates(&mut self, s: &State, stuck: &[A]) -> Result<(BTreeSet<A>, BTreeSet<A>)> {
+    /// Split candidates for the stuck atoms, best first and capped, with the
+    /// atoms of their closure. Candidates are the unpinned inputs and the pure
+    /// atoms without a path-known value read by the rules the stuck atoms still
+    /// need, also below those pure atoms (so W-grouped inputs under a pure
+    /// selector appear). Pre-score: the stuck rules reached, through the pure
+    /// atoms, by the candidate and the open members of its W groups (pinning a
+    /// member true sets them false); ties in index (key) order. At most
+    /// `GROUP_SHARE` members per group in a first pass, so one large group
+    /// cannot fill the window.
+    fn candidates(&mut self, s: &State, stuck: &[A]) -> Result<(Vec<A>, BTreeSet<A>)> {
+        const GROUP_SHARE: usize = 8;
         let mut candidates = BTreeSet::new();
         let mut seen = BTreeSet::new();
+        // Stuck rules reading an atom directly, and the pure readers of an atom.
+        let mut direct: BTreeMap<A, BTreeSet<(A, usize)>> = BTreeMap::new();
+        let mut up: BTreeMap<A, Vec<A>> = BTreeMap::new();
+        let mut through = BTreeSet::new();
         let mut pending: Vec<A> = stuck.to_vec();
+        let mut below: Vec<A> = vec![];
         while let Some(a) = pending.pop() {
             self.work.tick(1)?;
             if !seen.insert(a) {
                 continue;
             }
-            for r in self.simplified(a, s)? {
-                for &(b, _) in &r.body {
-                    if s.pins[b].is_some() {
+            for (n, r) in self.simplified(a, s)?.into_iter().enumerate() {
+                for (b, _) in r.body {
+                    if Self::value(s, b).is_some() {
                         continue;
                     }
-                    if self.input[b] {
+                    if self.input[b] || s.pure.get(b) {
                         candidates.insert(b);
-                    } else if s.pure.get(b) {
-                        // A pure atom constant on the path (a fact, or no live
-                        // rule) has one possible arm: no split.
-                        let rs = self.simplified(b, s)?;
-                        if !rs.is_empty() && rs.iter().all(|r| !r.body.is_empty()) {
-                            candidates.insert(b);
+                        direct.entry(b).or_default().insert((a, n));
+                        if s.pure.get(b) {
+                            below.push(b);
                         }
                     } else if !s.available.get(b) {
                         pending.push(b);
@@ -723,7 +887,86 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 }
             }
         }
-        Ok((candidates, seen))
+        while let Some(p) = below.pop() {
+            self.work.tick(1)?;
+            if !through.insert(p) {
+                continue;
+            }
+            for r in self.simplified(p, s)? {
+                for (b, _) in r.body {
+                    if Self::value(s, b).is_some() || !(self.input[b] || s.pure.get(b)) {
+                        continue;
+                    }
+                    candidates.insert(b);
+                    up.entry(b).or_default().push(p);
+                    if s.pure.get(b) {
+                        below.push(b);
+                    }
+                }
+            }
+        }
+        let mut memo: BTreeMap<A, BTreeSet<(A, usize)>> = BTreeMap::new();
+        let mut scored = vec![];
+        for &c in &candidates {
+            let mut reach = self.reach(c, &direct, &up, &mut memo)?;
+            for g in self.group_of[c].clone() {
+                for m in self.groups[g].1.clone() {
+                    if m != c && s.pins[m].is_none() {
+                        reach.extend(self.reach(m, &direct, &up, &mut memo)?);
+                    }
+                }
+            }
+            scored.push((std::cmp::Reverse(reach.len()), c));
+        }
+        scored.sort();
+        let cap = self.options.max_split_candidates;
+        let mut taken = BTreeSet::new();
+        let mut share: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(_, c) in &scored {
+            if taken.len() >= cap {
+                break;
+            }
+            if let Some(&g) = self.group_of[c].first() {
+                let n = share.entry(g).or_default();
+                if *n >= GROUP_SHARE {
+                    continue;
+                }
+                *n += 1;
+            }
+            taken.insert(c);
+        }
+        for &(_, c) in &scored {
+            if taken.len() >= cap {
+                break;
+            }
+            taken.insert(c);
+        }
+        let ranked = scored
+            .into_iter()
+            .map(|(_, c)| c)
+            .filter(|c| taken.contains(c))
+            .collect();
+        Ok((ranked, seen))
+    }
+    /// Stuck rules reached from `x`: those reading it, and those reached from
+    /// its pure readers (the pure atoms form an acyclic graph).
+    fn reach(
+        &mut self,
+        x: A,
+        direct: &BTreeMap<A, BTreeSet<(A, usize)>>,
+        up: &BTreeMap<A, Vec<A>>,
+        memo: &mut BTreeMap<A, BTreeSet<(A, usize)>>,
+    ) -> Result<BTreeSet<(A, usize)>> {
+        if let Some(r) = memo.get(&x) {
+            return Ok(r.clone());
+        }
+        let mut r = direct.get(&x).cloned().unwrap_or_default();
+        for &p in up.get(&x).into_iter().flatten() {
+            self.work.tick(1)?;
+            r.extend(self.reach(p, direct, up, memo)?);
+        }
+        memo.insert(x, r.clone());
+        Ok(r)
     }
     /// A local split: if pinning a candidate lets atoms of the stuck component
     /// `xs` sequence in both arms (structurally, no constants), compute what
@@ -738,10 +981,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             return Ok(vec![]);
         }
         let (candidates, _) = self.candidates(s, xs)?;
-        for c in candidates
-            .into_iter()
-            .take(self.options.max_split_candidates)
-        {
+        for c in candidates {
             let saved = self.nodes;
             self.in_local = true;
             let mut arms = vec![];
@@ -898,8 +1138,13 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 together.remove(&a);
             }
         }
-        for a in together {
+        for &a in &together {
             s.pure.set(a);
+        }
+        for a in together {
+            if self.fold(s, a)? {
+                self.propagate(s, vec![a])?;
+            }
         }
         Ok(done)
     }
@@ -1074,7 +1319,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     ) -> Result<q::Discharge> {
         room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
         self.calls += 1;
-        let path = self.runtime(s);
+        let base = self.base(outputs);
+        let path = self.runtime(s, &base)?;
         // Substituted atoms come from the checker, so each has a ground atom.
         let constants: Vec<_> = substituted
             .iter()
