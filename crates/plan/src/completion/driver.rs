@@ -15,6 +15,12 @@ pub(super) struct State {
     /// this set is either shown implied or checked at runtime; their bodies are
     /// sequenced so the checks can be evaluated.
     substituted: BTreeMap<AtomKey, bool>,
+    /// Derived atoms computed from their rules alone, down to inputs (no
+    /// substituted constant below them): every interpretation shares their
+    /// value, so the plan may split on them and the checker may pin them.
+    pure: BTreeSet<AtomKey>,
+    /// Plan splits on this path (group-propagated pins do not count).
+    depth: usize,
 }
 impl State {
     pub(super) fn entry(inputs: &BTreeSet<AtomKey>) -> Self {
@@ -22,6 +28,8 @@ impl State {
             pins: BTreeMap::new(),
             available: inputs.clone(),
             substituted: BTreeMap::new(),
+            pure: BTreeSet::new(),
+            depth: 0,
         }
     }
     fn path(&self) -> PathFacts {
@@ -50,6 +58,15 @@ pub(super) struct Driver<'e, 'o, 'w> {
     pub nodes: usize,
     pub calls: usize,
     pub splits: usize,
+    /// W's at-most-one / exactly-one input groups, propagated by `pin`.
+    pub groups: Vec<(bool, Vec<AtomKey>)>,
+    /// Problems on paths already explored; siblings continue (at most 16 recorded).
+    pub problems: Vec<Problem>,
+    pub omitted_problems: usize,
+    /// Paths that ended without a problem.
+    pub resolved: usize,
+    /// Inside a local split's arms: no nested local split.
+    pub in_local: bool,
 }
 impl Driver<'_, '_, '_> {
     fn runtime(&self, s: &State) -> q::RuntimePath {
@@ -146,6 +163,8 @@ impl Driver<'_, '_, '_> {
         classification: bool,
         nodes: &mut BTreeMap<AtomKey, Node>,
     ) -> Result<Vec<AtomKey>> {
+        // Stuck atoms whose local split failed in this pass (not retried).
+        let mut tried = BTreeSet::new();
         loop {
             let mut all = targets.clone();
             let bodies: Vec<_> = if classification {
@@ -158,23 +177,75 @@ impl Driver<'_, '_, '_> {
                     all.extend(r.body.iter().map(|(a, _)| a.clone()));
                 }
             }
+            // Incremental topological pass: rules simplified once, a count of
+            // unavailable body atoms per atom, a queue of atoms with none.
             let needed = self.needed(s, &all)?;
             if needed.is_empty() {
                 return Ok(vec![]);
             }
-            let mut progress = false;
+            let mut rules = BTreeMap::new();
+            let mut missing = BTreeMap::new();
+            let mut readers: BTreeMap<AtomKey, Vec<AtomKey>> = BTreeMap::new();
             for k in &needed {
                 let rs = self.simplified(k, s)?;
-                if let Some(e) = crate::search::expression(&rs, &s.available, &mut self.work)? {
-                    self.emit(nodes, compute_node(k, e, &rs))?;
-                    s.available.insert(k.clone());
-                    progress = true;
+                let deps: BTreeSet<_> = rs
+                    .iter()
+                    .flat_map(|r| r.body.iter().map(|(a, _)| a.clone()))
+                    .filter(|a| !s.available.contains(a))
+                    .collect();
+                for d in &deps {
+                    readers.entry(d.clone()).or_default().push(k.clone());
+                }
+                missing.insert(k.clone(), deps.len());
+                rules.insert(k.clone(), rs);
+            }
+            let mut ready: Vec<_> = missing
+                .iter()
+                .filter(|(_, n)| **n == 0)
+                .map(|(k, _)| k.clone())
+                .collect();
+            while let Some(k) = ready.pop() {
+                self.work.tick(1)?;
+                if s.available.contains(&k) {
+                    continue;
+                }
+                let rs = &rules[&k];
+                let Some(e) = crate::search::expression(rs, &s.available, &mut self.work)? else {
+                    continue;
+                };
+                // Pure: every live rule (not only the expression the plan
+                // uses) reads inputs and pure atoms, so the atom's live
+                // definition is acyclic on this path down to inputs.
+                if self.reads_pure(rs, s) {
+                    s.pure.insert(k.clone());
+                }
+                let rs = rs.clone();
+                self.emit(nodes, compute_node(&k, e, &rs))?;
+                s.available.insert(k.clone());
+                for r in readers.get(&k).into_iter().flatten() {
+                    let n = missing.get_mut(r).unwrap();
+                    *n -= 1;
+                    if *n == 0 {
+                        ready.push(r.clone());
+                    }
                 }
             }
-            if progress {
+            let needed: BTreeSet<_> = needed
+                .into_iter()
+                .filter(|k| !s.available.contains(k))
+                .collect();
+            if needed.is_empty() {
+                // Checked bodies may have grown the target set: recompute.
+                if classification && !s.substituted.is_empty() {
+                    continue;
+                }
+                return Ok(vec![]);
+            }
+            let needed: Vec<_> = needed.into_iter().collect();
+            if self.local_split(s, &needed, &mut tried, nodes)? {
                 continue;
             }
-            return Ok(needed.into_iter().collect());
+            return Ok(needed);
         }
     }
     /// Unsequenced atoms of `scope` on an odd loop (then no interpretation need
@@ -230,30 +301,45 @@ impl Driver<'_, '_, '_> {
     }
     /// An unpinned input whose value lets stuck atoms sequence in at least one
     /// arm; the most such atoms over both arms, then the first in key order.
-    fn split_input(&mut self, s: &State, stuck: &[AtomKey]) -> Result<Option<AtomKey>> {
-        if s.pins.len() >= self.options.max_split_depth {
-            return Ok(None);
-        }
-        let mut candidates = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut pending: Vec<_> = stuck.to_vec();
-        while let Some(k) = pending.pop() {
-            self.work.tick(1)?;
-            if !seen.insert(k.clone()) {
-                continue;
-            }
-            for r in self.simplified(&k, s)? {
-                for (a, _) in &r.body {
-                    if self.inputs.contains(a) {
-                        if !s.pins.contains_key(a) {
-                            candidates.insert(a.clone());
+    /// Pin `on`, propagating W's input groups: a member set true sets its
+    /// siblings false; an exactly-one group with one member left sets it true.
+    fn pin(&mut self, s: &State, on: &AtomKey, value: bool) -> Result<State> {
+        let mut child = s.pinned(on, value);
+        loop {
+            let mut changed = false;
+            for (exact, members) in &self.groups {
+                self.work.tick(members.len())?;
+                if members.iter().any(|m| child.pins.get(m) == Some(&true)) {
+                    for m in members {
+                        if !child.pins.contains_key(m) {
+                            child.pins.insert(m.clone(), false);
+                            changed = true;
                         }
-                    } else if !s.available.contains(a) {
-                        pending.push(a.clone());
+                    }
+                } else if *exact {
+                    let open: Vec<_> = members
+                        .iter()
+                        .filter(|m| !child.pins.contains_key(*m))
+                        .collect();
+                    if open.len() == 1 && members.iter().all(|m| child.pins.get(m) != Some(&true)) {
+                        child.pins.insert(open[0].clone(), true);
+                        changed = true;
                     }
                 }
             }
+            if !changed {
+                return Ok(child);
+            }
         }
+    }
+    /// An unpinned input, or a pure computed atom, whose value cuts the stuck
+    /// atoms' rules or lets them sequence in at least one arm; the most rules
+    /// killed plus atoms sequenced over both arms, then the first in key order.
+    fn split_input(&mut self, s: &State, stuck: &[AtomKey]) -> Result<Option<AtomKey>> {
+        if s.depth >= self.options.max_split_depth {
+            return Ok(None);
+        }
+        let (candidates, seen) = self.candidates(s, stuck)?;
         let stuck: BTreeSet<_> = stuck.iter().cloned().collect();
         let mut best: Option<(usize, AtomKey)> = None;
         for i in candidates
@@ -262,7 +348,11 @@ impl Driver<'_, '_, '_> {
         {
             let mut score = 0;
             for value in [true, false] {
-                let mut child = s.pinned(&i, value);
+                let mut child = self.pin(s, &i, value)?;
+                for k in &seen {
+                    let before = self.simplified(k, s)?.len();
+                    score += before - self.simplified(k, &child)?.len();
+                }
                 let mut scratch = BTreeMap::new();
                 let before = child.available.len();
                 // Structural only: no constants, no checker call.
@@ -276,6 +366,179 @@ impl Driver<'_, '_, '_> {
             }
         }
         Ok(best.map(|(_, i)| i))
+    }
+    /// Unpinned inputs and pure computed atoms in the rules the stuck atoms
+    /// still need, with the atoms of that closure.
+    fn candidates(
+        &mut self,
+        s: &State,
+        stuck: &[AtomKey],
+    ) -> Result<(BTreeSet<AtomKey>, BTreeSet<AtomKey>)> {
+        let mut candidates = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<_> = stuck.to_vec();
+        while let Some(k) = pending.pop() {
+            self.work.tick(1)?;
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            for r in self.simplified(&k, s)? {
+                for (a, _) in &r.body {
+                    if s.pins.contains_key(a) {
+                        continue;
+                    }
+                    if self.inputs.contains(a) || s.pure.contains(a) {
+                        candidates.insert(a.clone());
+                    } else if !s.available.contains(a) {
+                        pending.push(a.clone());
+                    }
+                }
+            }
+        }
+        Ok((candidates, seen))
+    }
+    /// A local split: if pinning a candidate lets stuck atoms sequence in both
+    /// arms (structurally, no constants), compute them in place as
+    /// `if c then e1 else e2`; each arm's expression is exact for the messages
+    /// in that arm, so the combination is exact for all. No plan branch, so
+    /// independent guarded cycles (one per element, say) stay linear.
+    fn local_split(
+        &mut self,
+        s: &mut State,
+        stuck: &[AtomKey],
+        tried: &mut BTreeSet<AtomKey>,
+        nodes: &mut BTreeMap<AtomKey, Node>,
+    ) -> Result<bool> {
+        if self.in_local {
+            return Ok(false);
+        }
+        // Per stuck atom, with arms that sequence only its own closure: guarded
+        // cycles are usually local (one element's), so this stays cheap.
+        for x in stuck {
+            if !tried.insert(x.clone()) {
+                continue;
+            }
+            let (candidates, _) = self.candidates(s, std::slice::from_ref(x))?;
+            let targets = BTreeSet::from([x.clone()]);
+            for c in candidates
+                .into_iter()
+                .take(self.options.max_split_candidates)
+            {
+                let saved = self.nodes;
+                self.in_local = true;
+                let mut arms = vec![];
+                for value in [true, false] {
+                    let result = self.pin(s, &c, value).and_then(|mut child| {
+                        let mut scratch = BTreeMap::new();
+                        self.settle(&mut child, &targets, false, &mut scratch)
+                            .map(|_| scratch)
+                    });
+                    match result {
+                        // Only atoms both arms compute are emitted: if the first
+                        // arm leaves x open, the second cannot help.
+                        Ok(scratch) if value && !scratch.contains_key(x) => break,
+                        Ok(scratch) => arms.push(scratch),
+                        Err(e) => {
+                            self.in_local = false;
+                            self.nodes = saved;
+                            return Err(e);
+                        }
+                    }
+                }
+                self.in_local = false;
+                self.nodes = saved;
+                if arms.len() == 2 && self.combine(s, &c, &arms[0], &arms[1], nodes)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// Emit, as `if c then .. else ..`, every atom both arms computed whose
+    /// combined expression reads only available values. True if any.
+    fn combine(
+        &mut self,
+        s: &mut State,
+        c: &AtomKey,
+        t: &BTreeMap<AtomKey, Node>,
+        f: &BTreeMap<AtomKey, Node>,
+        nodes: &mut BTreeMap<AtomKey, Node>,
+    ) -> Result<bool> {
+        let mut emitted = false;
+        let mut done = vec![];
+        loop {
+            let mut progress = false;
+            for (k, tn) in t {
+                self.work.tick(1)?;
+                if s.available.contains(k) {
+                    continue;
+                }
+                let Some(fn_) = f.get(k) else { continue };
+                let (
+                    Operation::Compute { expression: te, .. },
+                    Operation::Compute { expression: fe, .. },
+                ) = (&tn.operation, &fn_.operation)
+                else {
+                    continue;
+                };
+                let e = conditional(c, te, fe);
+                if !dependencies(&e).iter().all(|d| s.available.contains(d)) {
+                    continue;
+                }
+                let rs = self.rules.get(k).cloned().unwrap_or_default();
+                self.emit(nodes, compute_node(k, e, &rs))?;
+                s.available.insert(k.clone());
+                done.push(k.clone());
+                progress = true;
+                emitted = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        // Purity after emission, as a greatest fixpoint over the atoms emitted
+        // together: each arm computed them structurally (acyclic per arm), so
+        // atoms settled together (x :- c, !y; y :- !c, !x) qualify, while one
+        // reading an unsettled or substituted atom does not.
+        let mut rules = BTreeMap::new();
+        for k in &done {
+            rules.insert(k.clone(), self.simplified(k, s)?);
+        }
+        let mut together: BTreeSet<AtomKey> = done.into_iter().collect();
+        loop {
+            let drop: Vec<_> = together
+                .iter()
+                .filter(|k| {
+                    rules[*k].iter().flat_map(|r| r.body.iter()).any(|(a, _)| {
+                        !(self.inputs.contains(a) || s.pure.contains(a) || together.contains(a))
+                    })
+                })
+                .cloned()
+                .collect();
+            if drop.is_empty() {
+                break;
+            }
+            for k in drop {
+                together.remove(&k);
+            }
+        }
+        s.pure.extend(together);
+        Ok(emitted)
+    }
+    /// Every body atom of these (path-simplified) rules is an input or pure.
+    fn reads_pure(&self, rules: &[Rule], s: &State) -> bool {
+        rules
+            .iter()
+            .flat_map(|r| r.body.iter())
+            .all(|(a, _)| self.inputs.contains(a) || s.pure.contains(a))
+    }
+    /// Keep a path's problem and let its siblings continue.
+    pub(super) fn record(&mut self, p: Problem) {
+        if self.problems.len() < 16 {
+            self.problems.push(p);
+        } else {
+            self.omitted_problems += 1;
+        }
     }
     fn unresolved(&mut self, phase: &'static str, s: &State, atoms: Vec<AtomKey>) -> Step<()> {
         let dependencies = self.dependencies(s, &atoms)?;
@@ -305,6 +568,7 @@ impl Driver<'_, '_, '_> {
         };
         let constants = match self.oracle(&s, None, true)? {
             PathStep::Empty => {
+                self.resolved += 1;
                 return Ok(Ok(Region {
                     nodes,
                     next: Next::Leaf {
@@ -382,14 +646,26 @@ impl Driver<'_, '_, '_> {
         };
         room(self.splits, self.options.max_splits, "splits")?;
         self.splits += 1;
-        let then = match self.classify(s.pinned(&on, true))? {
-            Ok(r) => r,
-            Err(p) => return Ok(Err(p)),
+        let arm = |this: &mut Self, value: bool| -> Result<Region> {
+            let mut child = this.pin(&s, &on, value)?;
+            child.depth += 1;
+            Ok(match this.classify(child)? {
+                Ok(r) => r,
+                Err(p) => {
+                    this.record(p);
+                    Region {
+                        nodes: BTreeMap::new(),
+                        next: Next::Leaf {
+                            checks: vec![],
+                            terminal: Terminal::Reject,
+                            accepted: None,
+                        },
+                    }
+                }
+            })
         };
-        let otherwise = match self.classify(s.pinned(&on, false))? {
-            Ok(r) => r,
-            Err(p) => return Ok(Err(p)),
-        };
+        let then = arm(self, true)?;
+        let otherwise = arm(self, false)?;
         Ok(Ok(Region {
             nodes,
             next: Next::Split {
@@ -444,6 +720,9 @@ impl Driver<'_, '_, '_> {
                 } else {
                     self.oracle(&s, Some(&BTreeSet::new()), false)?
                 };
+                if matches!(reach, PathStep::Empty) {
+                    self.resolved += 1;
+                }
                 return Ok(match reach {
                     PathStep::Empty => Ok(Accepted {
                         nodes,
@@ -507,6 +786,7 @@ impl Driver<'_, '_, '_> {
                     }
                 }
             }
+            self.resolved += 1;
             return Ok(Ok(Accepted {
                 nodes,
                 next: AcceptedNext::Return,
@@ -519,14 +799,22 @@ impl Driver<'_, '_, '_> {
         };
         room(self.splits, self.options.max_splits, "splits")?;
         self.splits += 1;
-        let then = match self.accept(s.pinned(&on, true))? {
-            Ok(a) => a,
-            Err(p) => return Ok(Err(p)),
+        let arm = |this: &mut Self, value: bool| -> Result<Accepted> {
+            let mut child = this.pin(&s, &on, value)?;
+            child.depth += 1;
+            Ok(match this.accept(child)? {
+                Ok(a) => a,
+                Err(p) => {
+                    this.record(p);
+                    Accepted {
+                        nodes: BTreeMap::new(),
+                        next: AcceptedNext::Unreachable,
+                    }
+                }
+            })
         };
-        let otherwise = match self.accept(s.pinned(&on, false))? {
-            Ok(a) => a,
-            Err(p) => return Ok(Err(p)),
-        };
+        let then = arm(self, true)?;
+        let otherwise = arm(self, false)?;
         Ok(Ok(Accepted {
             nodes,
             next: AcceptedNext::Split {
@@ -586,4 +874,35 @@ fn components(edges: &[Vec<usize>]) -> Vec<usize> {
         next += 1;
     }
     component
+}
+
+/// `if c then t else f` as one expression; both arms are evaluated.
+fn conditional(c: &AtomKey, t: &Expression, f: &Expression) -> Expression {
+    let mut nodes = t.nodes.clone();
+    let off = nodes.len();
+    for n in &f.nodes {
+        nodes.push(match n {
+            Term::Constant(v) => Term::Constant(*v),
+            Term::Read(k) => Term::Read(k.clone()),
+            Term::Not(i) => Term::Not(i + off),
+            Term::And(xs) => Term::And(xs.iter().map(|i| i + off).collect()),
+            Term::Or(xs) => Term::Or(xs.iter().map(|i| i + off).collect()),
+            Term::If {
+                atom,
+                when_true,
+                when_false,
+            } => Term::If {
+                atom: atom.clone(),
+                when_true: when_true + off,
+                when_false: when_false + off,
+            },
+        });
+    }
+    nodes.push(Term::If {
+        atom: c.clone(),
+        when_true: t.root,
+        when_false: f.root + off,
+    });
+    let root = nodes.len() - 1;
+    Expression { nodes, root }
 }

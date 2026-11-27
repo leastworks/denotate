@@ -26,11 +26,13 @@ pub(super) fn force_on_path(
     cone: Arc<Cone>,
     hypothesis: bool,
     pins: &[(usize, bool)],
+    derived: &[(usize, bool)],
     b: &mut Budget<'_>,
 ) -> Result<PathForcing> {
     let context = path_context(e, hypothesis);
     let mut remaining = e.config.clone();
-    let (forced, report) = forcing::force(e, cone.clone(), context, pins, b, &mut remaining)?;
+    let (forced, report) =
+        forcing::force(e, cone.clone(), context, pins, derived, b, &mut remaining)?;
     if let Some(cause) = report.cutoff {
         return Err(CheckError::LimitExceeded {
             phase: cause.phase,
@@ -59,6 +61,7 @@ pub(super) fn implied_on_path(
     constants: &[(usize, bool)],
     hypothesis: bool,
     pins: &[(usize, bool)],
+    derived: &[(usize, bool)],
     b: &mut Budget<'_>,
 ) -> Result<bool> {
     let mut out = cone.clone();
@@ -79,6 +82,7 @@ pub(super) fn implied_on_path(
         &out,
         path_context(e, hypothesis),
         pins,
+        derived,
         b,
         &mut remaining,
     )

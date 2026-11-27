@@ -227,3 +227,48 @@ fn no_hypothesis_context_and_output_constants_do_not_consult_outside_equations()
         .is_err()
     );
 }
+
+#[test]
+fn derived_path_pins_keep_their_definitions_in_every_scope() {
+    // d is outside C(H). A pin on d must mean d's definition (d :- raw), in the
+    // classification scope and in an empty output scope, never a constant fold.
+    let p = loaded(&format!(
+        "input raw();relation d();d():-raw();relation h();h():-raw();{V}"
+    ));
+    let e = engine(&p, Default::default());
+    let d = |v| RuntimePath::from([(atom(&p, "d"), v)]);
+    // d = true: reachable (raw = true has an H-model).
+    assert!(matches!(
+        e.planning_path_step(&d(true), None, true).unwrap(),
+        PathStep::Forced { .. }
+    ));
+    // d = false means raw = false: no H-model, so unreachable under H.
+    assert!(matches!(
+        e.planning_path_step(&d(false), None, true).unwrap(),
+        PathStep::Empty
+    ));
+    // Without H, in an empty output scope: both arms are permitted worlds.
+    for v in [false, true] {
+        assert!(matches!(
+            e.planning_path_step(&d(v), Some(&std::collections::BTreeSet::new()), false)
+                .unwrap(),
+            PathStep::Forced { .. }
+        ));
+    }
+    // The same without a hypothesis at all.
+    let p = loaded(
+        "input raw();relation d();d():-raw();relation out();out():-!d();verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let e = engine(&p, Default::default());
+    for v in [false, true] {
+        assert!(matches!(
+            e.planning_path_step(
+                &RuntimePath::from([(atom(&p, "d"), v)]),
+                Some(&std::collections::BTreeSet::new()),
+                false
+            )
+            .unwrap(),
+            PathStep::Forced { .. }
+        ));
+    }
+}

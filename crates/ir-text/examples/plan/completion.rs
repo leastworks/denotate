@@ -147,6 +147,14 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
             j["inconclusive"] = json!(cutoffs);
             j
         }
+        Problem::Paths {
+            problems,
+            omitted,
+            resolved,
+        } => {
+            json!({"state":"unresolved","code":"plan-paths-unresolved","resolved":resolved,"omitted":omitted,
+                "problems":problems.into_iter().map(|q| problem_json(p, q)).collect::<Result<Vec<_>, _>>()?})
+        }
         Problem::MeaningFailure { path } => {
             json!({"state":"unresolved","code":"plan-meaning-failure","phase":"outputs","reason":"no-meaning","path":path_json(&path)})
         }

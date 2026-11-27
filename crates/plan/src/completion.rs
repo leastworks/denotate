@@ -179,6 +179,13 @@ pub enum Problem {
         path: PathFacts,
         cause: denotate_check::Inconclusive,
     },
+    /// Several paths had problems (at most 16 recorded); `resolved` paths ended
+    /// without one. Siblings of a problem path are still explored.
+    Paths {
+        problems: Vec<Problem>,
+        omitted: usize,
+        resolved: usize,
+    },
 }
 #[derive(Debug)]
 pub enum Build {
@@ -374,7 +381,22 @@ impl<'a> Planner<'a> {
                 class_targets.insert(k);
             }
         }
-        let keys_of = atoms.iter().map(|(k, a)| (a.clone(), k.clone())).collect();
+        let keys_of: BTreeMap<GroundAtom, AtomKey> =
+            atoms.iter().map(|(k, a)| (a.clone(), k.clone())).collect();
+        let mut groups = vec![];
+        for (exact, members) in engine.planning_input_groups()? {
+            work.tick(members.len() + 1)?;
+            let all = members.len();
+            let members: Vec<_> = members
+                .iter()
+                .filter_map(|a| keys_of.get(a).cloned())
+                .collect();
+            // Exactly-one says nothing about a subset: downgrade it then.
+            let exact = exact && members.len() == all;
+            if members.len() > 1 {
+                groups.push((exact, members));
+            }
+        }
         let mut driver = driver::Driver {
             engine: &engine,
             keys_of,
@@ -395,11 +417,31 @@ impl<'a> Planner<'a> {
             nodes: 0,
             calls: 0,
             splits: 0,
+            groups,
+            problems: vec![],
+            omitted_problems: 0,
+            resolved: 0,
+            in_local: false,
         };
         let root = match driver.classify(driver::State::entry(&inputs))? {
-            Ok(r) => r,
-            Err(p) => return Ok(Build::Problem(Box::new(p))),
+            Ok(r) => Some(r),
+            Err(p) => {
+                driver.record(p);
+                None
+            }
         };
+        if !driver.problems.is_empty() {
+            let mut problems = std::mem::take(&mut driver.problems);
+            if problems.len() == 1 && driver.omitted_problems == 0 {
+                return Ok(Build::Problem(Box::new(problems.remove(0))));
+            }
+            return Ok(Build::Problem(Box::new(Problem::Paths {
+                problems,
+                omitted: driver.omitted_problems,
+                resolved: driver.resolved,
+            })));
+        }
+        let root = root.expect("no problem recorded, so the root region exists");
         driver.work.tick(1)?;
         Ok(Build::Ready(Plan {
             verification: self.keys.verification(self.verification)?.clone(),

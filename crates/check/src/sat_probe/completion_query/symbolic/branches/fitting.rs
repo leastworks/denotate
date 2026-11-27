@@ -699,6 +699,7 @@ impl Bundle {
                         cone,
                         context,
                         &self.pins,
+                        &[],
                         &mut local,
                         &mut allowance,
                     )?;
@@ -830,7 +831,7 @@ impl Bundle {
         let state = state.clone();
         let result = (|| {
             let cone = state.cone(b)?;
-            if !forcing::implied(e, &cone, context, &self.pins, b, allowance)? {
+            if !forcing::implied(e, &cone, context, &self.pins, &[], b, allowance)? {
                 return Ok(None);
             }
             Ok(Some(state.without_retained(b)?))

@@ -379,6 +379,7 @@ pub(super) struct Work<'a> {
 impl Work<'_> {
     pub(super) fn tick(&mut self, n: usize) -> Result<()> {
         self.limits.cancellation.check()?;
+        let before = self.work;
         self.work = self.work.saturating_add(n);
         if self.work > self.limits.max_work {
             return Err(CheckError::limit(
@@ -387,6 +388,11 @@ impl Work<'_> {
                 self.limits.max_work,
                 Some(self.work),
             ));
+        }
+        // Reading the clock costs more than a unit of work: poll it whenever
+        // the counter crosses a multiple of 4,096 (deterministic in work).
+        if before / 4096 == self.work / 4096 {
+            return Ok(());
         }
         if self.start.elapsed() >= self.limits.timeout
             || self

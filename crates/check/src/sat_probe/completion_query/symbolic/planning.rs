@@ -56,8 +56,11 @@ mod outcome_tests {
     }
 }
 
-/// Facts observed at runtime. Derived pins are rejected, rather than silently
-/// treating a tentative H-justified value as a runtime fact outside H.
+/// Facts observed at runtime. `planning_context` and `planning_constant` reject
+/// derived pins, rather than treat a tentative H-justified value as a runtime
+/// fact outside H. `planning_path_step` and `planning_discharged` accept a
+/// derived pin only as the planner gives it: an atom computed from its rules
+/// alone, down to inputs, so every interpretation shares its value.
 pub type RuntimePath = BTreeMap<GroundAtom, bool>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,21 +400,31 @@ pub enum Discharge {
     Inconclusive(Inconclusive),
 }
 impl Engine {
+    /// The scope cone: C(H) (`outputs` is `None`) or the output cones with C(H)
+    /// (the base, with all its rules), plus, for the path's derived pins outside the
+    /// base, their definitions through rules the path does not falsify. The
+    /// planner pins only atoms whose live rules read inputs and such atoms, so
+    /// this extension is acyclic on the path and unique: it adds no
+    /// interpretation and imports no contradiction from outside the base.
+    /// Returns the cone and the base members.
     fn planning_scope(
         &self,
+        path: &RuntimePath,
         outputs: Option<&BTreeSet<GroundAtom>>,
         budget: &mut Budget<'_>,
-    ) -> Result<Cone> {
-        Ok(match outputs {
-            None => match &self.classification {
-                Some((c, _, _)) => c.as_ref().clone(),
-                None => {
-                    return Err(CheckError::InvalidRequest(
-                        "a classification step requires a hypothesis",
-                    ));
-                }
-            },
-            Some(targets) => {
+    ) -> Result<(Cone, BTreeSet<GroundAtom>)> {
+        let classification = match &self.classification {
+            Some((c, cm, _)) => Some((c, cm)),
+            None => None,
+        };
+        let mut base = match (outputs, classification) {
+            (None, Some((_, cm))) => cm.as_ref().clone(),
+            (None, None) => {
+                return Err(CheckError::InvalidRequest(
+                    "a classification step requires a hypothesis",
+                ));
+            }
+            (Some(targets), _) => {
                 for atom in targets {
                     self.program.validate_atom(atom)?;
                 }
@@ -419,32 +432,83 @@ impl Engine {
                     .program
                     .dependency_cone_with_budget(targets.iter().cloned(), budget)?
                     .facts;
-                if let Some((_, cm, _)) = &self.classification {
+                if let Some((_, cm)) = classification {
                     members.extend(cm.iter().cloned());
                 }
-                budget.charge(
-                    self.cone.atoms.len() + self.cone.rules.len(),
-                    "completion planning scope",
-                )?;
-                let mut cone = self.cone.as_ref().clone();
-                cone.rules.retain(|r| members.contains(&cone.atoms[r.head]));
-                cone
+                members
             }
-        })
+        };
+        let derived: Vec<_> = path
+            .keys()
+            .filter(|a| !self.input_relations.contains(&a.relation) && !base.contains(*a))
+            .cloned()
+            .collect();
+        if outputs.is_none() && derived.is_empty() {
+            let (c, cm) = classification.unwrap();
+            return Ok((c.as_ref().clone(), cm.as_ref().clone()));
+        }
+        budget.charge(
+            self.cone.atoms.len() + self.cone.rules.len(),
+            "completion planning scope",
+        )?;
+        let pinned: BTreeMap<usize, bool> = path
+            .iter()
+            .filter_map(|(a, v)| self.program.atom_index.get(a).map(|i| (*i, *v)))
+            .collect();
+        let live = |r: &crate::sat_probe::Rule| {
+            r.body
+                .iter()
+                .all(|(i, p)| pinned.get(i).is_none_or(|v| v == p))
+        };
+        let mut by_head = BTreeMap::<usize, Vec<usize>>::new();
+        for (n, r) in self.cone.rules.iter().enumerate() {
+            by_head.entry(r.head).or_default().push(n);
+        }
+        let base_index: BTreeSet<usize> = base
+            .iter()
+            .filter_map(|a| self.program.atom_index.get(a).copied())
+            .collect();
+        let mut extra = BTreeSet::new();
+        let mut pending: Vec<usize> = derived
+            .iter()
+            .filter_map(|a| self.program.atom_index.get(a).copied())
+            .collect();
+        while let Some(x) = pending.pop() {
+            budget.tick("completion planning scope")?;
+            if base_index.contains(&x) || self.cone.input[x] || !extra.insert(x) {
+                continue;
+            }
+            for n in by_head.get(&x).into_iter().flatten() {
+                let r = &self.cone.rules[*n];
+                if live(r) {
+                    pending.extend(r.body.iter().map(|(i, _)| *i));
+                }
+            }
+        }
+        let mut cone = self.cone.as_ref().clone();
+        cone.rules
+            .retain(|r| base_index.contains(&r.head) || (extra.contains(&r.head) && live(r)));
+        let members = std::mem::take(&mut base);
+        Ok((cone, members))
     }
+    /// Input pins and derived pins, by atom index.
     fn planning_pins(
         &self,
         path: &RuntimePath,
         budget: &mut Budget<'_>,
-    ) -> Result<Vec<(usize, bool)>> {
-        let mut pins = vec![];
+    ) -> Result<(Vec<(usize, bool)>, Vec<(usize, bool)>)> {
+        let (mut inputs, mut derived) = (vec![], vec![]);
         for (atom, value) in path {
             budget.tick("completion planning path")?;
             if let Some(i) = self.program.atom_index.get(atom) {
-                pins.push((*i, *value));
+                if self.input_relations.contains(&atom.relation) {
+                    inputs.push((*i, *value));
+                } else {
+                    derived.push((*i, *value));
+                }
             }
         }
-        Ok(pins)
+        Ok((inputs, derived))
     }
     /// The driver's satisfiability and forcing question on `path`. Scope: C(H)
     /// when `outputs` is `None` (requires H), else the frozen union of the output
@@ -466,10 +530,17 @@ impl Engine {
     ) -> Result<PathStep> {
         let limits = self.shared_limits(1);
         let mut budget = Budget::new(&limits);
-        let cone = self.planning_scope(outputs, &mut budget)?;
-        let pins = self.planning_pins(path, &mut budget)?;
+        let (cone, members) = self.planning_scope(path, outputs, &mut budget)?;
+        let (pins, derived) = self.planning_pins(path, &mut budget)?;
         let forced = (|| {
-            branches::force_on_path(self, Arc::new(cone.clone()), hypothesis, &pins, &mut budget)
+            branches::force_on_path(
+                self,
+                Arc::new(cone.clone()),
+                hypothesis,
+                &pins,
+                &derived,
+                &mut budget,
+            )
         })();
         let forced = match forced {
             Ok(f) => f,
@@ -482,11 +553,25 @@ impl Engine {
             return Ok(PathStep::Empty);
         }
         if !forced.solved {
-            // No forcing candidate, so forcing never solved: ask directly.
+            // No forcing candidate, so forcing never solved: ask directly. Input
+            // pins enter the world context; derived pins (values every
+            // interpretation shares) are assumptions on the encoding.
+            let inputs: RuntimePath = path
+                .iter()
+                .filter(|(a, _)| self.input_relations.contains(&a.relation))
+                .map(|(a, v)| (a.clone(), *v))
+                .collect();
             let satisfiable =
-                self.symbolic_search_in(path, "completion planning path", 1, |s| {
+                self.symbolic_search_in(&inputs, "completion planning path", 1, |s| {
                     let encoded = s.encode(&cone, hypothesis)?;
-                    Ok(s.solve(&[encoded.gate], &[])?.then_some(()))
+                    let pins: Vec<_> = derived
+                        .iter()
+                        .map(|(i, v)| {
+                            let l = encoded.encoding.vars[*i];
+                            if *v { l } else { !l }
+                        })
+                        .collect();
+                    Ok(s.solve(&[encoded.gate], &pins)?.then_some(()))
                 })?;
             match satisfiable {
                 Search::Exists(()) => {}
@@ -495,11 +580,13 @@ impl Engine {
                 Search::NotAnalysed => unreachable!(),
             }
         }
+        // Constants of the scope proper; the pins' extension is not reported.
         Ok(PathStep::Forced {
             constants: forced
                 .constants
                 .into_iter()
                 .map(|(i, v)| (cone.atoms[i].clone(), v))
+                .filter(|(a, _)| members.contains(a))
                 .collect(),
         })
     }
@@ -516,8 +603,8 @@ impl Engine {
         let this = &*scoped;
         let limits = this.shared_limits(1);
         let mut budget = Budget::new(&limits);
-        let cone = this.planning_scope(outputs, &mut budget)?;
-        let pins = this.planning_pins(path, &mut budget)?;
+        let (cone, _) = this.planning_scope(path, outputs, &mut budget)?;
+        let (pins, derived) = this.planning_pins(path, &mut budget)?;
         let result = (|| {
             let mut indexed = vec![];
             for (a, v) in constants {
@@ -529,7 +616,15 @@ impl Engine {
                     .ok_or(CheckError::InvalidRequest("unknown substituted atom"))?;
                 indexed.push((i, *v));
             }
-            branches::implied_on_path(this, &cone, &indexed, hypothesis, &pins, &mut budget)
+            branches::implied_on_path(
+                this,
+                &cone,
+                &indexed,
+                hypothesis,
+                &pins,
+                &derived,
+                &mut budget,
+            )
         })();
         match result {
             Ok(true) => Ok(Discharge::Implied),
@@ -539,5 +634,27 @@ impl Engine {
                 Ok(Discharge::Inconclusive(inconclusive(error)?))
             }
         }
+    }
+}
+impl Engine {
+    /// The declared at-most-one / exactly-one groups over inputs (W groups, and
+    /// assumption groups whose members each read one input), as the split
+    /// ranking reads them: `(exactly_one, members)`. The planner propagates them
+    /// when it pins an input.
+    pub fn planning_input_groups(&self) -> Result<Vec<(bool, Vec<GroundAtom>)>> {
+        let limits = self.shared_limits(1);
+        let mut budget = Budget::new(&limits);
+        Ok(branches::value_groups(self, &mut budget)?
+            .into_iter()
+            .map(|(exact, members)| {
+                (
+                    exact,
+                    members
+                        .into_iter()
+                        .map(|i| self.cone.atoms[i].clone())
+                        .collect(),
+                )
+            })
+            .collect())
     }
 }

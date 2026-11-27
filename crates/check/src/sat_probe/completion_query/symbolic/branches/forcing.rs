@@ -34,11 +34,15 @@ impl ForcingRecord {
     }
 }
 
+/// `pins` are input pins (others are ignored: a branch's formula pins can name
+/// atoms this cone does not define). `derived` are the planner's pins on atoms
+/// the cone defines and every interpretation determines.
 pub(super) fn force(
     e: &Engine,
     c: Arc<Cone>,
     context: PruningContext,
     pins: &[(usize, bool)],
+    derived: &[(usize, bool)],
     b: &mut Budget<'_>,
     remaining: &mut QueryLimits,
 ) -> Result<(Arc<Cone>, ForcingRecord)> {
@@ -86,6 +90,7 @@ pub(super) fn force(
         let mut assumptions: Vec<_> = pins
             .iter()
             .filter(|(i, _)| c.input[*i])
+            .chain(derived)
             .map(|(i, v)| {
                 if *v {
                     encoded.vars[*i]
@@ -209,6 +214,7 @@ pub(super) fn implied(
     out: &Cone,
     context: PruningContext,
     pins: &[(usize, bool)],
+    derived: &[(usize, bool)],
     b: &mut Budget<'_>,
     remaining: &mut QueryLimits,
 ) -> Result<bool> {
@@ -261,6 +267,7 @@ pub(super) fn implied(
         let mut assumptions: Vec<_> = pins
             .iter()
             .filter(|(i, _)| view.input[*i])
+            .chain(derived)
             .map(|(i, v)| {
                 if *v {
                     encoded.vars[*i]
@@ -342,6 +349,7 @@ mod tests {
             e.cone.clone(),
             PruningContext::World,
             &[],
+            &[],
             &mut b,
             &mut e.config.clone(),
         )
@@ -350,7 +358,18 @@ mod tests {
         assert!(!forced.retained.is_empty());
         // Not implied: with x = false alone, i = true would gain a model.
         let mut config = e.config.clone();
-        assert!(!implied(&e, &forced, PruningContext::World, &[], &mut b, &mut config).unwrap());
+        assert!(
+            !implied(
+                &e,
+                &forced,
+                PruningContext::World,
+                &[],
+                &[],
+                &mut b,
+                &mut config
+            )
+            .unwrap()
+        );
         assert_eq!(models(&e, &e.cone, false), models(&e, &forced, false));
         assert_eq!(models(&e, &forced, false).len(), 1);
         // The existential slice may not discard the retained defining equation.
@@ -368,6 +387,7 @@ mod tests {
             &e,
             e.cone.clone(),
             PruningContext::World,
+            &[],
             &[],
             &mut Budget::new(&e.limits),
             &mut e.config.clone(),
@@ -395,6 +415,7 @@ mod tests {
             e.cone.clone(),
             PruningContext::World,
             &[],
+            &[],
             &mut b,
             &mut e.config.clone(),
         )
@@ -402,7 +423,18 @@ mod tests {
         assert!(report.examples.contains(&(atom(x), false)));
         assert!(!forced.retained.is_empty());
         let mut config = e.config.clone();
-        assert!(implied(&e, &forced, PruningContext::World, &[], &mut b, &mut config).unwrap());
+        assert!(
+            implied(
+                &e,
+                &forced,
+                PruningContext::World,
+                &[],
+                &[],
+                &mut b,
+                &mut config
+            )
+            .unwrap()
+        );
         let mut forced = (*forced).clone();
         forced.retained = vec![].into();
         assert_eq!(models(&e, &e.cone, false), models(&e, &forced, false));
@@ -454,6 +486,7 @@ mod tests {
                         &e,
                         e.cone.clone(),
                         context,
+                        &[],
                         &[],
                         &mut Budget::new(&e.limits),
                         &mut e.config.clone(),

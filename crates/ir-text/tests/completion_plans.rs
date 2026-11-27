@@ -632,3 +632,124 @@ fn driver_plans_keep_the_outcome_invariant_on_every_input() {
     assert_eq!(ready_plans, 5);
     assert!(split_plans >= 1);
 }
+
+#[test]
+fn input_group_pins_respect_w_and_keep_the_outcome_invariant() {
+    // m is at most one of s1, s2 (W). m(s1) guards an odd loop (invalid input);
+    // m(s2) needs a split to settle b. Every W world must get its outcome.
+    let p = loaded(
+        "sort S;const s1,s2:S;input m(x:S);assumption one:at_most_one(m,group_by:());\
+         relation a();a():-m(s1),!a();relation b();b():-m(s2),b();b():-!m(s2);\
+         relation h();h():-!a(),b();relation out();out():-b();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[one];obligations:[];}",
+    );
+    let plan = ready(build(&p, &["out"], &Options::default()));
+    let m = |c: &str| {
+        let sort = p.corpus.sorts().find(|s| s.name == "S").unwrap().id;
+        let constant = p
+            .corpus
+            .constants()
+            .find(|k| k.name == c && k.sort == sort)
+            .unwrap()
+            .id;
+        AtomKey::from_atom(
+            &p.keys,
+            &GroundAtom::new(
+                p.corpus.relations().find(|r| r.name == "m").unwrap().id,
+                [constant],
+            ),
+        )
+        .unwrap()
+    };
+    // W worlds: none, s1 alone, s2 alone. s1 has no interpretation (reject);
+    // otherwise b holds under H (b :- !m(s2), or b :- m(s2), b with H) and accepts.
+    for (s1, s2, accepts) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, true),
+    ] {
+        let run = plan
+            .execute_permitted(
+                &BTreeMap::from([(m("s1"), s1), (m("s2"), s2)]),
+                Order::Semantic,
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(
+            matches!(run.outcome, Outcome::Accepted { .. }),
+            accepts,
+            "s1={s1} s2={s2}"
+        );
+        if let Outcome::Accepted { outputs } = run.outcome {
+            assert!(outputs[&key(&p, "out")]);
+        }
+    }
+}
+
+#[test]
+fn a_pinned_atom_brings_only_its_live_definition_into_reachability() {
+    // g = false, raw = true is accepted (h :- !g) but `bad` has no interpretation
+    // there: no complete plan. On g = false the planner computes d := raw from its
+    // live rule and may split on d; the dead rule d :- g, bad must not pull `bad`
+    // into the reachability question and hide the failure as an unreachable arm.
+    let p = loaded(
+        "input g();input raw();input k1();input k2();relation h();h():-!g();\
+         relation bad();bad():-raw(),!bad();\
+         relation d();d():-!g(),raw();d():-g(),bad();\
+         relation w1();w1():-g(),!w1(),k1();w1():-g(),!w1(),!k1();w1():-g(),!w1(),k2();w1():-g(),!w1(),!k2();\
+         relation c1();relation c2();relation c3();\
+         c1():-!d(),k1(),!c2();c1():-!d(),k2(),!c2();\
+         c2():-!d(),!k1(),!k2(),!c3();c2():-!d(),k1(),k2(),!c3();\
+         c3():-!d(),!k1(),!c1();c3():-!d(),!k2(),!c1();\
+         relation out();out():-w1();out():-!d(),c1();out():-d();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["out"], &Options::default());
+    let failure = |p: &Problem| matches!(p, Problem::MeaningFailure { .. });
+    match &result {
+        Build::Problem(p) => assert!(
+            failure(p)
+                || matches!(&**p, Problem::Paths { problems, .. } if problems.iter().any(failure)),
+            "{result:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_atom_computed_by_a_local_split_is_pure_only_if_its_live_rules_are() {
+    // A local split on g computes d := raw in both arms, but d's live definition
+    // still mentions `bad` (d :- g, !g, bad is not falsified without a pin on g):
+    // d is not pure, so a split on d must not import bad's loop into
+    // reachability and hide the accepted raw = true worlds' meaning failure.
+    let p = loaded(
+        "input g();input raw();input k1();input k2();relation h();h();\
+         relation bad();bad():-raw(),!bad();\
+         relation d();d():-!g(),raw();d():-g(),raw();d():-g(),!g(),bad();\
+         relation c1();relation c2();relation c3();\
+         c1():-!d(),k1(),!c2();c1():-!d(),k2(),!c2();\
+         c2():-!d(),!k1(),!k2(),!c3();c2():-!d(),k1(),k2(),!c3();\
+         c3():-!d(),!k1(),!c1();c3():-!d(),!k2(),!c1();\
+         relation out();out():-!d(),c1();out():-d();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["out"], &Options::default());
+    if let Build::Ready(plan) = &result {
+        // A complete plan must still run on every input it accepts.
+        for (g, raw) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (k1, k2) in [(false, false), (false, true), (true, false), (true, true)] {
+                let observed = BTreeMap::from([
+                    (key(&p, "g"), g),
+                    (key(&p, "raw"), raw),
+                    (key(&p, "k1"), k1),
+                    (key(&p, "k2"), k2),
+                ]);
+                assert!(
+                    plan.execute_permitted(&observed, Order::Semantic, 10_000)
+                        .is_ok()
+                );
+            }
+        }
+        panic!("raw = true has no interpretation, so no plan is complete: {result:?}");
+    }
+}
