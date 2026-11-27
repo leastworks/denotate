@@ -2,49 +2,118 @@
 //! expressions, substitute constants the checker proves on the path (under H for
 //! classification and processing, keeping a runtime check where a definition is
 //! not implied), split on an input when stuck, and end in a terminal.
+//!
+//! Atoms are dense indices assigned in key order, so iteration order and ties
+//! match key order; path state is a pin array and bitsets. Keys appear only in
+//! emitted nodes, checks and problems.
 use super::*;
+use crate::RuleKey;
+use denotate_check::Inconclusive;
 use q::PathStep;
 
 type Step<T> = Result<std::result::Result<T, Problem>>;
+/// An atom index.
+type A = usize;
 
 #[derive(Debug, Clone)]
+struct Bits(Vec<u64>);
+impl Bits {
+    fn new(n: usize) -> Self {
+        Self(vec![0; n.div_ceil(64)])
+    }
+    fn get(&self, a: A) -> bool {
+        self.0[a / 64] & (1 << (a % 64)) != 0
+    }
+    fn set(&mut self, a: A) {
+        self.0[a / 64] |= 1 << (a % 64);
+    }
+    fn count(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+#[derive(Debug, Clone)]
+struct IRule {
+    body: Vec<(A, bool)>,
+    source: usize,
+}
+/// Index-level expression; keyed on emission.
+#[derive(Debug, Clone)]
+enum ITerm {
+    Constant(bool),
+    Read(A),
+    Not(usize),
+    And(Vec<usize>),
+    Or(Vec<usize>),
+    If {
+        atom: A,
+        then: usize,
+        otherwise: usize,
+    },
+}
+#[derive(Debug, Clone)]
+struct IExpr {
+    nodes: Vec<ITerm>,
+    root: usize,
+}
+impl IExpr {
+    fn constant(v: bool) -> Self {
+        Self {
+            nodes: vec![ITerm::Constant(v)],
+            root: 0,
+        }
+    }
+    fn reads(&self) -> impl Iterator<Item = A> + '_ {
+        self.nodes.iter().filter_map(|n| match n {
+            ITerm::Read(a) | ITerm::If { atom: a, .. } => Some(*a),
+            _ => None,
+        })
+    }
+}
+/// An emitted computation: its expression and the rules it cites.
+#[derive(Debug, Clone)]
+struct Emitted {
+    expression: IExpr,
+    sources: Vec<usize>,
+}
+type Out = BTreeMap<A, Emitted>;
+/// The topological pass of one settle round: path-simplified rules, the
+/// number of unavailable body atoms per atom, and the readers of each atom.
+struct Queue {
+    rules: BTreeMap<A, Vec<IRule>>,
+    missing: BTreeMap<A, usize>,
+    readers: BTreeMap<A, Vec<A>>,
+}
+impl Queue {
+    /// `a` became available: readers with nothing else missing are ready.
+    fn release(&mut self, a: A, ready: &mut Vec<A>) {
+        for r in self.readers.get(&a).into_iter().flatten() {
+            let n = self.missing.get_mut(r).unwrap();
+            *n -= 1;
+            if *n == 0 {
+                ready.push(*r);
+            }
+        }
+    }
+}
+#[derive(Debug, Clone)]
 pub(super) struct State {
-    pins: BTreeMap<AtomKey, bool>,
-    available: BTreeSet<AtomKey>,
+    pins: Vec<Option<bool>>,
+    available: Bits,
     /// Classification constants substituted on this path. At the leaf, exactly
     /// this set is either shown implied or checked at runtime; their bodies are
     /// sequenced so the checks can be evaluated.
-    substituted: BTreeMap<AtomKey, bool>,
-    /// Derived atoms computed from their rules alone, down to inputs (no
-    /// substituted constant below them): every interpretation shares their
-    /// value, so the plan may split on them and the checker may pin them.
-    pure: BTreeSet<AtomKey>,
+    substituted: BTreeMap<A, bool>,
+    /// Derived atoms whose every path-live rule reads inputs and such atoms:
+    /// every interpretation shares their value, so the plan may split on them
+    /// and the checker may pin them.
+    pure: Bits,
     /// Plan splits on this path (group-propagated pins do not count).
     depth: usize,
 }
-impl State {
-    pub(super) fn entry(inputs: &BTreeSet<AtomKey>) -> Self {
-        Self {
-            pins: BTreeMap::new(),
-            available: inputs.clone(),
-            substituted: BTreeMap::new(),
-            pure: BTreeSet::new(),
-            depth: 0,
-        }
-    }
-    fn path(&self) -> PathFacts {
-        self.pins.iter().map(|(k, v)| (k.clone(), *v)).collect()
-    }
-    fn pinned(&self, on: &AtomKey, value: bool) -> Self {
-        let mut s = self.clone();
-        s.pins.insert(on.clone(), value);
-        s
-    }
-}
-pub(super) struct Driver<'e, 'o, 'w> {
+/// What the planner hands the driver, in key terms.
+pub(super) struct Inputs<'e, 'o, 'w> {
     pub engine: &'e q::Engine,
     pub atoms: BTreeMap<AtomKey, GroundAtom>,
-    pub keys_of: BTreeMap<GroundAtom, AtomKey>,
     pub rules: BTreeMap<AtomKey, Vec<Rule>>,
     pub inputs: BTreeSet<AtomKey>,
     pub hypothesis: Option<AtomKey>,
@@ -53,26 +122,146 @@ pub(super) struct Driver<'e, 'o, 'w> {
     pub output_scope: BTreeSet<AtomKey>,
     pub outputs: BTreeSet<AtomKey>,
     pub output_atoms: BTreeSet<GroundAtom>,
+    /// W's at-most-one / exactly-one input groups, propagated by `pin`.
+    pub groups: Vec<(bool, Vec<AtomKey>)>,
     pub options: &'o Options,
+    pub work: Work<'w>,
+}
+pub(super) struct Driver<'e, 'o, 'w> {
+    engine: &'e q::Engine,
+    keys: Vec<AtomKey>,
+    ground: Vec<Option<GroundAtom>>,
+    of_ground: BTreeMap<GroundAtom, A>,
+    rules: Vec<Vec<IRule>>,
+    sources: Vec<RuleKey>,
+    input: Vec<bool>,
+    inputs: Vec<A>,
+    hypothesis: Option<A>,
+    class_targets: Vec<A>,
+    class_scope: Vec<A>,
+    output_scope: Vec<A>,
+    outputs: Vec<A>,
+    output_atoms: BTreeSet<GroundAtom>,
+    groups: Vec<(bool, Vec<A>)>,
+    options: &'o Options,
     pub work: Work<'w>,
     pub nodes: usize,
     pub calls: usize,
     pub splits: usize,
-    /// W's at-most-one / exactly-one input groups, propagated by `pin`.
-    pub groups: Vec<(bool, Vec<AtomKey>)>,
     /// Problems on paths already explored; siblings continue (at most 16 recorded).
     pub problems: Vec<Problem>,
     pub omitted_problems: usize,
     /// Paths that ended without a problem.
     pub resolved: usize,
     /// Inside a local split's arms: no nested local split.
-    pub in_local: bool,
+    in_local: bool,
 }
-impl Driver<'_, '_, '_> {
+impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
+    pub(super) fn new(i: Inputs<'e, 'o, 'w>) -> Self {
+        let mut keys: BTreeSet<AtomKey> = i.atoms.keys().cloned().collect();
+        for rs in i.rules.values() {
+            for r in rs {
+                keys.insert(r.head.clone());
+                keys.extend(r.body.iter().map(|(a, _)| a.clone()));
+            }
+        }
+        for set in [
+            &i.inputs,
+            &i.class_targets,
+            &i.class_scope,
+            &i.output_scope,
+            &i.outputs,
+        ] {
+            keys.extend(set.iter().cloned());
+        }
+        keys.extend(i.hypothesis.iter().cloned());
+        for (_, members) in &i.groups {
+            keys.extend(members.iter().cloned());
+        }
+        let keys: Vec<AtomKey> = keys.into_iter().collect();
+        let of_key: BTreeMap<&AtomKey, A> = keys.iter().enumerate().map(|(n, k)| (k, n)).collect();
+        let ground: Vec<_> = keys.iter().map(|k| i.atoms.get(k).cloned()).collect();
+        let of_ground = ground
+            .iter()
+            .enumerate()
+            .filter_map(|(n, g)| g.clone().map(|g| (g, n)))
+            .collect();
+        let mut rules = vec![vec![]; keys.len()];
+        let mut sources = vec![];
+        for (head, rs) in &i.rules {
+            for r in rs {
+                sources.push(r.source.clone());
+                rules[of_key[head]].push(IRule {
+                    body: r.body.iter().map(|(a, p)| (of_key[a], *p)).collect(),
+                    source: sources.len() - 1,
+                });
+            }
+        }
+        let index = |ks: &BTreeSet<AtomKey>| ks.iter().map(|k| of_key[k]).collect::<Vec<_>>();
+        let mut input = vec![false; keys.len()];
+        for k in &i.inputs {
+            input[of_key[k]] = true;
+        }
+        Self {
+            engine: i.engine,
+            ground,
+            of_ground,
+            rules,
+            sources,
+            input,
+            inputs: index(&i.inputs),
+            hypothesis: i.hypothesis.as_ref().map(|h| of_key[h]),
+            class_targets: index(&i.class_targets),
+            class_scope: index(&i.class_scope),
+            output_scope: index(&i.output_scope),
+            outputs: index(&i.outputs),
+            output_atoms: i.output_atoms,
+            groups: i
+                .groups
+                .iter()
+                .map(|(exact, ms)| (*exact, ms.iter().map(|m| of_key[m]).collect()))
+                .collect(),
+            options: i.options,
+            work: i.work,
+            nodes: 0,
+            calls: 0,
+            splits: 0,
+            problems: vec![],
+            omitted_problems: 0,
+            resolved: 0,
+            in_local: false,
+            keys,
+        }
+    }
+    pub(super) fn entry(&self) -> State {
+        let n = self.keys.len();
+        let mut available = Bits::new(n);
+        for a in &self.inputs {
+            available.set(*a);
+        }
+        State {
+            pins: vec![None; n],
+            available,
+            substituted: BTreeMap::new(),
+            pure: Bits::new(n),
+            depth: 0,
+        }
+    }
+    fn key(&self, a: A) -> AtomKey {
+        self.keys[a].clone()
+    }
+    fn path(&self, s: &State) -> PathFacts {
+        s.pins
+            .iter()
+            .enumerate()
+            .filter_map(|(a, v)| v.map(|v| (self.key(a), v)))
+            .collect()
+    }
     fn runtime(&self, s: &State) -> q::RuntimePath {
         s.pins
             .iter()
-            .map(|(k, v)| (self.atoms[k].clone(), *v))
+            .enumerate()
+            .filter_map(|(a, v)| Some((self.ground[a].clone()?, (*v)?)))
             .collect()
     }
     fn oracle(
@@ -86,45 +275,140 @@ impl Driver<'_, '_, '_> {
         let path = self.runtime(s);
         self.engine.planning_path_step(&path, outputs, hypothesis)
     }
-    /// The rules of `k` on this path: a rule with a literal its pins falsify is
+    /// The rules of `a` on this path: a rule with a literal its pins falsify is
     /// dead, and literals they satisfy are dropped.
-    fn simplified(&mut self, k: &AtomKey, s: &State) -> Result<Vec<Rule>> {
+    fn simplified(&mut self, a: A, s: &State) -> Result<Vec<IRule>> {
         let mut out = vec![];
-        for r in self.rules.get(k).into_iter().flatten() {
+        for r in &self.rules[a] {
             self.work.tick(r.body.len() + 1)?;
             if r.body
                 .iter()
-                .any(|(a, p)| s.pins.get(a).is_some_and(|v| v != p))
+                .any(|(b, p)| s.pins[*b].is_some_and(|v| v != *p))
             {
                 continue;
             }
-            let mut r = r.clone();
-            r.body.retain(|(a, _)| !s.pins.contains_key(a));
-            out.push(r);
+            out.push(IRule {
+                body: r
+                    .body
+                    .iter()
+                    .filter(|(b, _)| s.pins[*b].is_none())
+                    .copied()
+                    .collect(),
+                source: r.source,
+            });
         }
         Ok(out)
     }
-    fn emit(&mut self, nodes: &mut BTreeMap<AtomKey, Node>, node: Node) -> Result<()> {
+    /// An expression over available values: true if a live rule is
+    /// unconditional; none if any live rule reads an unavailable atom.
+    fn expression(&mut self, rs: &[IRule], s: &State) -> Result<Option<IExpr>> {
+        let mut bodies = vec![];
+        let mut unavailable = false;
+        for r in rs {
+            self.work.tick(r.body.len() + 1)?;
+            if r.body.is_empty() {
+                return Ok(Some(IExpr::constant(true)));
+            }
+            unavailable |= r.body.iter().any(|(b, _)| !s.available.get(*b));
+            bodies.push(r.body.clone());
+        }
+        if unavailable {
+            return Ok(None);
+        }
+        bodies.sort();
+        bodies.dedup();
+        let mut nodes = vec![];
+        let mut alternatives = vec![];
+        for body in bodies {
+            let mut terms = vec![];
+            for (b, p) in body {
+                nodes.push(ITerm::Read(b));
+                if !p {
+                    nodes.push(ITerm::Not(nodes.len() - 1));
+                }
+                terms.push(nodes.len() - 1);
+            }
+            nodes.push(ITerm::And(terms));
+            alternatives.push(nodes.len() - 1);
+        }
+        nodes.push(ITerm::Or(alternatives));
+        self.work.tick(nodes.len())?;
+        let root = nodes.len() - 1;
+        Ok(Some(IExpr { nodes, root }))
+    }
+    fn keyed(&self, e: &IExpr) -> Expression {
+        Expression {
+            nodes: e
+                .nodes
+                .iter()
+                .map(|n| match n {
+                    ITerm::Constant(v) => Term::Constant(*v),
+                    ITerm::Read(a) => Term::Read(self.key(*a)),
+                    ITerm::Not(i) => Term::Not(*i),
+                    ITerm::And(xs) => Term::And(xs.clone()),
+                    ITerm::Or(xs) => Term::Or(xs.clone()),
+                    ITerm::If {
+                        atom,
+                        then,
+                        otherwise,
+                    } => Term::If {
+                        atom: self.key(*atom),
+                        when_true: *then,
+                        when_false: *otherwise,
+                    },
+                })
+                .collect(),
+            root: e.root,
+        }
+    }
+    fn nodes_of(&self, out: &Out) -> BTreeMap<AtomKey, Node> {
+        out.iter()
+            .map(|(a, e)| {
+                let k = self.key(*a);
+                let expression = self.keyed(&e.expression);
+                let node = Node {
+                    id: k.clone(),
+                    inputs: dependencies(&expression),
+                    sources: e.sources.iter().map(|r| self.sources[*r].clone()).collect(),
+                    operation: Operation::Compute {
+                        output: k.clone(),
+                        expression,
+                    },
+                };
+                (k, node)
+            })
+            .collect()
+    }
+    fn all_sources(&self, a: A) -> Vec<usize> {
+        self.rules[a].iter().map(|r| r.source).collect()
+    }
+    fn emit(&mut self, out: &mut Out, a: A, expression: IExpr, sources: Vec<usize>) -> Result<()> {
         room(self.nodes, self.options.max_nodes, "nodes")?;
         self.nodes += 1;
-        nodes.insert(node.id.clone(), node);
+        out.insert(
+            a,
+            Emitted {
+                expression,
+                sources,
+            },
+        );
         Ok(())
     }
     /// Unavailable atoms the targets still need on this path.
-    fn needed(&mut self, s: &State, targets: &BTreeSet<AtomKey>) -> Result<BTreeSet<AtomKey>> {
-        let mut pending: Vec<_> = targets
+    fn needed(&mut self, s: &State, targets: &[A]) -> Result<BTreeSet<A>> {
+        let mut pending: Vec<A> = targets
             .iter()
-            .filter(|k| !s.available.contains(*k))
-            .cloned()
+            .copied()
+            .filter(|a| !s.available.get(*a))
             .collect();
         let mut needed = BTreeSet::new();
-        while let Some(k) = pending.pop() {
+        while let Some(a) = pending.pop() {
             self.work.tick(1)?;
-            if s.available.contains(&k) || !needed.insert(k.clone()) {
+            if s.available.get(a) || !needed.insert(a) {
                 continue;
             }
-            for r in self.simplified(&k, s)? {
-                pending.extend(r.body.iter().map(|(a, _)| a.clone()));
+            for r in self.simplified(a, s)? {
+                pending.extend(r.body.iter().map(|(b, _)| *b));
             }
         }
         Ok(needed)
@@ -135,20 +419,19 @@ impl Driver<'_, '_, '_> {
     fn substitute(
         &mut self,
         s: &mut State,
-        constants: &BTreeMap<AtomKey, bool>,
-        mut processing: Option<&mut BTreeMap<AtomKey, bool>>,
-        nodes: &mut BTreeMap<AtomKey, Node>,
+        constants: &BTreeMap<A, bool>,
+        mut processing: Option<&mut BTreeMap<A, bool>>,
+        out: &mut Out,
     ) -> Result<()> {
-        for (k, v) in constants {
-            if s.available.contains(k) {
+        for (&a, &v) in constants {
+            if s.available.get(a) {
                 continue;
             }
-            let rs = self.rules.get(k).cloned().unwrap_or_default();
-            self.emit(nodes, constant_node(k, *v, &rs))?;
-            s.available.insert(k.clone());
+            self.emit(out, a, IExpr::constant(v), self.all_sources(a))?;
+            s.available.set(a);
             match processing.as_deref_mut() {
-                Some(map) => map.insert(k.clone(), *v),
-                None => s.substituted.insert(k.clone(), *v),
+                Some(map) => map.insert(a, v),
+                None => s.substituted.insert(a, v),
             };
         }
         Ok(())
@@ -159,22 +442,21 @@ impl Driver<'_, '_, '_> {
     fn settle(
         &mut self,
         s: &mut State,
-        targets: &BTreeSet<AtomKey>,
+        targets: &[A],
         classification: bool,
-        nodes: &mut BTreeMap<AtomKey, Node>,
-    ) -> Result<Vec<AtomKey>> {
-        // Stuck atoms whose local split failed in this pass (not retried).
+        out: &mut Out,
+    ) -> Result<Vec<A>> {
+        // Stuck atoms whose component's local split emitted nothing in this
+        // pass (not retried).
         let mut tried = BTreeSet::new();
         loop {
-            let mut all = targets.clone();
-            let bodies: Vec<_> = if classification {
-                s.substituted.keys().cloned().collect()
-            } else {
-                vec![]
-            };
-            for k in bodies {
-                for r in self.simplified(&k, s)? {
-                    all.extend(r.body.iter().map(|(a, _)| a.clone()));
+            let mut all: Vec<A> = targets.to_vec();
+            if classification {
+                let bodies: Vec<A> = s.substituted.keys().copied().collect();
+                for a in bodies {
+                    for r in self.simplified(a, s)? {
+                        all.extend(r.body.iter().map(|(b, _)| *b));
+                    }
                 }
             }
             // Incremental topological pass: rules simplified once, a count of
@@ -185,89 +467,143 @@ impl Driver<'_, '_, '_> {
             }
             let mut rules = BTreeMap::new();
             let mut missing = BTreeMap::new();
-            let mut readers: BTreeMap<AtomKey, Vec<AtomKey>> = BTreeMap::new();
-            for k in &needed {
-                let rs = self.simplified(k, s)?;
-                let deps: BTreeSet<_> = rs
+            let mut readers: BTreeMap<A, Vec<A>> = BTreeMap::new();
+            for &a in &needed {
+                let rs = self.simplified(a, s)?;
+                let deps: BTreeSet<A> = rs
                     .iter()
-                    .flat_map(|r| r.body.iter().map(|(a, _)| a.clone()))
-                    .filter(|a| !s.available.contains(a))
+                    .flat_map(|r| r.body.iter().map(|(b, _)| *b))
+                    .filter(|b| !s.available.get(*b))
                     .collect();
                 for d in &deps {
-                    readers.entry(d.clone()).or_default().push(k.clone());
+                    readers.entry(*d).or_default().push(a);
                 }
-                missing.insert(k.clone(), deps.len());
-                rules.insert(k.clone(), rs);
+                missing.insert(a, deps.len());
+                rules.insert(a, rs);
             }
-            let mut ready: Vec<_> = missing
+            let mut ready: Vec<A> = missing
                 .iter()
                 .filter(|(_, n)| **n == 0)
-                .map(|(k, _)| k.clone())
+                .map(|(a, _)| *a)
                 .collect();
-            while let Some(k) = ready.pop() {
-                self.work.tick(1)?;
-                if s.available.contains(&k) {
-                    continue;
-                }
-                let rs = &rules[&k];
-                let Some(e) = crate::search::expression(rs, &s.available, &mut self.work)? else {
-                    continue;
-                };
-                // Pure: every live rule (not only the expression the plan
-                // uses) reads inputs and pure atoms, so the atom's live
-                // definition is acyclic on this path down to inputs.
-                if self.reads_pure(rs, s) {
-                    s.pure.insert(k.clone());
-                }
-                let rs = rs.clone();
-                self.emit(nodes, compute_node(&k, e, &rs))?;
-                s.available.insert(k.clone());
-                for r in readers.get(&k).into_iter().flatten() {
-                    let n = missing.get_mut(r).unwrap();
-                    *n -= 1;
-                    if *n == 0 {
-                        ready.push(r.clone());
-                    }
-                }
-            }
-            let needed: BTreeSet<_> = needed
+            let mut queue = Queue {
+                rules,
+                missing,
+                readers,
+            };
+            self.drain(s, &mut queue, &mut ready, out)?;
+            let stuck: Vec<A> = needed
                 .into_iter()
-                .filter(|k| !s.available.contains(k))
+                .filter(|a| !s.available.get(*a))
                 .collect();
-            if needed.is_empty() {
+            if stuck.is_empty() {
                 // Checked bodies may have grown the target set: recompute.
                 if classification && !s.substituted.is_empty() {
                     continue;
                 }
                 return Ok(vec![]);
             }
-            let needed: Vec<_> = needed.into_iter().collect();
-            if self.local_split(s, &needed, &mut tried, nodes)? {
+            // One round of local splits, one per strongly connected component
+            // of the stuck atoms, dependencies first. What a split computes
+            // feeds the ready queue, so its readers sequence before the next
+            // component is tried; the closure is rebuilt once per round, not
+            // once per split, and a large cycle is tried once, not per atom.
+            let mut progress = false;
+            for component in self.stuck_components(&stuck, &queue)? {
+                let open: Vec<A> = component
+                    .into_iter()
+                    .filter(|a| !s.available.get(*a))
+                    .collect();
+                // Members are marked tried only when the split emitted nothing:
+                // a component it partly settles is retried on its remainder.
+                if open.iter().all(|a| tried.contains(a)) {
+                    continue;
+                }
+                let emitted = self.local_split(s, &open, out)?;
+                if emitted.is_empty() {
+                    tried.extend(open);
+                }
+                progress |= !emitted.is_empty();
+                for a in emitted {
+                    queue.release(a, &mut ready);
+                }
+                self.drain(s, &mut queue, &mut ready, out)?;
+            }
+            if !progress {
+                return Ok(stuck);
+            }
+        }
+    }
+    /// The stuck atoms' strongly connected components over their unavailable
+    /// body atoms, dependencies first, members in key order.
+    fn stuck_components(&mut self, stuck: &[A], q: &Queue) -> Result<Vec<Vec<A>>> {
+        let index: BTreeMap<A, usize> = stuck.iter().enumerate().map(|(i, a)| (*a, i)).collect();
+        let mut edges = vec![vec![]; stuck.len()];
+        for (i, a) in stuck.iter().enumerate() {
+            for r in &q.rules[a] {
+                self.work.tick(r.body.len() + 1)?;
+                edges[i].extend(r.body.iter().filter_map(|(b, _)| index.get(b).copied()));
+            }
+        }
+        let component = components(&edges);
+        // Kosaraju numbers components readers first: dependencies have the
+        // highest numbers.
+        let mut groups: BTreeMap<std::cmp::Reverse<usize>, Vec<A>> = BTreeMap::new();
+        for (i, a) in stuck.iter().enumerate() {
+            groups
+                .entry(std::cmp::Reverse(component[i]))
+                .or_default()
+                .push(*a);
+        }
+        Ok(groups.into_values().collect())
+    }
+    /// Emit every ready atom whose rules give an expression, releasing its
+    /// readers.
+    fn drain(
+        &mut self,
+        s: &mut State,
+        q: &mut Queue,
+        ready: &mut Vec<A>,
+        out: &mut Out,
+    ) -> Result<()> {
+        while let Some(a) = ready.pop() {
+            self.work.tick(1)?;
+            if s.available.get(a) {
                 continue;
             }
-            return Ok(needed);
+            let rs = &q.rules[&a];
+            let Some(e) = self.expression(rs, s)? else {
+                continue;
+            };
+            // Pure: every live rule (not only the expression the plan uses)
+            // reads inputs and pure atoms, so the atom's live definition is
+            // acyclic on this path down to inputs.
+            if self.reads_pure(rs, s) {
+                s.pure.set(a);
+            }
+            let sources = rs.iter().map(|r| r.source).collect();
+            self.emit(out, a, e, sources)?;
+            s.available.set(a);
+            q.release(a, ready);
         }
+        Ok(())
     }
     /// Unsequenced atoms of `scope` on an odd loop (then no interpretation need
     /// extend the computed values).
-    fn odd_remainder(&mut self, s: &State, scope: &BTreeSet<AtomKey>) -> Result<Vec<AtomKey>> {
-        let rest: Vec<_> = scope
+    fn odd_remainder(&mut self, s: &State, scope: &[A]) -> Result<Vec<A>> {
+        let rest: Vec<A> = scope
             .iter()
-            .filter(|k| !s.available.contains(*k) && self.rules.contains_key(*k))
-            .cloned()
+            .copied()
+            .filter(|a| !s.available.get(*a) && !self.rules[*a].is_empty())
             .collect();
-        let index: BTreeMap<_, _> = rest
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (k.clone(), i))
-            .collect();
+        let index: BTreeMap<A, usize> = rest.iter().enumerate().map(|(i, a)| (*a, i)).collect();
         // Parity-doubled graph: (atom, parity) -> (body atom, parity ^ negative).
         let n = rest.len() * 2;
         let mut edges = vec![vec![]; n];
-        for (i, k) in rest.iter().enumerate() {
-            for r in self.simplified(k, s)? {
-                for (a, p) in &r.body {
-                    if let Some(j) = index.get(a) {
+        for (i, a) in rest.iter().enumerate() {
+            for r in self.simplified(*a, s)? {
+                for (b, p) in &r.body {
+                    if let Some(j) = index.get(b) {
                         let flip = usize::from(!p);
                         for parity in 0..2 {
                             edges[2 * i + parity].push(2 * j + (parity ^ flip));
@@ -283,46 +619,33 @@ impl Driver<'_, '_, '_> {
             .iter()
             .enumerate()
             .filter(|(i, _)| component[2 * i] == component[2 * i + 1])
-            .map(|(_, k)| k.clone())
+            .map(|(_, a)| *a)
             .collect())
     }
-    fn dependencies(
-        &mut self,
-        s: &State,
-        atoms: &[AtomKey],
-    ) -> Result<Vec<(AtomKey, AtomKey, bool)>> {
-        let mut out = vec![];
-        for k in atoms {
-            for r in self.simplified(k, s)? {
-                out.extend(r.body.iter().map(|(a, p)| (k.clone(), a.clone(), *p)));
-            }
-        }
-        Ok(out)
-    }
-    /// An unpinned input whose value lets stuck atoms sequence in at least one
-    /// arm; the most such atoms over both arms, then the first in key order.
     /// Pin `on`, propagating W's input groups: a member set true sets its
     /// siblings false; an exactly-one group with one member left sets it true.
-    fn pin(&mut self, s: &State, on: &AtomKey, value: bool) -> Result<State> {
-        let mut child = s.pinned(on, value);
+    fn pin(&mut self, s: &State, on: A, value: bool) -> Result<State> {
+        let mut child = s.clone();
+        child.pins[on] = Some(value);
         loop {
             let mut changed = false;
             for (exact, members) in &self.groups {
                 self.work.tick(members.len())?;
-                if members.iter().any(|m| child.pins.get(m) == Some(&true)) {
+                if members.iter().any(|m| child.pins[*m] == Some(true)) {
                     for m in members {
-                        if !child.pins.contains_key(m) {
-                            child.pins.insert(m.clone(), false);
+                        if child.pins[*m].is_none() {
+                            child.pins[*m] = Some(false);
                             changed = true;
                         }
                     }
                 } else if *exact {
-                    let open: Vec<_> = members
+                    let open: Vec<A> = members
                         .iter()
-                        .filter(|m| !child.pins.contains_key(*m))
+                        .copied()
+                        .filter(|m| child.pins[*m].is_none())
                         .collect();
-                    if open.len() == 1 && members.iter().all(|m| child.pins.get(m) != Some(&true)) {
-                        child.pins.insert(open[0].clone(), true);
+                    if open.len() == 1 {
+                        child.pins[open[0]] = Some(true);
                         changed = true;
                     }
                 }
@@ -335,162 +658,214 @@ impl Driver<'_, '_, '_> {
     /// An unpinned input, or a pure computed atom, whose value cuts the stuck
     /// atoms' rules or lets them sequence in at least one arm; the most rules
     /// killed plus atoms sequenced over both arms, then the first in key order.
-    fn split_input(&mut self, s: &State, stuck: &[AtomKey]) -> Result<Option<AtomKey>> {
+    fn split_input(&mut self, s: &State, stuck: &[A]) -> Result<Option<A>> {
         if s.depth >= self.options.max_split_depth {
             return Ok(None);
         }
         let (candidates, seen) = self.candidates(s, stuck)?;
-        let stuck: BTreeSet<_> = stuck.iter().cloned().collect();
-        let mut best: Option<(usize, AtomKey)> = None;
-        for i in candidates
+        let mut best: Option<(usize, A)> = None;
+        for c in candidates
             .into_iter()
             .take(self.options.max_split_candidates)
         {
             let mut score = 0;
             for value in [true, false] {
-                let mut child = self.pin(s, &i, value)?;
-                for k in &seen {
-                    let before = self.simplified(k, s)?.len();
-                    score += before - self.simplified(k, &child)?.len();
+                let mut child = self.pin(s, c, value)?;
+                for &a in &seen {
+                    let before = self.simplified(a, s)?.len();
+                    score += before - self.simplified(a, &child)?.len();
                 }
                 let mut scratch = BTreeMap::new();
-                let before = child.available.len();
-                // Structural only: no constants, no checker call.
-                let saved = self.nodes;
-                self.settle(&mut child, &stuck, false, &mut scratch)?;
-                self.nodes = saved;
-                score += child.available.len() - before;
+                let before = child.available.count();
+                // Structural only: no constants, no checker call, and no local
+                // splits (each would re-walk the stuck closure per candidate).
+                let saved = (self.nodes, self.in_local);
+                self.in_local = true;
+                let result = self.settle(&mut child, stuck, false, &mut scratch);
+                (self.nodes, self.in_local) = saved;
+                result?;
+                score += child.available.count() - before;
             }
             if score > 0 && best.as_ref().is_none_or(|(b, _)| score > *b) {
-                best = Some((score, i));
+                best = Some((score, c));
             }
         }
-        Ok(best.map(|(_, i)| i))
+        Ok(best.map(|(_, c)| c))
     }
-    /// Unpinned inputs and pure computed atoms in the rules the stuck atoms
-    /// still need, with the atoms of that closure.
-    fn candidates(
-        &mut self,
-        s: &State,
-        stuck: &[AtomKey],
-    ) -> Result<(BTreeSet<AtomKey>, BTreeSet<AtomKey>)> {
+    /// Unpinned inputs and pure computed atoms not constant on the path, in the
+    /// rules the stuck atoms still need, with the atoms of that closure.
+    fn candidates(&mut self, s: &State, stuck: &[A]) -> Result<(BTreeSet<A>, BTreeSet<A>)> {
         let mut candidates = BTreeSet::new();
         let mut seen = BTreeSet::new();
-        let mut pending: Vec<_> = stuck.to_vec();
-        while let Some(k) = pending.pop() {
+        let mut pending: Vec<A> = stuck.to_vec();
+        while let Some(a) = pending.pop() {
             self.work.tick(1)?;
-            if !seen.insert(k.clone()) {
+            if !seen.insert(a) {
                 continue;
             }
-            for r in self.simplified(&k, s)? {
-                for (a, _) in &r.body {
-                    if s.pins.contains_key(a) {
+            for r in self.simplified(a, s)? {
+                for &(b, _) in &r.body {
+                    if s.pins[b].is_some() {
                         continue;
                     }
-                    if self.inputs.contains(a) || s.pure.contains(a) {
-                        candidates.insert(a.clone());
-                    } else if !s.available.contains(a) {
-                        pending.push(a.clone());
+                    if self.input[b] {
+                        candidates.insert(b);
+                    } else if s.pure.get(b) {
+                        // A pure atom constant on the path (a fact, or no live
+                        // rule) has one possible arm: no split.
+                        let rs = self.simplified(b, s)?;
+                        if !rs.is_empty() && rs.iter().all(|r| !r.body.is_empty()) {
+                            candidates.insert(b);
+                        }
+                    } else if !s.available.get(b) {
+                        pending.push(b);
                     }
                 }
             }
         }
         Ok((candidates, seen))
     }
-    /// A local split: if pinning a candidate lets stuck atoms sequence in both
-    /// arms (structurally, no constants), compute them in place as
-    /// `if c then e1 else e2`; each arm's expression is exact for the messages
-    /// in that arm, so the combination is exact for all. No plan branch, so
-    /// independent guarded cycles (one per element, say) stay linear.
-    fn local_split(
-        &mut self,
-        s: &mut State,
-        stuck: &[AtomKey],
-        tried: &mut BTreeSet<AtomKey>,
-        nodes: &mut BTreeMap<AtomKey, Node>,
-    ) -> Result<bool> {
+    /// A local split: if pinning a candidate lets atoms of the stuck component
+    /// `xs` sequence in both arms (structurally, no constants), compute what
+    /// both arms computed in place as `if c then e1 else e2`; each arm's
+    /// expression is exact for the messages in that arm, so the combination is
+    /// exact for all. No plan branch, so independent guarded cycles (one per
+    /// element, say) stay linear. The arms sequence only the component's
+    /// closure: guarded cycles are usually local (one element's), so this stays
+    /// cheap. Returns the emitted atoms.
+    fn local_split(&mut self, s: &mut State, xs: &[A], out: &mut Out) -> Result<Vec<A>> {
         if self.in_local {
-            return Ok(false);
+            return Ok(vec![]);
         }
-        // Per stuck atom, with arms that sequence only its own closure: guarded
-        // cycles are usually local (one element's), so this stays cheap.
-        for x in stuck {
-            if !tried.insert(x.clone()) {
-                continue;
-            }
-            let (candidates, _) = self.candidates(s, std::slice::from_ref(x))?;
-            let targets = BTreeSet::from([x.clone()]);
-            for c in candidates
-                .into_iter()
-                .take(self.options.max_split_candidates)
-            {
-                let saved = self.nodes;
-                self.in_local = true;
-                let mut arms = vec![];
-                for value in [true, false] {
-                    let result = self.pin(s, &c, value).and_then(|mut child| {
-                        let mut scratch = BTreeMap::new();
-                        self.settle(&mut child, &targets, false, &mut scratch)
-                            .map(|_| scratch)
-                    });
-                    match result {
-                        // Only atoms both arms compute are emitted: if the first
-                        // arm leaves x open, the second cannot help.
-                        Ok(scratch) if value && !scratch.contains_key(x) => break,
-                        Ok(scratch) => arms.push(scratch),
-                        Err(e) => {
-                            self.in_local = false;
-                            self.nodes = saved;
-                            return Err(e);
-                        }
+        let (candidates, _) = self.candidates(s, xs)?;
+        for c in candidates
+            .into_iter()
+            .take(self.options.max_split_candidates)
+        {
+            let saved = self.nodes;
+            self.in_local = true;
+            let mut arms = vec![];
+            for value in [true, false] {
+                let result = self.pin(s, c, value).and_then(|mut child| {
+                    let mut scratch = BTreeMap::new();
+                    self.settle(&mut child, xs, false, &mut scratch)
+                        .map(|_| scratch)
+                });
+                match result {
+                    // Only atoms both arms compute are emitted: if the first
+                    // arm leaves the component open, the second cannot help.
+                    Ok(scratch) if value && !xs.iter().any(|x| scratch.contains_key(x)) => {
+                        break;
+                    }
+                    Ok(scratch) => arms.push(scratch),
+                    Err(e) => {
+                        self.in_local = false;
+                        self.nodes = saved;
+                        return Err(e);
                     }
                 }
-                self.in_local = false;
-                self.nodes = saved;
-                if arms.len() == 2 && self.combine(s, &c, &arms[0], &arms[1], nodes)? {
-                    return Ok(true);
+            }
+            self.in_local = false;
+            self.nodes = saved;
+            if arms.len() == 2 {
+                let emitted = self.combine(s, c, &arms[0], &arms[1], out)?;
+                if !emitted.is_empty() {
+                    return Ok(emitted);
                 }
             }
         }
-        Ok(false)
+        Ok(vec![])
+    }
+    /// `a`'s expression in `arm`, appended to `nodes`, with reads of atoms not
+    /// available on the path inlined from the arm (acyclic, so this ends);
+    /// none if such a read is not computed in the arm. Returns the root.
+    fn inline(
+        &mut self,
+        arm: &Out,
+        a: A,
+        s: &State,
+        nodes: &mut Vec<ITerm>,
+        memo: &mut BTreeMap<A, usize>,
+    ) -> Result<Option<usize>> {
+        if let Some(&i) = memo.get(&a) {
+            return Ok(Some(i));
+        }
+        let Some(emitted) = arm.get(&a) else {
+            return Ok(None);
+        };
+        let e = &emitted.expression;
+        let mut map = vec![0; e.nodes.len()];
+        for (k, n) in e.nodes.iter().enumerate() {
+            self.work.tick(1)?;
+            let term = match n {
+                ITerm::Read(b) if !s.available.get(*b) => {
+                    let Some(i) = self.inline(arm, *b, s, nodes, memo)? else {
+                        return Ok(None);
+                    };
+                    map[k] = i;
+                    continue;
+                }
+                ITerm::If { atom, .. } if !s.available.get(*atom) => return Ok(None),
+                ITerm::Constant(v) => ITerm::Constant(*v),
+                ITerm::Read(b) => ITerm::Read(*b),
+                ITerm::Not(i) => ITerm::Not(map[*i]),
+                ITerm::And(xs) => ITerm::And(xs.iter().map(|i| map[*i]).collect()),
+                ITerm::Or(xs) => ITerm::Or(xs.iter().map(|i| map[*i]).collect()),
+                ITerm::If {
+                    atom,
+                    then,
+                    otherwise,
+                } => ITerm::If {
+                    atom: *atom,
+                    then: map[*then],
+                    otherwise: map[*otherwise],
+                },
+            };
+            nodes.push(term);
+            map[k] = nodes.len() - 1;
+        }
+        let root = map[e.root];
+        memo.insert(a, root);
+        Ok(Some(root))
     }
     /// Emit, as `if c then .. else ..`, every atom both arms computed whose
-    /// combined expression reads only available values. True if any.
-    fn combine(
-        &mut self,
-        s: &mut State,
-        c: &AtomKey,
-        t: &BTreeMap<AtomKey, Node>,
-        f: &BTreeMap<AtomKey, Node>,
-        nodes: &mut BTreeMap<AtomKey, Node>,
-    ) -> Result<bool> {
-        let mut emitted = false;
+    /// combined expression reads only available values; returns them.
+    fn combine(&mut self, s: &mut State, c: A, t: &Out, f: &Out, out: &mut Out) -> Result<Vec<A>> {
         let mut done = vec![];
         loop {
             let mut progress = false;
-            for (k, tn) in t {
+            for &a in t.keys() {
                 self.work.tick(1)?;
-                if s.available.contains(k) {
+                if s.available.get(a) {
                     continue;
                 }
-                let Some(fn_) = f.get(k) else { continue };
-                let (
-                    Operation::Compute { expression: te, .. },
-                    Operation::Compute { expression: fe, .. },
-                ) = (&tn.operation, &fn_.operation)
-                else {
+                if !f.contains_key(&a) {
+                    continue;
+                }
+                // Each arm's expression, with reads of atoms not yet available
+                // inlined from the same arm: the arms may compute a pair in
+                // opposite orders (x :- c, !y; y :- !c, !x), so the plain
+                // conditionals would read each other.
+                let mut nodes = vec![];
+                let then = self.inline(t, a, s, &mut nodes, &mut BTreeMap::new())?;
+                let otherwise = self.inline(f, a, s, &mut nodes, &mut BTreeMap::new())?;
+                let (Some(then), Some(otherwise)) = (then, otherwise) else {
                     continue;
                 };
-                let e = conditional(c, te, fe);
-                if !dependencies(&e).iter().all(|d| s.available.contains(d)) {
+                nodes.push(ITerm::If {
+                    atom: c,
+                    then,
+                    otherwise,
+                });
+                let root = nodes.len() - 1;
+                let e = IExpr { nodes, root };
+                if !e.reads().all(|b| s.available.get(b)) {
                     continue;
                 }
-                let rs = self.rules.get(k).cloned().unwrap_or_default();
-                self.emit(nodes, compute_node(k, e, &rs))?;
-                s.available.insert(k.clone());
-                done.push(k.clone());
+                self.emit(out, a, e, self.all_sources(a))?;
+                s.available.set(a);
+                done.push(a);
                 progress = true;
-                emitted = true;
             }
             if !progress {
                 break;
@@ -501,36 +876,39 @@ impl Driver<'_, '_, '_> {
         // atoms settled together (x :- c, !y; y :- !c, !x) qualify, while one
         // reading an unsettled or substituted atom does not.
         let mut rules = BTreeMap::new();
-        for k in &done {
-            rules.insert(k.clone(), self.simplified(k, s)?);
+        for &a in &done {
+            rules.insert(a, self.simplified(a, s)?);
         }
-        let mut together: BTreeSet<AtomKey> = done.into_iter().collect();
+        let mut together: BTreeSet<A> = done.iter().copied().collect();
         loop {
-            let drop: Vec<_> = together
+            let drop: Vec<A> = together
                 .iter()
-                .filter(|k| {
-                    rules[*k].iter().flat_map(|r| r.body.iter()).any(|(a, _)| {
-                        !(self.inputs.contains(a) || s.pure.contains(a) || together.contains(a))
-                    })
+                .copied()
+                .filter(|a| {
+                    rules[a]
+                        .iter()
+                        .flat_map(|r| r.body.iter())
+                        .any(|(b, _)| !(self.input[*b] || s.pure.get(*b) || together.contains(b)))
                 })
-                .cloned()
                 .collect();
             if drop.is_empty() {
                 break;
             }
-            for k in drop {
-                together.remove(&k);
+            for a in drop {
+                together.remove(&a);
             }
         }
-        s.pure.extend(together);
-        Ok(emitted)
+        for a in together {
+            s.pure.set(a);
+        }
+        Ok(done)
     }
     /// Every body atom of these (path-simplified) rules is an input or pure.
-    fn reads_pure(&self, rules: &[Rule], s: &State) -> bool {
+    fn reads_pure(&self, rules: &[IRule], s: &State) -> bool {
         rules
             .iter()
             .flat_map(|r| r.body.iter())
-            .all(|(a, _)| self.inputs.contains(a) || s.pure.contains(a))
+            .all(|(b, _)| self.input[*b] || s.pure.get(*b))
     }
     /// Keep a path's problem and let its siblings continue.
     pub(super) fn record(&mut self, p: Problem) {
@@ -540,25 +918,46 @@ impl Driver<'_, '_, '_> {
             self.omitted_problems += 1;
         }
     }
-    fn unresolved(&mut self, phase: &'static str, s: &State, atoms: Vec<AtomKey>) -> Step<()> {
-        let dependencies = self.dependencies(s, &atoms)?;
+    fn unresolved(&mut self, phase: &'static str, s: &State, atoms: Vec<A>) -> Step<()> {
+        let mut dependencies = vec![];
+        for &a in &atoms {
+            for r in self.simplified(a, s)? {
+                dependencies.extend(r.body.iter().map(|(b, p)| (self.key(a), self.key(*b), *p)));
+            }
+        }
         Ok(Err(Problem::Unresolved {
             phase,
-            path: s.path(),
-            atoms,
+            path: self.path(s),
+            atoms: atoms.iter().map(|a| self.key(*a)).collect(),
             dependencies,
         }))
     }
+    fn rejected() -> Region {
+        Region {
+            nodes: BTreeMap::new(),
+            next: Next::Leaf {
+                checks: vec![],
+                terminal: Terminal::Reject,
+                accepted: None,
+            },
+        }
+    }
+    fn inconclusive<T>(&self, s: &State, cause: Inconclusive) -> Step<T> {
+        Ok(Err(Problem::PathInconclusive {
+            path: self.path(s),
+            cause,
+        }))
+    }
     pub(super) fn classify(&mut self, mut s: State) -> Step<Region> {
-        let mut nodes = BTreeMap::new();
-        let Some(h) = self.hypothesis.clone() else {
+        let mut out = BTreeMap::new();
+        let Some(h) = self.hypothesis else {
             // No H: every permitted message is accepted.
             let accepted = match self.accept(s)? {
                 Ok(a) => a,
                 Err(p) => return Ok(Err(p)),
             };
             return Ok(Ok(Region {
-                nodes,
+                nodes: BTreeMap::new(),
                 next: Next::Leaf {
                     checks: vec![],
                     terminal: Terminal::Accept,
@@ -569,26 +968,14 @@ impl Driver<'_, '_, '_> {
         let constants = match self.oracle(&s, None, true)? {
             PathStep::Empty => {
                 self.resolved += 1;
-                return Ok(Ok(Region {
-                    nodes,
-                    next: Next::Leaf {
-                        checks: vec![],
-                        terminal: Terminal::Reject,
-                        accepted: None,
-                    },
-                }));
+                return Ok(Ok(Self::rejected()));
             }
-            PathStep::Inconclusive(cause) => {
-                return Ok(Err(Problem::PathInconclusive {
-                    path: s.path(),
-                    cause,
-                }));
-            }
-            PathStep::Forced { constants } => self.keyed(constants)?,
+            PathStep::Inconclusive(cause) => return self.inconclusive(&s, cause),
+            PathStep::Forced { constants } => self.indexed(constants)?,
         };
-        self.substitute(&mut s, &constants, None, &mut nodes)?;
+        self.substitute(&mut s, &constants, None, &mut out)?;
         let targets = self.class_targets.clone();
-        let stuck = self.settle(&mut s, &targets, true, &mut nodes)?;
+        let stuck = self.settle(&mut s, &targets, true, &mut out)?;
         if stuck.is_empty() {
             let scope = self.class_scope.clone();
             let odd = self.odd_remainder(&s, &scope)?;
@@ -603,29 +990,25 @@ impl Driver<'_, '_, '_> {
                 && match self.discharged(&s, None, true, &substituted)? {
                     q::Discharge::Implied => false,
                     q::Discharge::NotImplied => true,
-                    q::Discharge::Inconclusive(cause) => {
-                        return Ok(Err(Problem::PathInconclusive {
-                            path: s.path(),
-                            cause,
-                        }));
-                    }
+                    q::Discharge::Inconclusive(cause) => return self.inconclusive(&s, cause),
                 };
             let mut checks = vec![];
-            for (k, v) in substituted.into_iter().filter(|_| checked) {
-                let rs = self.simplified(&k, &s)?;
-                match crate::search::expression(&rs, &s.available, &mut self.work)? {
+            for (a, v) in substituted.into_iter().filter(|_| checked) {
+                let rs = self.simplified(a, &s)?;
+                match self.expression(&rs, &s)? {
                     Some(definition) => checks.push(Check {
-                        atom: k,
+                        atom: self.key(a),
                         value: v,
-                        definition,
+                        definition: self.keyed(&definition),
                     }),
                     None => {
                         return Ok(self
-                            .unresolved("classification", &s, vec![k])?
+                            .unresolved("classification", &s, vec![a])?
                             .map(|()| unreachable!()));
                     }
                 }
             }
+            let nodes = self.nodes_of(&out);
             let accepted = match self.accept(s)? {
                 Ok(a) => a,
                 Err(p) => return Ok(Err(p)),
@@ -634,7 +1017,7 @@ impl Driver<'_, '_, '_> {
                 nodes,
                 next: Next::Leaf {
                     checks,
-                    terminal: Terminal::Test(h),
+                    terminal: Terminal::Test(self.key(h)),
                     accepted: Some(Box::new(accepted)),
                 },
             }));
@@ -647,43 +1030,36 @@ impl Driver<'_, '_, '_> {
         room(self.splits, self.options.max_splits, "splits")?;
         self.splits += 1;
         let arm = |this: &mut Self, value: bool| -> Result<Region> {
-            let mut child = this.pin(&s, &on, value)?;
+            let mut child = this.pin(&s, on, value)?;
             child.depth += 1;
             Ok(match this.classify(child)? {
                 Ok(r) => r,
                 Err(p) => {
                     this.record(p);
-                    Region {
-                        nodes: BTreeMap::new(),
-                        next: Next::Leaf {
-                            checks: vec![],
-                            terminal: Terminal::Reject,
-                            accepted: None,
-                        },
-                    }
+                    Self::rejected()
                 }
             })
         };
         let then = arm(self, true)?;
         let otherwise = arm(self, false)?;
         Ok(Ok(Region {
-            nodes,
+            nodes: self.nodes_of(&out),
             next: Next::Split {
-                on,
+                on: self.key(on),
                 then: Box::new(then),
                 otherwise: Box::new(otherwise),
             },
         }))
     }
-    /// Proved constants by key. H itself is never substituted: it is computed
+    /// Proved constants by index. H itself is never substituted: it is computed
     /// from its definition and tested.
-    fn keyed(&mut self, constants: Vec<(GroundAtom, bool)>) -> Result<BTreeMap<AtomKey, bool>> {
+    fn indexed(&mut self, constants: Vec<(GroundAtom, bool)>) -> Result<BTreeMap<A, bool>> {
         let mut out = BTreeMap::new();
-        for (a, v) in constants {
+        for (g, v) in constants {
             self.work.tick(1)?;
-            if let Some(k) = self.keys_of.get(&a) {
-                if !self.inputs.contains(k) && self.hypothesis.as_ref() != Some(k) {
-                    out.insert(k.clone(), v);
+            if let Some(&a) = self.of_ground.get(&g) {
+                if !self.input[a] && self.hypothesis != Some(a) {
+                    out.insert(a, v);
                 }
             }
         }
@@ -694,14 +1070,15 @@ impl Driver<'_, '_, '_> {
         s: &State,
         outputs: Option<&BTreeSet<GroundAtom>>,
         hypothesis: bool,
-        substituted: &BTreeMap<AtomKey, bool>,
+        substituted: &BTreeMap<A, bool>,
     ) -> Result<q::Discharge> {
         room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
         self.calls += 1;
         let path = self.runtime(s);
+        // Substituted atoms come from the checker, so each has a ground atom.
         let constants: Vec<_> = substituted
             .iter()
-            .map(|(k, v)| (self.atoms[k].clone(), *v))
+            .map(|(a, v)| (self.ground[*a].clone().expect("a proved constant"), *v))
             .collect();
         self.engine
             .planning_discharged(&path, outputs, hypothesis, &constants)
@@ -709,7 +1086,6 @@ impl Driver<'_, '_, '_> {
     /// Processing for an accepted leaf's path; checks from classification stay
     /// in force, and only constants with implied definitions are substituted.
     fn accept(&mut self, mut s: State) -> Step<Accepted> {
-        let mut nodes = BTreeMap::new();
         let outputs = self.output_atoms.clone();
         let hypothesis = self.hypothesis.is_some();
         let constants = match self.oracle(&s, Some(&outputs), hypothesis)? {
@@ -720,44 +1096,40 @@ impl Driver<'_, '_, '_> {
                 } else {
                     self.oracle(&s, Some(&BTreeSet::new()), false)?
                 };
-                if matches!(reach, PathStep::Empty) {
-                    self.resolved += 1;
-                }
                 return Ok(match reach {
-                    PathStep::Empty => Ok(Accepted {
-                        nodes,
-                        next: AcceptedNext::Unreachable,
+                    PathStep::Empty => {
+                        self.resolved += 1;
+                        Ok(Accepted {
+                            nodes: BTreeMap::new(),
+                            next: AcceptedNext::Unreachable,
+                        })
+                    }
+                    PathStep::Inconclusive(cause) => return self.inconclusive(&s, cause),
+                    PathStep::Forced { .. } => Err(Problem::MeaningFailure {
+                        path: self.path(&s),
                     }),
-                    PathStep::Inconclusive(cause) => Err(Problem::PathInconclusive {
-                        path: s.path(),
-                        cause,
-                    }),
-                    PathStep::Forced { .. } => Err(Problem::MeaningFailure { path: s.path() }),
                 });
             }
-            PathStep::Inconclusive(cause) => {
-                return Ok(Err(Problem::PathInconclusive {
-                    path: s.path(),
-                    cause,
-                }));
-            }
-            PathStep::Forced { constants } => self.keyed(constants)?,
+            PathStep::Inconclusive(cause) => return self.inconclusive(&s, cause),
+            PathStep::Forced { constants } => self.indexed(constants)?,
         };
         let targets = self.outputs.clone();
         // With the proved constants first; if their substitution is not implied
         // (nothing may reject after acceptance), again without them.
-        let entry = (s.clone(), nodes.clone(), self.nodes);
+        let entry = (s.clone(), self.nodes);
         let mut stuck = vec![];
+        let mut out = BTreeMap::new();
         for substitute in [true, false] {
-            (s, nodes, self.nodes) = entry.clone();
+            (s, self.nodes) = entry.clone();
+            out.clear();
             let mut substituted = BTreeMap::new();
             if substitute {
                 if constants.is_empty() {
                     continue;
                 }
-                self.substitute(&mut s, &constants, Some(&mut substituted), &mut nodes)?;
+                self.substitute(&mut s, &constants, Some(&mut substituted), &mut out)?;
             }
-            stuck = self.settle(&mut s, &targets, false, &mut nodes)?;
+            stuck = self.settle(&mut s, &targets, false, &mut out)?;
             if !stuck.is_empty() {
                 if substitute {
                     continue;
@@ -778,17 +1150,12 @@ impl Driver<'_, '_, '_> {
                 match self.discharged(&s, Some(&outputs), hypothesis, &substituted)? {
                     q::Discharge::Implied => {}
                     q::Discharge::NotImplied => continue,
-                    q::Discharge::Inconclusive(cause) => {
-                        return Ok(Err(Problem::PathInconclusive {
-                            path: s.path(),
-                            cause,
-                        }));
-                    }
+                    q::Discharge::Inconclusive(cause) => return self.inconclusive(&s, cause),
                 }
             }
             self.resolved += 1;
             return Ok(Ok(Accepted {
-                nodes,
+                nodes: self.nodes_of(&out),
                 next: AcceptedNext::Return,
             }));
         }
@@ -800,7 +1167,7 @@ impl Driver<'_, '_, '_> {
         room(self.splits, self.options.max_splits, "splits")?;
         self.splits += 1;
         let arm = |this: &mut Self, value: bool| -> Result<Accepted> {
-            let mut child = this.pin(&s, &on, value)?;
+            let mut child = this.pin(&s, on, value)?;
             child.depth += 1;
             Ok(match this.accept(child)? {
                 Ok(a) => a,
@@ -816,9 +1183,9 @@ impl Driver<'_, '_, '_> {
         let then = arm(self, true)?;
         let otherwise = arm(self, false)?;
         Ok(Ok(Accepted {
-            nodes,
+            nodes: self.nodes_of(&out),
             next: AcceptedNext::Split {
-                on,
+                on: self.key(on),
                 then: Box::new(then),
                 otherwise: Box::new(otherwise),
             },
@@ -874,35 +1241,4 @@ fn components(edges: &[Vec<usize>]) -> Vec<usize> {
         next += 1;
     }
     component
-}
-
-/// `if c then t else f` as one expression; both arms are evaluated.
-fn conditional(c: &AtomKey, t: &Expression, f: &Expression) -> Expression {
-    let mut nodes = t.nodes.clone();
-    let off = nodes.len();
-    for n in &f.nodes {
-        nodes.push(match n {
-            Term::Constant(v) => Term::Constant(*v),
-            Term::Read(k) => Term::Read(k.clone()),
-            Term::Not(i) => Term::Not(i + off),
-            Term::And(xs) => Term::And(xs.iter().map(|i| i + off).collect()),
-            Term::Or(xs) => Term::Or(xs.iter().map(|i| i + off).collect()),
-            Term::If {
-                atom,
-                when_true,
-                when_false,
-            } => Term::If {
-                atom: atom.clone(),
-                when_true: when_true + off,
-                when_false: when_false + off,
-            },
-        });
-    }
-    nodes.push(Term::If {
-        atom: c.clone(),
-        when_true: t.root,
-        when_false: f.root + off,
-    });
-    let root = nodes.len() - 1;
-    Expression { nodes, root }
 }

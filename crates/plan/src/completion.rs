@@ -397,9 +397,8 @@ impl<'a> Planner<'a> {
                 groups.push((exact, members));
             }
         }
-        let mut driver = driver::Driver {
+        let mut driver = driver::Driver::new(driver::Inputs {
             engine: &engine,
-            keys_of,
             atoms,
             rules,
             inputs: inputs.clone(),
@@ -414,16 +413,9 @@ impl<'a> Planner<'a> {
             output_atoms: roots,
             options,
             work,
-            nodes: 0,
-            calls: 0,
-            splits: 0,
             groups,
-            problems: vec![],
-            omitted_problems: 0,
-            resolved: 0,
-            in_local: false,
-        };
-        let root = match driver.classify(driver::State::entry(&inputs))? {
+        });
+        let root = match driver.classify(driver.entry())? {
             Ok(r) => Some(r),
             Err(p) => {
                 driver.record(p);
@@ -467,30 +459,5 @@ impl<'a> Planner<'a> {
             outputs: requested,
             root,
         }))
-    }
-}
-fn constant_node(k: &AtomKey, value: bool, rules: &[Rule]) -> Node {
-    Node {
-        id: k.clone(),
-        inputs: BTreeSet::new(),
-        sources: rules.iter().map(|r| r.source.clone()).collect(),
-        operation: Operation::Compute {
-            output: k.clone(),
-            expression: Expression {
-                nodes: vec![Term::Constant(value)],
-                root: 0,
-            },
-        },
-    }
-}
-fn compute_node(k: &AtomKey, expression: Expression, rules: &[Rule]) -> Node {
-    Node {
-        id: k.clone(),
-        inputs: dependencies(&expression),
-        sources: rules.iter().map(|r| r.source.clone()).collect(),
-        operation: Operation::Compute {
-            output: k.clone(),
-            expression,
-        },
     }
 }

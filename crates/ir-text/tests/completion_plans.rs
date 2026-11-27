@@ -753,3 +753,66 @@ fn an_atom_computed_by_a_local_split_is_pure_only_if_its_live_rules_are() {
         panic!("raw = true has no interpretation, so no plan is complete: {result:?}");
     }
 }
+
+#[test]
+fn a_fact_is_never_a_split_candidate() {
+    // f is a fact: its false arm is impossible, although it would kill both
+    // loop rules and, by key order, win the tie with i. The stuck path splits
+    // on the input only.
+    let p = loaded(
+        "input i();relation f();f();relation x();relation y();\
+         x():-f(),i(),!y();y():-f(),i(),!x();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["x"], &Options::default());
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let Problem::Unresolved { path, .. } = &**problem else {
+        panic!("{result:?}")
+    };
+    assert_eq!(path, &vec![(key(&p, "i"), true)], "{result:?}");
+}
+
+#[test]
+fn a_cycle_partly_settled_by_a_local_split_gets_another_on_its_remainder() {
+    // One component {x, y, z, w} (x reads z through a rule both c arms kill). The
+    // local split on c settles x and y; the remainder {z, w} needs its own local
+    // split on d, so the plan needs no plan-level split at all.
+    let p = loaded(
+        "input c();input d();relation x();relation y();relation z();relation w();\
+         x():-c(),!y();x():-c(),!c(),z();y():-!c(),!x();\
+         z():-d(),!w(),x();w():-!d(),!z(),x();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["z", "w"], &Options::default());
+    let Build::Ready(plan) = &result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(plan.splits(), 0, "{plan:?}");
+}
+
+#[test]
+fn a_guarded_even_loop_is_computed_in_place_by_a_local_split() {
+    // The arms compute x and y in opposite orders; the combined expressions must
+    // not read each other. No plan-level split, and the plan runs on every input.
+    let p = loaded(
+        "input c();relation x();relation y();x():-c(),!y();y():-!c(),!x();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["x", "y"], &Options::default());
+    let Build::Ready(plan) = &result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(plan.splits(), 0, "{plan:?}");
+    for c in [false, true] {
+        let observed = BTreeMap::from([(key(&p, "c"), c)]);
+        let e = plan
+            .execute_permitted(&observed, Order::Semantic, 10_000)
+            .unwrap();
+        let Outcome::Accepted { outputs } = e.outcome else {
+            panic!("{e:?}")
+        };
+        assert_eq!((outputs[&key(&p, "x")], outputs[&key(&p, "y")]), (c, !c));
+    }
+}
