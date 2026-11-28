@@ -553,27 +553,8 @@ impl Engine {
             return Ok(PathStep::Empty);
         }
         if !forced.solved {
-            // No forcing candidate, so forcing never solved: ask directly. Input
-            // pins enter the world context; derived pins (values every
-            // interpretation shares) are assumptions on the encoding.
-            let inputs: RuntimePath = path
-                .iter()
-                .filter(|(a, _)| self.input_relations.contains(&a.relation))
-                .map(|(a, v)| (a.clone(), *v))
-                .collect();
-            let satisfiable =
-                self.symbolic_search_in(&inputs, "completion planning path", 1, |s| {
-                    let encoded = s.encode(&cone, hypothesis)?;
-                    let pins: Vec<_> = derived
-                        .iter()
-                        .map(|(i, v)| {
-                            let l = encoded.encoding.vars[*i];
-                            if *v { l } else { !l }
-                        })
-                        .collect();
-                    Ok(s.solve(&[encoded.gate], &pins)?.then_some(()))
-                })?;
-            match satisfiable {
+            // No forcing candidate, so forcing never solved: ask directly.
+            match self.planning_solve(path, &cone, &derived, hypothesis)? {
                 Search::Exists(()) => {}
                 Search::None => return Ok(PathStep::Empty),
                 Search::Inconclusive(c) => return Ok(PathStep::Inconclusive(c)),
@@ -589,6 +570,57 @@ impl Engine {
                 .filter(|(a, _)| members.contains(a))
                 .collect(),
         })
+    }
+    /// One solve: does the scope have an interpretation on `path` (with H when
+    /// asked)? Input pins enter the world context; derived pins (values every
+    /// interpretation shares) are assumptions on the encoding.
+    fn planning_solve(
+        &self,
+        path: &RuntimePath,
+        cone: &Cone,
+        derived: &[(usize, bool)],
+        hypothesis: bool,
+    ) -> Result<Search<()>> {
+        let inputs: RuntimePath = path
+            .iter()
+            .filter(|(a, _)| self.input_relations.contains(&a.relation))
+            .map(|(a, v)| (a.clone(), *v))
+            .collect();
+        self.symbolic_search_in(&inputs, "completion planning path", 1, |s| {
+            let encoded = s.encode(cone, hypothesis)?;
+            let pins: Vec<_> = derived
+                .iter()
+                .map(|(i, v)| {
+                    let l = encoded.encoding.vars[*i];
+                    if *v { l } else { !l }
+                })
+                .collect();
+            Ok(s.solve(&[encoded.gate], &pins)?.then_some(()))
+        })
+    }
+    /// `planning_path_step` without forcing: whether the scope has an
+    /// interpretation on `path` at all (one solve). `Forced` carries no
+    /// constants.
+    pub fn planning_nonempty(
+        &self,
+        path: &RuntimePath,
+        outputs: Option<&BTreeSet<GroundAtom>>,
+        hypothesis: bool,
+    ) -> Result<PathStep> {
+        let scoped = self.scoped();
+        let this = &*scoped;
+        let limits = this.shared_limits(1);
+        let mut budget = Budget::new(&limits);
+        let (cone, _) = this.planning_scope(path, outputs, &mut budget)?;
+        let (_, derived) = this.planning_pins(path, &mut budget)?;
+        Ok(
+            match this.planning_solve(path, &cone, &derived, hypothesis)? {
+                Search::Exists(()) => PathStep::Forced { constants: vec![] },
+                Search::None => PathStep::Empty,
+                Search::Inconclusive(c) => PathStep::Inconclusive(c),
+                Search::NotAnalysed => unreachable!(),
+            },
+        )
     }
     /// Whether substituting exactly `constants` on `path` (in the same scope and
     /// context as `planning_path_step`) keeps the scope's interpretations.

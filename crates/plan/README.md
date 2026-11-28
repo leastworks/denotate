@@ -278,6 +278,11 @@ returns the unique requested values.
   confirmed pair refuses the build with `plan-multiple-meanings`, naming the path
   and the differing atoms; no pair settles the question for the region; otherwise
   the path splits on, component by component.
+- **Root.** Before the root's forcing question, the driver sequences plainly and
+  runs the loop probe, so a confirmed pair refuses before the root's dearest
+  question. A classification that sequences completely there needs no forcing: the
+  leaf tests the computed H, and the path rejects outright when H folded false or
+  one solve finds no H-interpretation.
 
 `completion::Plan::execute_permitted` follows the splits on actual input values,
 evaluates a leaf's checks and terminal, then that leaf's accepted region, and

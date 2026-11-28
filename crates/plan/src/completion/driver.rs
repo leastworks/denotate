@@ -143,9 +143,11 @@ pub(super) struct State {
     /// The checker found no pair anywhere in this path's input region for the
     /// current phase: no component below can be ambiguous in it.
     unambiguous: bool,
-    /// The loop size at the last cut-off loop probe on this path: probe again
-    /// only once the loop has shrunk to half (at most log2 probes per path).
-    loop_cutoff: Option<usize>,
+    /// The loop size and the number of pins at the last cut-off loop probe on
+    /// this path: probe again only once the loop has shrunk to half and the
+    /// path has new pins (the question reads only the pins, so the same pins
+    /// would cut off again; at most log2 probes per path).
+    loop_cutoff: Option<(usize, usize)>,
 }
 /// What the planner hands the driver, in key terms.
 pub(super) struct Inputs<'e, 'o, 'w> {
@@ -677,6 +679,14 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 }
                 return Ok(vec![]);
             }
+            // No local splits here (inside an arm, a cut test or the root's plain
+            // pass): only a fold may change the rules.
+            if self.in_local {
+                if s.folded != folded {
+                    continue;
+                }
+                return Ok(stuck);
+            }
             // One round of local splits, one per strongly connected component
             // of the stuck atoms, dependencies first. What a split computes
             // feeds the ready queue, so its readers sequence before the next
@@ -1005,7 +1015,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         Ok(ranked)
     }
     /// Stuck rules reached from `x`: those reading it, and those reached from
-    /// its pure readers (the pure atoms form an acyclic graph).
+    /// its pure readers.
     fn reach(
         &mut self,
         x: A,
@@ -1013,16 +1023,45 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         up: &BTreeMap<A, Vec<A>>,
         memo: &mut BTreeMap<A, BTreeSet<(A, usize)>>,
     ) -> Result<BTreeSet<(A, usize)>> {
-        if let Some(r) = memo.get(&x) {
-            return Ok(r.clone());
-        }
-        let mut r = direct.get(&x).cloned().unwrap_or_default();
-        for &p in up.get(&x).into_iter().flatten() {
+        // Post-order over the pure readers, iteratively: the pure graph can be
+        // as deep as the program, and has cycles where a local split settled
+        // atoms together.
+        let mut order = vec![];
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![(x, false)];
+        while let Some((a, done)) = stack.pop() {
             self.work.tick(1)?;
-            r.extend(self.reach(p, direct, up, memo)?);
+            if memo.contains_key(&a) {
+                continue;
+            }
+            if done {
+                order.push(a);
+                continue;
+            }
+            if !seen.insert(a) {
+                continue;
+            }
+            stack.push((a, true));
+            for &p in up.get(&a).into_iter().flatten() {
+                if !memo.contains_key(&p) {
+                    stack.push((p, false));
+                }
+            }
         }
-        memo.insert(x, r.clone());
-        Ok(r)
+        for a in order {
+            let mut r = direct.get(&a).cloned().unwrap_or_default();
+            for p in up.get(&a).into_iter().flatten() {
+                self.work.tick(1)?;
+                // Atoms a local split settled together are pure together and
+                // read each other: a reader still in progress on such a cycle
+                // adds nothing (a pre-score, not a proof).
+                if let Some(m) = memo.get(p) {
+                    r.extend(m.iter().copied());
+                }
+            }
+            memo.insert(a, r);
+        }
+        Ok(memo[&x].clone())
     }
     /// A local split: if pinning a candidate lets atoms of the stuck component
     /// `xs` sequence in both arms (structurally, no constants), compute what
@@ -1083,46 +1122,70 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         nodes: &mut Vec<ITerm>,
         memo: &mut BTreeMap<A, usize>,
     ) -> Result<Option<usize>> {
-        if let Some(&i) = memo.get(&a) {
-            return Ok(Some(i));
-        }
-        let Some(emitted) = arm.get(&a) else {
-            return Ok(None);
-        };
-        let e = &emitted.expression;
-        let mut map = vec![0; e.nodes.len()];
-        for (k, n) in e.nodes.iter().enumerate() {
-            self.work.tick(1)?;
-            let term = match n {
-                ITerm::Read(b) if !s.available.get(*b) => {
-                    let Some(i) = self.inline(arm, *b, s, nodes, memo)? else {
-                        return Ok(None);
-                    };
-                    map[k] = i;
-                    continue;
-                }
-                ITerm::If { atom, .. } if !s.available.get(*atom) => return Ok(None),
-                ITerm::Constant(v) => ITerm::Constant(*v),
-                ITerm::Read(b) => ITerm::Read(*b),
-                ITerm::Not(i) => ITerm::Not(map[*i]),
-                ITerm::And(xs) => ITerm::And(xs.iter().map(|i| map[*i]).collect()),
-                ITerm::Or(xs) => ITerm::Or(xs.iter().map(|i| map[*i]).collect()),
-                ITerm::If {
-                    atom,
-                    then,
-                    otherwise,
-                } => ITerm::If {
-                    atom: *atom,
-                    then: map[*then],
-                    otherwise: map[*otherwise],
-                },
+        // Post-order over the arm-local reads, iteratively (an arm can be as
+        // deep as its component).
+        let mut order = vec![];
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![(a, false)];
+        while let Some((x, done)) = stack.pop() {
+            if memo.contains_key(&x) {
+                continue;
+            }
+            if done {
+                order.push(x);
+                continue;
+            }
+            if !seen.insert(x) {
+                continue;
+            }
+            let Some(emitted) = arm.get(&x) else {
+                return Ok(None);
             };
-            nodes.push(term);
-            map[k] = nodes.len() - 1;
+            stack.push((x, true));
+            for n in &emitted.expression.nodes {
+                self.work.tick(1)?;
+                match n {
+                    ITerm::Read(b) if !s.available.get(*b) => {
+                        if !memo.contains_key(b) {
+                            stack.push((*b, false));
+                        }
+                    }
+                    ITerm::If { atom, .. } if !s.available.get(*atom) => return Ok(None),
+                    _ => {}
+                }
+            }
         }
-        let root = map[e.root];
-        memo.insert(a, root);
-        Ok(Some(root))
+        for x in order {
+            let e = &arm[&x].expression;
+            let mut map = vec![0; e.nodes.len()];
+            for (k, n) in e.nodes.iter().enumerate() {
+                self.work.tick(1)?;
+                let term = match n {
+                    ITerm::Read(b) if !s.available.get(*b) => {
+                        map[k] = memo[b];
+                        continue;
+                    }
+                    ITerm::Constant(v) => ITerm::Constant(*v),
+                    ITerm::Read(b) => ITerm::Read(*b),
+                    ITerm::Not(i) => ITerm::Not(map[*i]),
+                    ITerm::And(xs) => ITerm::And(xs.iter().map(|i| map[*i]).collect()),
+                    ITerm::Or(xs) => ITerm::Or(xs.iter().map(|i| map[*i]).collect()),
+                    ITerm::If {
+                        atom,
+                        then,
+                        otherwise,
+                    } => ITerm::If {
+                        atom: *atom,
+                        then: map[*then],
+                        otherwise: map[*otherwise],
+                    },
+                };
+                nodes.push(term);
+                map[k] = nodes.len() - 1;
+            }
+            memo.insert(x, map[e.root]);
+        }
+        Ok(memo.get(&a).copied())
     }
     /// Emit, as `if c then .. else ..`, every atom both arms computed whose
     /// combined expression reads only available values; returns them.
@@ -1236,20 +1299,19 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     }
     /// A positive loop the stuck atoms may close: the greatest set of stuck
     /// atoms each with no rule already satisfied on the path and at least one
-    /// rule, not falsified, whose literals on stuck atoms are positive, in the
-    /// set, and at least one. Pins, path-known values and the path's
-    /// substituted constants are folded; every other literal (an open input, a
-    /// value not yet known) is taken as satisfiable: some observation in the
-    /// region may close the loop. Such a loop supports itself all true, and
-    /// forcing did not fix it: the shape of a self-admission ambiguity. Only a
-    /// trigger for the checker's question. Members in index order; empty if
-    /// none.
+    /// rule, not falsified, with a positive literal on a member. Pins,
+    /// path-known values and the path's substituted constants are folded; every
+    /// other literal (an open input, a value not yet known, another stuck atom)
+    /// may go either way: some observation in the region may close the loop.
+    /// Such a loop can support itself all true, and forcing did not fix it: the
+    /// shape of a self-admission ambiguity. Only a trigger for the checker's
+    /// question (a capped probe). Members in index order; empty if none.
     fn closed_loop(&mut self, s: &State, stuck: &[A]) -> Result<Vec<A>> {
         let value = |b: A| Self::value(s, b).or_else(|| s.substituted.get(&b).copied());
         let in_stuck: BTreeSet<A> = stuck.iter().copied().collect();
-        // Per atom: none if a rule is satisfied; else its live rules' literals
-        // on stuck atoms.
-        let mut open: BTreeMap<A, Vec<Vec<(A, bool)>>> = BTreeMap::new();
+        // Per atom: none if a rule is satisfied; else the stuck atoms its live
+        // rules read positively.
+        let mut open: BTreeMap<A, Vec<A>> = BTreeMap::new();
         for &a in stuck {
             self.work
                 .tick(self.rules[a].iter().map(|r| r.body.len() + 1).sum())?;
@@ -1272,13 +1334,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     satisfied = true;
                     break;
                 }
-                let inner: Vec<_> = rest
-                    .into_iter()
-                    .filter(|(b, _)| in_stuck.contains(b))
-                    .collect();
-                if !inner.is_empty() {
-                    bodies.push(inner);
-                }
+                bodies.extend(
+                    rest.into_iter()
+                        .filter(|(b, p)| *p && in_stuck.contains(b))
+                        .map(|(b, _)| b),
+                );
             }
             if !satisfied {
                 open.insert(a, bodies);
@@ -1290,11 +1350,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             let drop: Vec<A> = pool
                 .iter()
                 .copied()
-                .filter(|a| {
-                    !open[a]
-                        .iter()
-                        .any(|body| body.iter().all(|(b, p)| *p && pool.contains(b)))
-                })
+                .filter(|a| !open[a].iter().any(|b| pool.contains(b)))
                 .collect();
             if drop.is_empty() {
                 return Ok(pool.into_iter().collect());
@@ -1358,22 +1414,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         // (cheap when a pair is near; a cutoff costs little on valid programs).
         // One question per step: an inconclusive probe is not followed by a
         // second question on the same path.
-        let mut asked_here = false;
-        if !s.unambiguous {
-            let pool = self.closed_loop(s, stuck)?;
-            if !pool.is_empty() && s.loop_cutoff.is_none_or(|n| pool.len() * 2 <= n) {
-                asked_here = true;
-                let cap = (
-                    self.options.probe_conflicts,
-                    self.options.probe_propagations,
-                );
-                match self.ask(phase, s, outputs, Some(cap))? {
-                    Asked::Pair(p) => return Ok(Choice::Refuse(p)),
-                    Asked::Inconclusive => s.loop_cutoff = Some(pool.len()),
-                    Asked::None => {}
-                }
-            }
-        }
+        let asked_here = match self.probe_loop(phase, s, stuck, outputs)? {
+            Some(Asked::Pair(p)) => return Ok(Choice::Refuse(p)),
+            Some(_) => true,
+            None => false,
+        };
         let depth_left = s.depth < self.options.max_split_depth;
         let mut q = Queue {
             rules: BTreeMap::new(),
@@ -1445,6 +1490,42 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         };
         Ok(on.map_or(Choice::None, Choice::Split))
     }
+    /// The capped loop probe (`closed_loop`) on this path, if due: none when not
+    /// asked.
+    fn probe_loop(
+        &mut self,
+        phase: &'static str,
+        s: &mut State,
+        stuck: &[A],
+        outputs: Option<&BTreeSet<GroundAtom>>,
+    ) -> Result<Option<Asked>> {
+        if s.unambiguous {
+            return Ok(None);
+        }
+        let pool = self.closed_loop(s, stuck)?;
+        // The question reads only input pins.
+        let pinned = s
+            .pins
+            .iter()
+            .enumerate()
+            .filter(|(a, p)| self.input[*a] && p.is_some())
+            .count();
+        let due = s
+            .loop_cutoff
+            .is_none_or(|(n, p)| pool.len() * 2 <= n && pinned > p);
+        if pool.is_empty() || !due {
+            return Ok(None);
+        }
+        let cap = (
+            self.options.probe_conflicts,
+            self.options.probe_propagations,
+        );
+        let answer = self.ask(phase, s, outputs, Some(cap))?;
+        if matches!(answer, Asked::Inconclusive) {
+            s.loop_cutoff = Some((pool.len(), pinned));
+        }
+        Ok(Some(answer))
+    }
     /// The checker's pair question on this path's region (capped for a probe).
     /// A confirmed pair ends the build; with no pair at all, nothing below is
     /// asked again in this phase.
@@ -1457,8 +1538,14 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     ) -> Result<Asked> {
         room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
         self.calls += 1;
-        let base = self.base(outputs);
-        let path = self.runtime(s, &base)?;
+        // The question reads only input pins: no witnesses needed.
+        let path: q::RuntimePath = s
+            .pins
+            .iter()
+            .enumerate()
+            .filter(|(a, _)| self.input[*a])
+            .filter_map(|(a, v)| Some((self.ground[a].clone()?, (*v)?)))
+            .collect();
         match self.engine.planning_ambiguity(&path, outputs, cap)? {
             q::PathAmbiguity::Pair { differing } => {
                 self.stopped = true;
@@ -1522,6 +1609,73 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 },
             }));
         };
+        // At the root, before forcing (the root's dearest question): sequence
+        // plainly, and probe a positive loop the stuck atoms may close. A
+        // pair refuses at once. A complete structural classification needs no
+        // forcing: the leaf tests the computed H (a region with no
+        // H-interpretation then rejects on its own, and the accepted region's
+        // questions find it unreachable).
+        if s.depth == 0 {
+            let saved = self.nodes;
+            let mut pre = s.clone();
+            let mut early = BTreeMap::new();
+            let targets = self.class_targets.clone();
+            // Plain sequencing only: local splits can cost far more than the
+            // probe on a large stuck set, and the loop is only a trigger (the
+            // question is the root region's either way).
+            let local = std::mem::replace(&mut self.in_local, true);
+            let stuck = self.settle(&mut pre, &targets, true, &mut early);
+            self.in_local = local;
+            let stuck = stuck?;
+            if stuck.is_empty() {
+                let scope = self.class_scope.clone();
+                if self.odd_remainder(&pre, &scope)?.is_empty() {
+                    // Reject outright when no message has an H-interpretation:
+                    // H folded false, or one solve (not the forcing pass).
+                    let empty = Self::value(&pre, h) == Some(false) || {
+                        room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
+                        self.calls += 1;
+                        let path = self.runtime(&pre, &self.class_base.clone())?;
+                        match self.engine.planning_nonempty(&path, None, true)? {
+                            PathStep::Empty => true,
+                            PathStep::Forced { .. } => false,
+                            PathStep::Inconclusive(cause) => {
+                                self.nodes = saved;
+                                return self.inconclusive(&pre, cause);
+                            }
+                        }
+                    };
+                    if empty {
+                        self.nodes = saved;
+                        self.resolved += 1;
+                        return Ok(Ok(Self::rejected()));
+                    }
+                    let nodes = self.nodes_of(&early);
+                    let accepted = match self.accept(Self::processing(pre))? {
+                        Ok(a) => a,
+                        Err(p) => return Ok(Err(p)),
+                    };
+                    return Ok(Ok(Region {
+                        nodes,
+                        next: Next::Leaf {
+                            checks: vec![],
+                            terminal: Terminal::Test(self.key(h)),
+                            accepted: Some(Box::new(accepted)),
+                        },
+                    }));
+                }
+                // An odd remainder: the forcing question decides (an empty
+                // region rejects rather than staying unresolved).
+            } else if let Some(Asked::Pair(p)) =
+                self.probe_loop("classification", &mut pre, &stuck, None)?
+            {
+                return Ok(Err(p));
+            }
+            // Keep the probe's answer for the path; drop the early nodes.
+            s.unambiguous = pre.unambiguous;
+            s.loop_cutoff = pre.loop_cutoff;
+            self.nodes = saved;
+        }
         let constants = match self.oracle(&s, None, true)? {
             PathStep::Empty => {
                 self.resolved += 1;

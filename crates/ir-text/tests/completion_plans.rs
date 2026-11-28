@@ -1179,3 +1179,63 @@ fn a_cut_off_probe_leaves_the_path_to_its_full_question() {
     };
     assert_eq!(path, &vec![(key(&p, "i"), true)], "{result:?}");
 }
+
+#[test]
+fn atoms_a_local_split_settled_together_do_not_loop_the_pre_score() {
+    // x and y are pure together (a local split on c) and read each other; the
+    // split candidates for z and w walk below them into that cycle.
+    let p = loaded(
+        "input c();input j();relation x();relation y();x():-c(),!y();y():-!c(),!x();\
+         relation z();relation w();z():-x(),!w(),j();w():-y(),!z(),j();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["z", "w"], &Options::default());
+    assert!(
+        matches!(&result, Build::Ready(_) | Build::Problem(_)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_cut_off_emptiness_question_at_the_root_is_a_path_inconclusive() {
+    // H is acyclic (a chain down to raw), so the root's plain pass sequences
+    // classification and asks one emptiness question. With a propagation cap
+    // the input contract passes but that question is cut off: the path reports
+    // it instead of spending another oracle call (one is all it has).
+    let chain: String = (0..200)
+        .map(|n| format!("relation a{n}();a{n}():-a{}();", n + 1))
+        .collect();
+    let p = loaded(&format!(
+        "input raw();relation a200();a200():-raw();{chain}relation h();h():-a0();relation out();out():-raw();{V}"
+    ));
+    let planner = Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Limits::default(),
+        denotate_check::completion_query::QueryLimits {
+            max_solves: 128,
+            max_solver_polls: 100_000,
+            max_conflicts: 100_000,
+            max_propagations: 10,
+        },
+    )
+    .unwrap();
+    let result = planner
+        .build(
+            &[Output {
+                atom: atom(&p, "out"),
+                priority: 0,
+            }],
+            &Options {
+                max_oracle_calls: 1,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(&result, Build::Problem(p) if matches!(&**p, Problem::PathInconclusive { path, cause } if path.is_empty() && cause.phase == "completion planning path")),
+        "{result:?}"
+    );
+}
