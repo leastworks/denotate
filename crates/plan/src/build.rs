@@ -28,9 +28,9 @@ pub struct Options {
     pub probe_conflicts: u64,
     pub probe_propagations: u64,
     /// Completion plans: a local split's candidates on a stuck component are
-    /// capped at this many atom units divided by the component's size (at
-    /// least one), since each candidate settles the component in its arms
-    /// (provisional).
+    /// capped at this many atom units divided by the size of the component's
+    /// unavailable closure (at least one), since each candidate settles that
+    /// closure in its arms (provisional).
     pub local_split_work: usize,
 }
 impl Default for Options {
