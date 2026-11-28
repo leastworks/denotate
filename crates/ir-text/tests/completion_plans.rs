@@ -1115,3 +1115,26 @@ fn a_split_that_leaves_the_cycle_whole_is_no_cut() {
     };
     assert!(path.iter().all(|(a, _)| *a != key(&p, "k")), "{result:?}");
 }
+
+#[test]
+fn a_closed_positive_loop_asks_before_its_component_runs_out_of_cuts() {
+    // b :- b closes a positive loop on every input: b is ambiguous at the root.
+    // Its component {b, c} still has a cut (j kills c's rule), so the
+    // uncut-component trigger alone would only ask after splitting.
+    let p = loaded(
+        "input j();input k();relation b();relation c();b():-b();b():-c(),k();c():-b(),j();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["b"], &Options::default());
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let Problem::Ambiguous {
+        path, differing, ..
+    } = &**problem
+    else {
+        panic!("{result:?}")
+    };
+    assert!(path.is_empty(), "{result:?}");
+    assert_eq!(differing.first(), Some(&key(&p, "b")), "{result:?}");
+}

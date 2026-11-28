@@ -1224,6 +1224,67 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             dependencies,
         }))
     }
+    /// A closed positive loop among the stuck atoms: the greatest set of stuck
+    /// atoms each with no rule already satisfied on the path and at least one
+    /// rule, not falsified, whose open literals are all positive and in the
+    /// set. Pins, path-known values and the path's substituted constants are
+    /// folded (only a trigger for the checker's question, so the constants'
+    /// runtime checks do not matter here). Such a set supports itself all true
+    /// whatever the remaining inputs, and forcing did not fix it: the shape of
+    /// a self-admission ambiguity. Members in index order; empty if none.
+    fn closed_loop(&mut self, s: &State, stuck: &[A]) -> Result<Vec<A>> {
+        let value = |b: A| Self::value(s, b).or_else(|| s.substituted.get(&b).copied());
+        // Per atom: none if a rule is satisfied; else its live rules' open
+        // literals.
+        let mut open: BTreeMap<A, Vec<Vec<(A, bool)>>> = BTreeMap::new();
+        for &a in stuck {
+            self.work
+                .tick(self.rules[a].iter().map(|r| r.body.len() + 1).sum())?;
+            let mut bodies = vec![];
+            let mut satisfied = false;
+            for r in &self.rules[a] {
+                if r.body
+                    .iter()
+                    .any(|(b, p)| value(*b).is_some_and(|v| v != *p))
+                {
+                    continue;
+                }
+                let rest: Vec<_> = r
+                    .body
+                    .iter()
+                    .filter(|(b, _)| value(*b).is_none())
+                    .copied()
+                    .collect();
+                if rest.is_empty() {
+                    satisfied = true;
+                    break;
+                }
+                bodies.push(rest);
+            }
+            if !satisfied {
+                open.insert(a, bodies);
+            }
+        }
+        let mut pool: BTreeSet<A> = open.keys().copied().collect();
+        loop {
+            let drop: Vec<A> = pool
+                .iter()
+                .copied()
+                .filter(|a| {
+                    !open[a]
+                        .iter()
+                        .any(|body| body.iter().all(|(b, p)| *p && pool.contains(b)))
+                })
+                .collect();
+            self.work.tick(drop.len() + 1)?;
+            if drop.is_empty() {
+                return Ok(pool.into_iter().collect());
+            }
+            for a in drop {
+                pool.remove(&a);
+            }
+        }
+    }
     /// Whether pinning `c` cuts the bottom component `comp` in an arm: the arm
     /// sequences a member, or `comp` is no longer one strongly connected
     /// component. A rule killed elsewhere, or one that leaves the cycle whole,
@@ -1274,6 +1335,16 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         stuck: &[A],
         outputs: Option<&BTreeSet<GroundAtom>>,
     ) -> Result<Choice> {
+        // A closed positive loop asks first (cheap, and it closes long before
+        // its component runs out of cuts).
+        if !s.unambiguous {
+            let pool = self.closed_loop(s, stuck)?;
+            if !pool.is_empty() && !s.asked.contains(&pool[0]) {
+                if let Some(p) = self.ask(phase, s, &pool, outputs)? {
+                    return Ok(Choice::Refuse(p));
+                }
+            }
+        }
         let depth_left = s.depth < self.options.max_split_depth;
         let mut q = Queue {
             rules: BTreeMap::new(),
