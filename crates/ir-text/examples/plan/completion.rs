@@ -158,6 +158,13 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
         Problem::MeaningFailure { path } => {
             json!({"state":"unresolved","code":"plan-meaning-failure","phase":"outputs","reason":"no-meaning","path":path_json(&path)})
         }
+        Problem::Ambiguous {
+            phase,
+            path,
+            differing,
+        } => {
+            json!({"state":"unresolved","code":"plan-multiple-meanings","phase":phase,"reason":"multiple-meanings","path":path_json(&path),"differing":differing.iter().map(denotate_plan::atom_json).collect::<Vec<_>>()})
+        }
         Problem::PathInconclusive { path, cause } => {
             json!({"state":"inconclusive","phase":cause.phase,"resource":cause.resource,"path":path_json(&path)})
         }

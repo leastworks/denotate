@@ -636,6 +636,102 @@ impl Engine {
         }
     }
 }
+/// Whether the region of a path's input pins holds an observation with two
+/// interpretations (under H when the verification has one) that differ on the
+/// classification decisions (`outputs` is `None`) or on the outputs.
+#[derive(Debug, Clone)]
+pub enum PathAmbiguity {
+    /// A confirmed pair; the atoms in which its interpretations differ (inputs
+    /// excluded, in atom order, bounded).
+    Pair {
+        differing: Vec<GroundAtom>,
+    },
+    /// No such pair in the region.
+    None,
+    Inconclusive(Inconclusive),
+}
+impl Engine {
+    /// The planner's stuck-path diagnosis: a pair of interpretations on the
+    /// region of `path`'s input pins (derived pins are functions of inputs and
+    /// are not needed: a pair anywhere in the region is a real ambiguity, so
+    /// the build refuses; the path only places it).
+    pub fn planning_ambiguity(
+        &self,
+        path: &RuntimePath,
+        outputs: Option<&BTreeSet<GroundAtom>>,
+    ) -> Result<PathAmbiguity> {
+        let scoped = self.scoped();
+        let this = &*scoped;
+        let inputs: RuntimePath = path
+            .iter()
+            .filter(|(a, _)| this.input_relations.contains(&a.relation))
+            .map(|(a, v)| (a.clone(), *v))
+            .collect();
+        let options = CheckOptions::default();
+        let search = match outputs {
+            None => {
+                if this.classification.is_none() {
+                    return Ok(PathAmbiguity::None);
+                }
+                this.symbolic_pair_in(&inputs, true, true, &options, 1)?
+            }
+            Some(targets) => {
+                let limits = this.shared_limits(1);
+                let mut budget = Budget::new(&limits);
+                let mut members = this
+                    .program
+                    .dependency_cone_with_budget(targets.iter().cloned(), &mut budget)?
+                    .facts;
+                if let Some((_, cm, _)) = &this.classification {
+                    members.extend(cm.iter().cloned());
+                }
+                budget.charge(
+                    this.cone.atoms.len() + this.cone.rules.len(),
+                    "completion planning scope",
+                )?;
+                let mut cone = this.cone.as_ref().clone();
+                cone.rules.retain(|r| members.contains(&cone.atoms[r.head]));
+                let hypothesis = this.classification.is_some();
+                let members = Arc::new(members);
+                this.symbolic_search_in(&inputs, "completion planning output ambiguity", 1, |s| {
+                    let a = s.encode(&cone, hypothesis)?;
+                    let b = s.encode(&cone, hypothesis)?;
+                    let diff = s.difference_selected(&cone, &a, &b, Some(targets), false)?;
+                    if !s.solve(&[a.gate, b.gate, diff], &[])? {
+                        return Ok(None);
+                    }
+                    let mut first = this.model(s.values(&cone, &a)?, ModelScope::Property);
+                    let mut second = this.model(s.values(&cone, &b)?, ModelScope::Property);
+                    first.members = Some(members.clone());
+                    second.members = Some(members.clone());
+                    Ok(Some(Pair { first, second }))
+                })?
+            }
+        };
+        Ok(match search {
+            Search::Exists(pair) => {
+                // The compared atoms (decisions or outputs) first, so the bound
+                // never hides the one that failed determinacy.
+                let compared = |a: &GroundAtom| match outputs {
+                    None => this.decision(a),
+                    Some(targets) => targets.contains(a),
+                };
+                let mut differing: Vec<_> = pair
+                    .first
+                    .differing_atoms(&pair.second)
+                    .filter(|a| !this.input_relations.contains(&a.relation))
+                    .cloned()
+                    .collect();
+                differing.sort_by_key(|a| !compared(a));
+                differing.truncate(16);
+                PathAmbiguity::Pair { differing }
+            }
+            Search::None => PathAmbiguity::None,
+            Search::Inconclusive(c) => PathAmbiguity::Inconclusive(c),
+            Search::NotAnalysed => unreachable!(),
+        })
+    }
+}
 impl Engine {
     /// The declared at-most-one / exactly-one groups over inputs (W groups, and
     /// assumption groups whose members each read one input), as the split

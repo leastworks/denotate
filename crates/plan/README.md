@@ -263,8 +263,17 @@ returns the unique requested values.
   `unreachable`. Only constants with implied definitions are substituted; otherwise
   the driver splits or reports the path unresolved. Outputs sequenced on every
   accepted leaf are determined by construction.
-- **Splits** are on inputs only (computed-expression splits follow), chosen by a
-  structural test: the pin must let stuck atoms sequence in at least one arm.
+- **Splits** are on unpinned inputs and pure computed atoms (every live rule reads
+  inputs and pure atoms; values that follow from the pins are folded through them),
+  including W-grouped inputs below pure atoms, chosen by a structural test: the pin
+  must cut stuck rules or let stuck atoms sequence in an arm. A pin propagates W's
+  input groups. A guarded cycle that one pin settles in both arms is computed in
+  place as a conditional expression (a local split), one per stuck component.
+- **Ambiguity.** When a bottom stuck component has no split of its own, the
+  checker is asked for two interpretations (with H) on the path's input region that
+  differ on the decisions (classification) or the outputs (processing). A confirmed
+  pair refuses the build with `plan-multiple-meanings`, naming the path and the
+  differing atoms; otherwise the path splits on.
 
 `completion::Plan::execute_permitted` follows the splits on actual input values,
 evaluates a leaf's checks and terminal, then that leaf's accepted region, and
@@ -272,8 +281,8 @@ returns `Accepted { outputs }` or `Rejected` with the computations and branches
 taken. The caller certifies the input contract; missing input values are errors. It
 performs no runtime SAT query. A rejected run cannot execute an accepted region.
 Reject-only plans are complete and `plan-den` exits 0 for them. Unresolved paths,
-meaning failures and limits exit 2 and expose no partial plan; the problem names the
-path. Checking verdicts remain independent.
+meaning failures, ambiguity and limits exit 2 and expose no partial plan; the
+problem names the path. Checking verdicts remain independent.
 
 The v5 header names the verification, assumptions, hypothesis and decision
 selection, with live scope counts. `plan` is the tree: a region's `nodes`, then

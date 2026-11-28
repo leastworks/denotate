@@ -163,9 +163,10 @@ fn output_scope_needs_existence_on_every_accepted_observation_and_explicit_deter
         build(&p, &["out"], &Options::default()),
         Build::Ready(_)
     ));
-    // p :- p has two values and nothing to split on: unresolved, never guessed.
+    // p :- p has two values and nothing to split on: refused as ambiguous,
+    // never guessed.
     assert!(
-        matches!(build(&p,&["p"],&Options::default()),Build::Problem(p) if matches!(*p,Problem::Unresolved{phase:"processing",..}))
+        matches!(build(&p,&["p"],&Options::default()),Build::Problem(p) if matches!(*p,Problem::Ambiguous{phase:"processing",..}))
     );
 }
 #[test]
@@ -237,12 +238,13 @@ fn selected_assumptions_are_separate_from_rejection_and_invalid_contracts_block_
 }
 #[test]
 fn unresolved_mixed_cycles_and_resource_cutoffs_never_publish_partial_plans() {
-    // A decision that varies under H with nothing to split on stays unresolved.
+    // A decision that varies under H with nothing to split on: refused as
+    // ambiguous.
     let p = loaded(
         "relation p();p():-p();relation q();q():-q();relation h();h():-p();h():-q();relation out();out();verification checks{semantics:completion;hypothesis:h;decisions:[p];assumptions:[];obligations:[];}",
     );
     assert!(
-        matches!(build(&p,&["out"],&Options::default()),Build::Problem(p) if matches!(*p,Problem::Unresolved{phase:"classification",..}))
+        matches!(build(&p,&["out"],&Options::default()),Build::Problem(p) if matches!(*p,Problem::Ambiguous{phase:"classification",..}))
     );
     // With no declared decision, H forces the helper loop and runtime checks keep
     // the actual acceptance test: raw rejects when false.
@@ -765,10 +767,12 @@ fn a_fact_is_never_a_split_candidate() {
          verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
     );
     let result = build(&p, &["x"], &Options::default());
+    // With i the even loop has two values: the stuck path is i = true, and
+    // it is refused as ambiguous.
     let Build::Problem(problem) = &result else {
         panic!("{result:?}")
     };
-    let Problem::Unresolved { path, .. } = &**problem else {
+    let Problem::Ambiguous { path, .. } = &**problem else {
         panic!("{result:?}")
     };
     assert_eq!(path, &vec![(key(&p, "i"), true)], "{result:?}");
@@ -827,10 +831,12 @@ fn a_two_hop_fact_is_never_a_split_candidate() {
          verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
     );
     let result = build(&p, &["x"], &Options::default());
+    // With i the even loop has two values: the stuck path is i = true, and
+    // it is refused as ambiguous.
     let Build::Problem(problem) = &result else {
         panic!("{result:?}")
     };
-    let Problem::Unresolved { path, .. } = &**problem else {
+    let Problem::Ambiguous { path, .. } = &**problem else {
         panic!("{result:?}")
     };
     assert_eq!(path, &vec![(key(&p, "i"), true)], "{result:?}");
@@ -1009,4 +1015,84 @@ fn a_value_folded_during_a_round_resimplifies_its_readers() {
         };
         assert_eq!(outputs[&key(&p, "out")], i);
     }
+}
+
+#[test]
+fn a_stuck_self_admitting_decision_is_reported_as_ambiguous() {
+    // With i, b :- b, i holds or not (h holds either way): two interpretations
+    // with H differ on the decision b, in C(H) through h :- b. The split on i cuts b's rule in one arm; in the other, b's
+    // loop has no split of its own and the checker confirms the pair.
+    let p = loaded(
+        "input i();relation h();h():-i();h():-b();relation b();b():-b(),i();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[b];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["b"], &Options::default());
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let Problem::Ambiguous {
+        phase, differing, ..
+    } = &**problem
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(*phase, "classification");
+    assert_eq!(differing.first(), Some(&key(&p, "b")), "{result:?}");
+}
+
+#[test]
+fn a_stuck_self_admitting_output_is_reported_as_ambiguous() {
+    let p = loaded(
+        "input i();relation out();out():-out(),i();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["out"], &Options::default());
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let Problem::Ambiguous {
+        phase, differing, ..
+    } = &**problem
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(*phase, "processing");
+    assert_eq!(differing.first(), Some(&key(&p, "out")), "{result:?}");
+}
+
+#[test]
+fn a_unique_stuck_component_is_not_reported_as_ambiguous() {
+    // x :- x, i; x :- i: with i, x is true in every interpretation (no split
+    // cuts the loop, yet it is unique); the question finds no pair and the
+    // path continues as before.
+    let p = loaded(
+        "input i();relation x();x():-x(),i();x():-i();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["x"], &Options::default());
+    assert!(
+        !matches!(&result, Build::Problem(p) if matches!(**p, Problem::Ambiguous { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_helper_asked_about_in_classification_is_asked_again_as_an_output() {
+    // a1/a2 is an even loop with no decision on it. Classification asks about it
+    // on the root path (no pair on the decisions: none declared), then splits on
+    // i; with i false, h holds without it. As the requested output, a1 is
+    // ambiguous in processing, and classification's answer must not hide it.
+    let p = loaded(
+        "input i();relation a1();relation a2();a1():-!a2();a2():-!a1();\
+         relation h();h():-!i();h():-i(),a1();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["a1"], &Options::default());
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    assert!(
+        matches!(&**problem, Problem::Ambiguous { phase: "processing", differing, .. } if differing.first() == Some(&key(&p, "a1"))),
+        "{result:?}"
+    );
 }

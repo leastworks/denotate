@@ -753,12 +753,15 @@ mod completion_tests {
         let (code, j) = run(&format!("relation h();h():-!h();relation out();out();{V}"));
         assert_eq!(code, 0);
         assert_eq!(j["plan"]["next"]["terminal"]["kind"], "reject");
-        // A decision that varies under H with nothing to split on: unresolved.
+        // A decision that varies under H with nothing to split on: refused as
+        // ambiguous, naming the decision.
         let (code, j) = run(
             "relation p();p():-p();relation q();q():-q();relation h();h():-p();h():-q();relation out();out();verification checks{semantics:completion;hypothesis:h;decisions:[p];assumptions:[];obligations:[];}",
         );
         assert_eq!(code, 2);
-        assert_eq!(j["code"], "plan-value-unresolved");
+        assert_eq!(j["code"], "plan-multiple-meanings");
+        assert_eq!(j["phase"], "classification");
+        assert_eq!(j["differing"][0]["relation"]["named"]["name"], "p", "{j}");
         assert!(j.get("plan").is_none());
     }
     #[test]

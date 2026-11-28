@@ -174,6 +174,16 @@ pub enum Problem {
     MeaningFailure {
         path: PathFacts,
     },
+    /// A stuck component on this path has no split of its own, and the checker
+    /// confirmed an observation in the path's input region with two
+    /// interpretations differing on the decisions (`phase` classification) or
+    /// the outputs (processing): no complete plan exists. `differing` names
+    /// atoms where they differ (bounded).
+    Ambiguous {
+        phase: &'static str,
+        path: PathFacts,
+        differing: Vec<AtomKey>,
+    },
     /// The checker's path question was cut off.
     PathInconclusive {
         path: PathFacts,
@@ -424,6 +434,15 @@ impl<'a> Planner<'a> {
         };
         if !driver.problems.is_empty() {
             let mut problems = std::mem::take(&mut driver.problems);
+            // A confirmed ambiguity decides the build on its own.
+            if driver.stopped {
+                if let Some(i) = problems
+                    .iter()
+                    .position(|p| matches!(p, Problem::Ambiguous { .. }))
+                {
+                    return Ok(Build::Problem(Box::new(problems.swap_remove(i))));
+                }
+            }
             if problems.len() == 1 && driver.omitted_problems == 0 {
                 return Ok(Build::Problem(Box::new(problems.remove(0))));
             }

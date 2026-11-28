@@ -117,6 +117,13 @@ pub(super) struct State {
     depth: usize,
     /// Number of path-known values recorded so far (only grows).
     folded: usize,
+    /// Stuck components (by smallest atom) whose ambiguity question was
+    /// already asked on this path or an ancestor: a pair in a sub-region is a
+    /// pair in the region, so the answer stands.
+    asked: BTreeSet<A>,
+    /// The checker found no pair anywhere in this path's input region for the
+    /// current phase: no component below can be ambiguous in it.
+    unambiguous: bool,
 }
 /// What the planner hands the driver, in key terms.
 pub(super) struct Inputs<'e, 'o, 'w> {
@@ -170,6 +177,8 @@ pub(super) struct Driver<'e, 'o, 'w> {
     pub resolved: usize,
     /// Inside a local split's arms: no nested local split.
     in_local: bool,
+    /// A confirmed ambiguity ended the build: unexplored arms are skipped.
+    pub stopped: bool,
 }
 impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     pub(super) fn new(i: Inputs<'e, 'o, 'w>) -> Self {
@@ -276,6 +285,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             omitted_problems: 0,
             resolved: 0,
             in_local: false,
+            stopped: false,
             keys,
         }
     }
@@ -293,6 +303,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             pure: Bits::new(n),
             depth: 0,
             folded: 0,
+            asked: BTreeSet::new(),
+            unambiguous: false,
         }
     }
     fn key(&self, a: A) -> AtomKey {
@@ -1157,7 +1169,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     }
     /// Keep a path's problem and let its siblings continue.
     pub(super) fn record(&mut self, p: Problem) {
-        if self.problems.len() < 16 {
+        // A confirmed ambiguity decides the build: never dropped by the cap.
+        if self.problems.len() < 16 || matches!(p, Problem::Ambiguous { .. }) {
             self.problems.push(p);
         } else {
             self.omitted_problems += 1;
@@ -1176,6 +1189,90 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             atoms: atoms.iter().map(|a| self.key(*a)).collect(),
             dependencies,
         }))
+    }
+    /// The first bottom stuck component (no stuck dependency outside it) that
+    /// no split of its own cuts on this path and whose ambiguity question has
+    /// not been asked here. Splitting elsewhere cannot settle it structurally,
+    /// so the path asks the checker before splitting on.
+    fn uncut_component(&mut self, s: &State, stuck: &[A]) -> Result<Option<Vec<A>>> {
+        let mut q = Queue {
+            rules: BTreeMap::new(),
+            missing: BTreeMap::new(),
+            readers: BTreeMap::new(),
+        };
+        for &a in stuck {
+            q.rules.insert(a, self.simplified(a, s)?);
+        }
+        let components = self.stuck_components(stuck, &q)?;
+        let member: BTreeMap<A, usize> = components
+            .iter()
+            .enumerate()
+            .flat_map(|(n, c)| c.iter().map(move |a| (*a, n)))
+            .collect();
+        for (n, c) in components.iter().enumerate() {
+            let bottom = c.iter().all(|a| {
+                q.rules[a]
+                    .iter()
+                    .flat_map(|r| r.body.iter())
+                    .all(|(b, _)| member.get(b).is_none_or(|m| *m == n))
+            });
+            if bottom && !s.asked.contains(&c[0]) && self.split_input(s, c)?.is_none() {
+                return Ok(Some(c.clone()));
+            }
+        }
+        Ok(None)
+    }
+    /// Ask the checker for a pair on this path's region when a bottom stuck
+    /// component has no split of its own. A confirmed pair ends the build;
+    /// otherwise (unique on the region, or cut off) the path splits as before
+    /// and does not ask about that component again.
+    fn ambiguous(
+        &mut self,
+        phase: &'static str,
+        s: &mut State,
+        stuck: &[A],
+        outputs: Option<&BTreeSet<GroundAtom>>,
+    ) -> Result<Option<Problem>> {
+        if s.unambiguous {
+            return Ok(None);
+        }
+        let Some(component) = self.uncut_component(s, stuck)? else {
+            return Ok(None);
+        };
+        s.asked.insert(component[0]);
+        room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
+        self.calls += 1;
+        let base = self.base(outputs);
+        let path = self.runtime(s, &base)?;
+        match self.engine.planning_ambiguity(&path, outputs)? {
+            q::PathAmbiguity::Pair { differing } => {
+                self.stopped = true;
+                let mut differing: Vec<_> = differing
+                    .iter()
+                    .filter_map(|g| self.of_ground.get(g).map(|a| self.key(*a)))
+                    .collect();
+                // The stuck component's own atoms first.
+                let own: BTreeSet<AtomKey> = component.iter().map(|a| self.key(*a)).collect();
+                differing.sort_by_key(|k| !own.contains(k));
+                Ok(Some(Problem::Ambiguous {
+                    phase,
+                    path: self.path(s),
+                    differing,
+                }))
+            }
+            q::PathAmbiguity::None => {
+                s.unambiguous = true;
+                Ok(None)
+            }
+            q::PathAmbiguity::Inconclusive(_) => Ok(None),
+        }
+    }
+    /// Entering processing from a classification leaf: classification's
+    /// ambiguity answers cover the decisions, not the outputs.
+    fn processing(mut s: State) -> State {
+        s.asked.clear();
+        s.unambiguous = false;
+        s
     }
     fn rejected() -> Region {
         Region {
@@ -1197,7 +1294,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         let mut out = BTreeMap::new();
         let Some(h) = self.hypothesis else {
             // No H: every permitted message is accepted.
-            let accepted = match self.accept(s)? {
+            let accepted = match self.accept(Self::processing(s))? {
                 Ok(a) => a,
                 Err(p) => return Ok(Err(p)),
             };
@@ -1254,7 +1351,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 }
             }
             let nodes = self.nodes_of(&out);
-            let accepted = match self.accept(s)? {
+            let accepted = match self.accept(Self::processing(s))? {
                 Ok(a) => a,
                 Err(p) => return Ok(Err(p)),
             };
@@ -1267,6 +1364,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 },
             }));
         }
+        if let Some(p) = self.ambiguous("classification", &mut s, &stuck, None)? {
+            return Ok(Err(p));
+        }
         let Some(on) = self.split_input(&s, &stuck)? else {
             return Ok(self
                 .unresolved("classification", &s, stuck)?
@@ -1275,6 +1375,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         room(self.splits, self.options.max_splits, "splits")?;
         self.splits += 1;
         let arm = |this: &mut Self, value: bool| -> Result<Region> {
+            if this.stopped {
+                return Ok(Self::rejected());
+            }
             let mut child = this.pin(&s, on, value)?;
             child.depth += 1;
             Ok(match this.classify(child)? {
@@ -1405,6 +1508,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 next: AcceptedNext::Return,
             }));
         }
+        if let Some(p) = self.ambiguous("processing", &mut s, &stuck, Some(&outputs))? {
+            return Ok(Err(p));
+        }
         let Some(on) = self.split_input(&s, &stuck)? else {
             return Ok(self
                 .unresolved("processing", &s, stuck)?
@@ -1413,6 +1519,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         room(self.splits, self.options.max_splits, "splits")?;
         self.splits += 1;
         let arm = |this: &mut Self, value: bool| -> Result<Accepted> {
+            if this.stopped {
+                return Ok(Accepted {
+                    nodes: BTreeMap::new(),
+                    next: AcceptedNext::Unreachable,
+                });
+            }
             let mut child = this.pin(&s, on, value)?;
             child.depth += 1;
             Ok(match this.accept(child)? {
