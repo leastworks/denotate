@@ -484,3 +484,27 @@ edges use opposite term values. Neither raw bit alone settles the term; splittin
 the term cuts the loop in both children. This is a completion formula-partition
 control for `--completion-split-depth`, with the same off/on semantic outcomes.
 It makes no performance claim.
+
+`--schema-valid 1` is a valid control: nested block conditions read only the type
+field, and the absence guards and cross-format condition terms are dropped, so no
+block admits the fields its own condition reads. The remaining loop is format-level
+self-admission, which H decides. The checker settles classification and processing
+(no ambiguity, no no-meaning observation) and the completion planner builds a plan,
+so plans and their execution can be exercised at scale rather than only refusals.
+Obligation counterexamples are unaffected (they are property findings). Since the
+type field holds one tag, most nested blocks are constant under each format (false,
+or true in every interpretation): the control exercises format-level admission, not
+payload-conditioned blocks.
+
+`--schema-existence K` adds K latches, each an odd cycle `lx(L) :- guard(L,left),
+!lz(L); lz(L) :- lx(L), guard(L,right)` with ungrouped seeds `lx(L) :- seed_x(L);
+lz(L) :- seed_z(L)` and at most one guard per latch in W. Every permitted
+observation has exactly one interpretation (outside W, both guards and no seed have
+none); `lx`, `lz` and `blocked()` vary across W and every producer fires alone in
+some world, so forcing proves no constant and pruning finds no implied literal; an
+existence cover must name the open guard of every latch. The latches join C(H)
+through `recognized() :- ..., !blocked(); blocked() :- lz(L)`. Use it with
+`--schema-valid 1`: the classification no-meaning search grows exponentially in K
+(inconclusive at default limits from about K = 16, also with forcing and pruning)
+while the completion planner settles each latch by a local split. A scale control
+for checker and planner working together; no timing goldens.

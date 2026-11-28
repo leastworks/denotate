@@ -1,11 +1,11 @@
 // Neutral completion workload: format recognition, guarded blocks and field values.
 export function guardedSchema(options = {}) {
   const cfg = {sets: 8, depth: 2, fanout: 5, stmts: 3, triggers: 1, values: 2, reads: 1,
-    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, ...options};
+    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, existence: 0, ...options};
   for (const [key, value] of Object.entries(cfg)) {
     if (!Number.isSafeInteger(value) || value < 0) throw Error(`invalid guarded-schema ${key}`);
   }
-  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
+  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
   const widths = cfg.blocks === undefined
     ? Array.from({length:cfg.depth},(_,d)=>cfg.fanout ** (d+1))
     : Array.from({length:cfg.depth},(_,d)=>Math.floor(cfg.blocks/cfg.depth)+(d<cfg.blocks%cfg.depth?1:0));
@@ -72,13 +72,36 @@ block_active(global) :- engaged(),global_guard()${cfg.impossible ? ",control_pre
 relation global_guard();
 global_guard() :- element_value(type_field,V);
 relation recognized();
-recognized() :- leaf(F),format_recognized(F);
+recognized() :- leaf(F),format_recognized(F)${cfg.existence ? ",!blocked()" : ""};
 relation violated(c:Statement);
 violated(C) :- statement_block(C,B),block_active(B),!statement_satisfied(C);
 assumption unique_observed: at_most_one(${cfg.fieldcut ? "scalar_observed" : "observed_value"},group_by:(e));
 assumption unique_results: at_most_one(result_value,group_by:(e));
 obligation no_violations: empty(violated);
-verification checks {semantics:completion;hypothesis:recognized;decisions:[${cfg.wide ? "format_recognized,accepted_field,written_value,violated,task_active" : "format_recognized,accepted_field"}${cfg.presence ? ",presence_ready" : ""}${cfg.formulacut ? ",formula_selected,formula_profile" : ""}];assumptions:[unique_observed,unique_results];obligations:[no_violations];}`);
+verification checks {semantics:completion;hypothesis:recognized;decisions:[${cfg.wide ? "format_recognized,accepted_field,written_value,violated,task_active" : "format_recognized,accepted_field"}${cfg.presence ? ",presence_ready" : ""}${cfg.formulacut ? ",formula_selected,formula_profile" : ""}];assumptions:[unique_observed,unique_results${cfg.existence ? ",one_guard" : ""}];obligations:[no_violations];}`);
+  // Existence control: per latch an odd cycle (lx :- left, !lz; lz :- lx, right)
+  // with an ungrouped seed on each atom. W (at most one guard per latch) breaks
+  // the cycle in every world, so every world has one interpretation; outside W
+  // (both guards, no seed) it has none. lx, lz and blocked() all vary across
+  // W and every producer fires alone in some world, so forcing proves no
+  // constant and no body literal implies another (nothing to prune); an
+  // existence cover must name the open guard of every latch (2^k cubes). A
+  // local split on the left guard settles each latch in place. blocked() joins
+  // the latches to C(H); where it holds, H is false (a rejection).
+  if(cfg.existence) {
+    constants('Latch',names('latch_',cfg.existence));
+    add(`sort Side; const left,right: Side;
+relation latch(l:Latch); relation side(s:Side); side(left); side(right);
+relation guard_slot(l:Latch,s:Side); guard_slot(L,S) :- latch(L),side(S);
+input guard(l:Latch,s:Side) within guard_slot;
+input seed_x(l:Latch) within latch; input seed_z(l:Latch) within latch;
+assumption one_guard: at_most_one(guard,group_by:(l));
+relation lx(l:Latch); relation lz(l:Latch);
+lx(L) :- guard(L,left),!lz(L); lx(L) :- seed_x(L);
+lz(L) :- lx(L),guard(L,right); lz(L) :- seed_z(L);
+relation blocked(); blocked() :- lz(L);`);
+    for(let l=0;l<cfg.existence;l++)add(`latch(latch_${l});`);
+  }
   // Presence read in addition to a value read, with a derived alternative that
   // closes an odd loop. Removing the implied conjunct cuts that edge, retaining
   // the producer and every completion model. One independent copy per format.
@@ -145,13 +168,18 @@ compared(type_field,tag_${f});type_matches(format_${f}) :- ${cfg.typecut || cfg.
         const id=b++, parent=parents[j%parents.length]; next.push(id);
         add(`block_parent(block_${id},block_${parent});relation $condition_${id}();
 block_active(block_${id}) :- block_active(block_${parent}),$condition_${id}();`);
-        const tests=Array.from({length:cfg.reads},(_,k)=>{
+        // Valid mode: conditions read only the type field (always accepted, read
+        // once), so no block admits the fields its own condition reads; the
+        // remaining loop is format-level self-admission, which H decides.
+        const tests=cfg.valid
+          ? [`element_value(type_field,tag_${(id+f+1)%cfg.sets})`]
+          : Array.from({length:cfg.reads},(_,k)=>{
           const x=(id*7+k*11)%cfg.elements;return `element_value(element_${x},value_${x}_${(id+k)%cfg.values})`;
         });
         add(`$condition_${id}() :- ${tests.join(',')};`);
         // A deterministic mix of shared terms and absence guards; no random seed.
-        if(id%5===0) add(`$condition_${id}() :- term_holds(format_${(f+1)%cfg.sets});`);
-        if(id%7===0) add(`$condition_${id}() :- !element_present(element_${(id*7)%cfg.elements});`);
+        if(!cfg.valid && id%5===0) add(`$condition_${id}() :- term_holds(format_${(f+1)%cfg.sets});`);
+        if(!cfg.valid && id%7===0) add(`$condition_${id}() :- !element_present(element_${(id*7)%cfg.elements});`);
         for(let k=0;k<cfg.stmts;k++) {
           const x=(id*3+k)%cfg.elements;
           add(`statement_block(statement_${c},block_${id});statement_element(statement_${c},element_${x});statement_value(statement_${c},value_${x}_${k%cfg.values});block_expected(block_${id},element_${x});`); c++;

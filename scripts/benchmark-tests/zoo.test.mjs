@@ -304,7 +304,20 @@ test('guarded schema is reproducible, scales facts independently and fixes block
   assert.doesNotMatch(corpus.source,/message_set|\bgiven\b|\bkept\b|\bmti\b|\bSTIP\b/i);
   assert.match(guardedSchema({...base,impossible:1}).source,/relation control_present\(\);/);
   assert.match(guardedSchema({...base,wide:1}).source,/decisions:\[format_recognized,accepted_field,written_value,violated,task_active\]/);
-  for(const cfg of [{wide:2},{depth:0},{self:101},{blocks:2,depth:3},{impossible:2}])assert.throws(()=>guardedSchema(cfg));
+  // Valid control: conditions read only the type field, no absence or
+  // cross-format condition terms. Existence control: one odd latch per k.
+  const valid=guardedSchema({...base,valid:1}).source;
+  assert.doesNotMatch(valid,/\$condition_\d+\(\) :- (!element_present|term_holds)/);
+  assert.match(valid,/\$condition_\d+\(\) :- element_value\(type_field,tag_\d+\);/);
+  const latches=guardedSchema({...base,valid:1,existence:3}).source;
+  assert.equal((latches.match(/^latch\(latch_\d+\);$/gm)??[]).length,3);
+  assert.match(latches,/lx\(L\) :- guard\(L,left\),!lz\(L\);/);
+  assert.match(latches,/assumptions:\[unique_observed,unique_results,one_guard\]/);
+  assert.match(latches,/recognized\(\) :- leaf\(F\),format_recognized\(F\),!blocked\(\);/);
+  assert.match(latches,/blocked\(\) :- lz\(L\);/);
+  assert.match(latches,/lz\(L\) :- seed_z\(L\);/);
+  assert.doesNotMatch(guardedSchema(base).source,/one_guard|blocked/);
+  for(const cfg of [{wide:2},{depth:0},{self:101},{blocks:2,depth:3},{impossible:2},{valid:2}])assert.throws(()=>guardedSchema(cfg));
 });
 
 test('guarded schema completion reports recover stages and control semantics',()=>{
