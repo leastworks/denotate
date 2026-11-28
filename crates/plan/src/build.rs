@@ -27,6 +27,11 @@ pub struct Options {
     /// when a stuck path may close a positive loop (provisional).
     pub probe_conflicts: u64,
     pub probe_propagations: u64,
+    /// Completion plans: a local split's candidates on a stuck component are
+    /// capped at this many atom units divided by the component's size (at
+    /// least one), since each candidate settles the component in its arms
+    /// (provisional).
+    pub local_split_work: usize,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -41,6 +46,7 @@ impl Default for Options {
             meaning: CheckOptions::default(),
             probe_conflicts: 20_000,
             probe_propagations: 20_000_000,
+            local_split_work: 1 << 16,
         }
     }
 }

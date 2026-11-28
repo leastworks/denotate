@@ -1084,7 +1084,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             return Ok(vec![]);
         }
         let (candidates, _) = self.candidates(s, xs)?;
-        for c in candidates {
+        // Each candidate settles the component in its arms: on a large
+        // component only a few are tried (best first), so a giant cycle a
+        // single pin rarely settles costs little.
+        let tries = (self.options.local_split_work / xs.len().max(1)).max(1);
+        for c in candidates.into_iter().take(tries) {
             let saved = self.nodes;
             self.in_local = true;
             let mut arms = vec![];

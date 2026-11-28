@@ -17,6 +17,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME --output RELATION [-
   --completion-size-lfp (extra diagnostic pass, off by default)\n\
   --max-nodes N --max-oracle-calls N --max-available N\n\
   --max-split-depth N --max-splits N --max-split-candidates N --max-support-trials N\n\
+  --local-split-work N\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.";
 #[derive(Clone)]
@@ -83,6 +84,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--max-oracle-calls" => result.options.max_oracle_calls = number(&value)?,
             "--max-split-depth" => result.options.max_split_depth = number(&value)?,
             "--max-splits" => result.options.max_splits = number(&value)?,
+            "--local-split-work" => result.options.local_split_work = number(&value)?,
             "--max-split-candidates" => result.options.max_split_candidates = number(&value)?,
             "--max-support-trials" => result.options.max_support_trials = number(&value)?,
             "--max-available" => result.options.oracle.max_available = number(&value)?,
