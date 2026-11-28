@@ -83,6 +83,12 @@ struct Walk {
     direct: BTreeMap<A, BTreeSet<(A, usize)>>,
     up: BTreeMap<A, Vec<A>>,
 }
+/// The checker's answer to a path's ambiguity question (`Driver::ask`).
+enum Asked {
+    Pair(Problem),
+    None,
+    Inconclusive,
+}
 /// What a stuck path does next (`Driver::choose`).
 enum Choice {
     Refuse(Problem),
@@ -137,6 +143,9 @@ pub(super) struct State {
     /// The checker found no pair anywhere in this path's input region for the
     /// current phase: no component below can be ambiguous in it.
     unambiguous: bool,
+    /// The loop size at the last cut-off loop probe on this path: probe again
+    /// only once the loop has shrunk to half (at most log2 probes per path).
+    loop_cutoff: Option<usize>,
 }
 /// What the planner hands the driver, in key terms.
 pub(super) struct Inputs<'e, 'o, 'w> {
@@ -318,6 +327,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             folded: 0,
             asked: BTreeSet::new(),
             unambiguous: false,
+            loop_cutoff: None,
         }
     }
     fn key(&self, a: A) -> AtomKey {
@@ -1224,18 +1234,21 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             dependencies,
         }))
     }
-    /// A closed positive loop among the stuck atoms: the greatest set of stuck
+    /// A positive loop the stuck atoms may close: the greatest set of stuck
     /// atoms each with no rule already satisfied on the path and at least one
-    /// rule, not falsified, whose open literals are all positive and in the
-    /// set. Pins, path-known values and the path's substituted constants are
-    /// folded (only a trigger for the checker's question, so the constants'
-    /// runtime checks do not matter here). Such a set supports itself all true
-    /// whatever the remaining inputs, and forcing did not fix it: the shape of
-    /// a self-admission ambiguity. Members in index order; empty if none.
+    /// rule, not falsified, whose literals on stuck atoms are positive, in the
+    /// set, and at least one. Pins, path-known values and the path's
+    /// substituted constants are folded; every other literal (an open input, a
+    /// value not yet known) is taken as satisfiable: some observation in the
+    /// region may close the loop. Such a loop supports itself all true, and
+    /// forcing did not fix it: the shape of a self-admission ambiguity. Only a
+    /// trigger for the checker's question. Members in index order; empty if
+    /// none.
     fn closed_loop(&mut self, s: &State, stuck: &[A]) -> Result<Vec<A>> {
         let value = |b: A| Self::value(s, b).or_else(|| s.substituted.get(&b).copied());
-        // Per atom: none if a rule is satisfied; else its live rules' open
-        // literals.
+        let in_stuck: BTreeSet<A> = stuck.iter().copied().collect();
+        // Per atom: none if a rule is satisfied; else its live rules' literals
+        // on stuck atoms.
         let mut open: BTreeMap<A, Vec<Vec<(A, bool)>>> = BTreeMap::new();
         for &a in stuck {
             self.work
@@ -1259,7 +1272,13 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     satisfied = true;
                     break;
                 }
-                bodies.push(rest);
+                let inner: Vec<_> = rest
+                    .into_iter()
+                    .filter(|(b, _)| in_stuck.contains(b))
+                    .collect();
+                if !inner.is_empty() {
+                    bodies.push(inner);
+                }
             }
             if !satisfied {
                 open.insert(a, bodies);
@@ -1267,6 +1286,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         }
         let mut pool: BTreeSet<A> = open.keys().copied().collect();
         loop {
+            self.work.tick(pool.len() + 1)?;
             let drop: Vec<A> = pool
                 .iter()
                 .copied()
@@ -1276,7 +1296,6 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                         .any(|body| body.iter().all(|(b, p)| *p && pool.contains(b)))
                 })
                 .collect();
-            self.work.tick(drop.len() + 1)?;
             if drop.is_empty() {
                 return Ok(pool.into_iter().collect());
             }
@@ -1335,13 +1354,23 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         stuck: &[A],
         outputs: Option<&BTreeSet<GroundAtom>>,
     ) -> Result<Choice> {
-        // A closed positive loop asks first (cheap, and it closes long before
-        // its component runs out of cuts).
+        // A positive loop the region may close asks first, as a capped probe
+        // (cheap when a pair is near; a cutoff costs little on valid programs).
+        // One question per step: an inconclusive probe is not followed by a
+        // second question on the same path.
+        let mut asked_here = false;
         if !s.unambiguous {
             let pool = self.closed_loop(s, stuck)?;
-            if !pool.is_empty() && !s.asked.contains(&pool[0]) {
-                if let Some(p) = self.ask(phase, s, &pool, outputs)? {
-                    return Ok(Choice::Refuse(p));
+            if !pool.is_empty() && s.loop_cutoff.is_none_or(|n| pool.len() * 2 <= n) {
+                asked_here = true;
+                let cap = (
+                    self.options.probe_conflicts,
+                    self.options.probe_propagations,
+                );
+                match self.ask(phase, s, outputs, Some(cap))? {
+                    Asked::Pair(p) => return Ok(Choice::Refuse(p)),
+                    Asked::Inconclusive => s.loop_cutoff = Some(pool.len()),
+                    Asked::None => {}
                 }
             }
         }
@@ -1397,8 +1426,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 break;
             }
         }
-        if let Some(comp) = uncut {
-            if let Some(p) = self.ask(phase, s, &comp, outputs)? {
+        if let Some(comp) = uncut.filter(|_| !asked_here) {
+            s.asked.insert(comp[0]);
+            if let Asked::Pair(p) = self.ask(phase, s, outputs, None)? {
                 return Ok(Choice::Refuse(p));
             }
         }
@@ -1415,22 +1445,21 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         };
         Ok(on.map_or(Choice::None, Choice::Split))
     }
-    /// The checker's pair question for an uncut component on this path's
-    /// region. A confirmed pair ends the build; otherwise the component is not
-    /// asked about again here (and with no pair at all, nothing below is).
+    /// The checker's pair question on this path's region (capped for a probe).
+    /// A confirmed pair ends the build; with no pair at all, nothing below is
+    /// asked again in this phase.
     fn ask(
         &mut self,
         phase: &'static str,
         s: &mut State,
-        component: &[A],
         outputs: Option<&BTreeSet<GroundAtom>>,
-    ) -> Result<Option<Problem>> {
-        s.asked.insert(component[0]);
+        cap: Option<(u64, u64)>,
+    ) -> Result<Asked> {
         room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
         self.calls += 1;
         let base = self.base(outputs);
         let path = self.runtime(s, &base)?;
-        match self.engine.planning_ambiguity(&path, outputs)? {
+        match self.engine.planning_ambiguity(&path, outputs, cap)? {
             q::PathAmbiguity::Pair { differing } => {
                 self.stopped = true;
                 // The checker lists the compared atoms (decisions or outputs)
@@ -1439,7 +1468,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     .iter()
                     .filter_map(|g| self.of_ground.get(g).map(|a| self.key(*a)))
                     .collect();
-                Ok(Some(Problem::Ambiguous {
+                Ok(Asked::Pair(Problem::Ambiguous {
                     phase,
                     path: self.path(s),
                     differing,
@@ -1447,9 +1476,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             }
             q::PathAmbiguity::None => {
                 s.unambiguous = true;
-                Ok(None)
+                Ok(Asked::None)
             }
-            q::PathAmbiguity::Inconclusive(_) => Ok(None),
+            q::PathAmbiguity::Inconclusive(_) => Ok(Asked::Inconclusive),
         }
     }
     /// Entering processing from a classification leaf: classification's
@@ -1457,6 +1486,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     fn processing(mut s: State) -> State {
         s.asked.clear();
         s.unambiguous = false;
+        s.loop_cutoff = None;
         s
     }
     fn rejected() -> Region {

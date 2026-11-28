@@ -269,11 +269,15 @@ returns the unique requested values.
   must cut stuck rules or let stuck atoms sequence in an arm. A pin propagates W's
   input groups. A guarded cycle that one pin settles in both arms is computed in
   place as a conditional expression (a local split), one per stuck component.
-- **Ambiguity.** When a bottom stuck component has no split of its own, the
-  checker is asked for two interpretations (with H) on the path's input region that
-  differ on the decisions (classification) or the outputs (processing). A confirmed
-  pair refuses the build with `plan-multiple-meanings`, naming the path and the
-  differing atoms; otherwise the path splits on.
+- **Ambiguity.** The checker is asked for two interpretations (with H) on the
+  path's input region that differ on the decisions (classification) or the outputs
+  (processing): as a probe with deterministic SAT caps (`probe_conflicts`,
+  `probe_propagations`) when the stuck atoms may close a positive loop for some
+  observation in the region (again only once the loop has shrunk to half after a
+  cutoff), and in full when a bottom stuck component has no split of its own. A
+  confirmed pair refuses the build with `plan-multiple-meanings`, naming the path
+  and the differing atoms; no pair settles the question for the region; otherwise
+  the path splits on, component by component.
 
 `completion::Plan::execute_permitted` follows the splits on actual input values,
 evaluates a leaf's checks and terminal, then that leaf's accepted region, and

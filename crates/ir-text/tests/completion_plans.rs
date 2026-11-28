@@ -1138,3 +1138,44 @@ fn a_closed_positive_loop_asks_before_its_component_runs_out_of_cuts() {
     assert!(path.is_empty(), "{result:?}");
     assert_eq!(differing.first(), Some(&key(&p, "b")), "{result:?}");
 }
+
+#[test]
+fn a_loop_some_input_closes_is_probed_on_the_unsplit_path() {
+    // b :- b, i closes only where i holds; the optimistic trigger asks on the
+    // root path (no pin on i) and the probe finds the pair there.
+    let p = loaded(
+        "input i();relation b();b():-b(),i();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["b"], &Options::default());
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let Problem::Ambiguous { path, .. } = &**problem else {
+        panic!("{result:?}")
+    };
+    assert!(path.is_empty(), "{result:?}");
+}
+
+#[test]
+fn a_cut_off_probe_leaves_the_path_to_its_full_question() {
+    // With no probe allowance the root probe is cut off: the path splits on
+    // and its uncut component asks the full question on i = true.
+    let p = loaded(
+        "input i();relation b();b():-b(),i();\
+         verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let options = Options {
+        probe_conflicts: 0,
+        probe_propagations: 0,
+        ..Options::default()
+    };
+    let result = build(&p, &["b"], &options);
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let Problem::Ambiguous { path, .. } = &**problem else {
+        panic!("{result:?}")
+    };
+    assert_eq!(path, &vec![(key(&p, "i"), true)], "{result:?}");
+}

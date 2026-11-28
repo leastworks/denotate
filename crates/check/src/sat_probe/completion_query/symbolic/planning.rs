@@ -655,13 +655,26 @@ impl Engine {
     /// region of `path`'s input pins (derived pins are functions of inputs and
     /// are not needed: a pair anywhere in the region is a real ambiguity, so
     /// the build refuses; the path only places it).
+    /// `cap`: (conflicts, propagations) for a probe; within the engine's own
+    /// limits, and deterministic (a cutoff is inconclusive, never a verdict).
     pub fn planning_ambiguity(
         &self,
         path: &RuntimePath,
         outputs: Option<&BTreeSet<GroundAtom>>,
+        cap: Option<(u64, u64)>,
     ) -> Result<PathAmbiguity> {
         let scoped = self.scoped();
-        let this = &*scoped;
+        let capped;
+        let this = match cap {
+            Some((conflicts, propagations)) => {
+                let mut caps = scoped.config.clone();
+                caps.max_conflicts = caps.max_conflicts.min(conflicts);
+                caps.max_propagations = caps.max_propagations.min(propagations);
+                capped = scoped.sub_scope(caps);
+                &capped
+            }
+            None => &*scoped,
+        };
         let inputs: RuntimePath = path
             .iter()
             .filter(|(a, _)| this.input_relations.contains(&a.relation))

@@ -23,6 +23,10 @@ pub struct Options {
     pub max_support_trials: usize,
     pub oracle: OracleLimits,
     pub meaning: CheckOptions,
+    /// Completion plans: deterministic SAT caps of the ambiguity probe asked
+    /// when a stuck path may close a positive loop (provisional).
+    pub probe_conflicts: u64,
+    pub probe_propagations: u64,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -35,6 +39,8 @@ impl Default for Options {
             max_support_trials: 64,
             oracle: OracleLimits::default(),
             meaning: CheckOptions::default(),
+            probe_conflicts: 20_000,
+            probe_propagations: 20_000_000,
         }
     }
 }
