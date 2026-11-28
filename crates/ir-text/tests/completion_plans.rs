@@ -1239,3 +1239,29 @@ fn a_cut_off_emptiness_question_at_the_root_is_a_path_inconclusive() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_constant_sequencing_computes_from_a_substituted_one_resimplifies_its_readers() {
+    // Under H (h :- !k), k :- k is forced false and substituted. In processing,
+    // d :- k is then a constant false that is not pure (it rests on k), and
+    // x :- d, x; x :- p must be re-simplified once d is fixed: x = p = i.
+    let p = loaded(
+        "input i();relation k();k():-k();relation h();h():-!k();\
+         relation d();d():-k();relation p();p():-!k(),i();\
+         relation x();x():-d(),x();x():-p();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["x"], &Options::default());
+    let Build::Ready(plan) = &result else {
+        panic!("{result:?}")
+    };
+    for i in [false, true] {
+        let e = plan
+            .execute_permitted(&BTreeMap::from([(key(&p, "i"), i)]), Order::Semantic, 1000)
+            .unwrap();
+        let Outcome::Accepted { outputs } = e.outcome else {
+            panic!("{e:?}")
+        };
+        assert_eq!(outputs[&key(&p, "x")], i);
+    }
+}

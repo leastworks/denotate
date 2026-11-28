@@ -123,6 +123,11 @@ pub(super) struct State {
     /// the checker except as witnesses (`runtime`). Only pins and pure atoms
     /// feed it, never substituted constants.
     known: Vec<Option<bool>>,
+    /// Values sequencing folds besides pins and path-known ones: the path's
+    /// substituted constants (both phases) and atoms it computed as constants.
+    /// Never fed to `known` or purity (pure atoms are split candidates and
+    /// derived pins, so their values must not rest on substituted constants).
+    fixed: Vec<Option<bool>>,
     available: Bits,
     /// Classification constants substituted on this path. At the leaf, exactly
     /// this set is either shown implied or checked at runtime; their bodies are
@@ -189,6 +194,9 @@ pub(super) struct Driver<'e, 'o, 'w> {
     /// The checker's base scopes: C(H), and the output cones with C(H).
     class_base: Bits,
     output_base: Bits,
+    /// Atoms the plan's interface reads (outputs, H): they keep a node even
+    /// when constant.
+    interface: Bits,
     options: &'o Options,
     pub work: Work<'w>,
     pub nodes: usize,
@@ -201,6 +209,9 @@ pub(super) struct Driver<'e, 'o, 'w> {
     pub resolved: usize,
     /// Inside a local split's arms: no nested local split.
     in_local: bool,
+    /// Inside a local split's arm: atoms the arm computes are combined by key,
+    /// so constants keep their nodes there (and only there).
+    in_arm: bool,
     /// A confirmed ambiguity ended the build: unexplored arms are skipped.
     pub stopped: bool,
 }
@@ -278,6 +289,10 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         };
         let class_base = bits(&i.class_scope);
         let output_base = bits(&i.output_scope);
+        let mut interface = bits(&i.outputs);
+        if let Some(h) = &i.hypothesis {
+            interface.set(of_key[h]);
+        }
         Self {
             engine: i.engine,
             ground,
@@ -300,6 +315,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 .collect(),
             class_base,
             output_base,
+            interface,
             options: i.options,
             work: i.work,
             nodes: 0,
@@ -309,6 +325,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             omitted_problems: 0,
             resolved: 0,
             in_local: false,
+            in_arm: false,
             stopped: false,
             keys,
         }
@@ -322,6 +339,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         State {
             pins: vec![None; n],
             known: vec![None; n],
+            fixed: vec![None; n],
             available,
             substituted: BTreeMap::new(),
             pure: Bits::new(n),
@@ -345,6 +363,10 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     /// A pinned or path-known value.
     fn value(s: &State, a: A) -> Option<bool> {
         s.pins[a].or(s.known[a])
+    }
+    /// A value sequencing folds: pinned, path-known or fixed on the path.
+    fn settled(s: &State, a: A) -> Option<bool> {
+        Self::value(s, a).or(s.fixed[a])
     }
     /// The runtime path for a checker question with base scope `base`, plus
     /// witnesses: the checker extends derived pins outside the base through
@@ -427,15 +449,29 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         self.engine
             .planning_path_step_skipping(&path, outputs, hypothesis, &known)
     }
-    /// The rules of `a` on this path: a rule with a literal its pins or
-    /// path-known values falsify is dead, and literals they satisfy are dropped.
+    /// The rules of `a` for sequencing on this path: a rule with a literal its
+    /// settled values (pins, path-known, fixed) falsify is dead, and literals
+    /// they satisfy are dropped.
     fn simplified(&mut self, a: A, s: &State) -> Result<Vec<IRule>> {
+        self.simplified_by(a, s, Self::settled)
+    }
+    /// The rules of `a` folded by pins and path-known values only: what purity
+    /// and path-known values are judged on.
+    fn simplified_pure(&mut self, a: A, s: &State) -> Result<Vec<IRule>> {
+        self.simplified_by(a, s, Self::value)
+    }
+    fn simplified_by(
+        &mut self,
+        a: A,
+        s: &State,
+        value: fn(&State, A) -> Option<bool>,
+    ) -> Result<Vec<IRule>> {
         let mut out = vec![];
         for r in &self.rules[a] {
             self.work.tick(r.body.len() + 1)?;
             if r.body
                 .iter()
-                .any(|(b, p)| Self::value(s, *b).is_some_and(|v| v != *p))
+                .any(|(b, p)| value(s, *b).is_some_and(|v| v != *p))
             {
                 continue;
             }
@@ -443,7 +479,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 body: r
                     .body
                     .iter()
-                    .filter(|(b, _)| Self::value(s, *b).is_none())
+                    .filter(|(b, _)| value(s, *b).is_none())
                     .copied()
                     .collect(),
                 source: r.source,
@@ -457,7 +493,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         if !s.pure.get(a) || Self::value(s, a).is_some() {
             return Ok(false);
         }
-        let rs = self.simplified(a, s)?;
+        let rs = self.simplified_pure(a, s)?;
         let v = if rs.is_empty() {
             Some(false)
         } else if rs.iter().any(|r| r.body.is_empty()) {
@@ -610,7 +646,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             if s.available.get(a) {
                 continue;
             }
-            self.emit(out, a, IExpr::constant(v), self.all_sources(a))?;
+            s.fixed[a] = Some(v);
+            // Readers fold the constant; a node only where the interface reads
+            // it (or inside a local split's arm, whose atoms are combined).
+            if self.interface.get(a) || self.in_arm {
+                self.emit(out, a, IExpr::constant(v), self.all_sources(a))?;
+            }
             s.available.set(a);
             match processing.as_deref_mut() {
                 Some(map) => map.insert(a, v),
@@ -770,16 +811,32 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             if s.available.get(a) {
                 continue;
             }
-            let rs = &q.rules[&a];
-            let Some(e) = self.expression(rs, s)? else {
+            // The rules at emission time: values the round folded since it
+            // simplified them (facts, constants) drop out of the expression.
+            let rs = self.simplified(a, s)?;
+            let Some(e) = self.expression(&rs, s)? else {
                 continue;
             };
             // Pure: every live rule (not only the expression the plan uses)
             // reads inputs and pure atoms, so the atom's live definition is
-            // acyclic on this path down to inputs.
-            let pure = self.reads_pure(rs, s);
-            let sources = rs.iter().map(|r| r.source).collect();
-            self.emit(out, a, e, sources)?;
+            // acyclic on this path down to inputs; judged without fixed values.
+            let pure_rules = self.simplified_pure(a, s)?;
+            let pure = self.reads_pure(&pure_rules, s);
+            let constant = constant_of(&e);
+            if let Some(v) = constant {
+                // Readers simplified earlier this round still read `a`: a new
+                // fixed value counts as a fold, so the round runs again.
+                if s.fixed[a].is_none() {
+                    s.folded += 1;
+                }
+                s.fixed[a] = Some(v);
+            }
+            // A constant needs no node unless the interface reads it or an arm
+            // computes it (arms' atoms are combined by key).
+            if constant.is_none() || self.interface.get(a) || self.in_arm {
+                let sources = rs.iter().map(|r| r.source).collect();
+                self.emit(out, a, e, sources)?;
+            }
             s.available.set(a);
             if pure {
                 s.pure.set(a);
@@ -1091,6 +1148,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         for c in candidates.into_iter().take(tries) {
             let saved = self.nodes;
             self.in_local = true;
+            self.in_arm = true;
             let mut arms = vec![];
             for value in [true, false] {
                 let result = self.pin(s, c, value).and_then(|mut child| {
@@ -1107,12 +1165,14 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     Ok(scratch) => arms.push(scratch),
                     Err(e) => {
                         self.in_local = false;
+                        self.in_arm = false;
                         self.nodes = saved;
                         return Err(e);
                     }
                 }
             }
             self.in_local = false;
+            self.in_arm = false;
             self.nodes = saved;
             if arms.len() == 2 {
                 let emitted = self.combine(s, c, &arms[0], &arms[1], out)?;
@@ -1248,7 +1308,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         // reading an unsettled or substituted atom does not.
         let mut rules = BTreeMap::new();
         for &a in &done {
-            rules.insert(a, self.simplified(a, s)?);
+            rules.insert(a, self.simplified_pure(a, s)?);
         }
         let mut together: BTreeSet<A> = done.iter().copied().collect();
         loop {
@@ -1319,7 +1379,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     /// shape of a self-admission ambiguity. Only a trigger for the checker's
     /// question (a capped probe). Members in index order; empty if none.
     fn closed_loop(&mut self, s: &State, stuck: &[A]) -> Result<Vec<A>> {
-        let value = |b: A| Self::value(s, b).or_else(|| s.substituted.get(&b).copied());
+        let value = |b: A| Self::settled(s, b);
         let in_stuck: BTreeSet<A> = stuck.iter().copied().collect();
         // Per atom: none if a rule is satisfied; else the stuck atoms its live
         // rules read positively.
@@ -1644,7 +1704,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 if self.odd_remainder(&pre, &scope)?.is_empty() {
                     // Reject outright when no message has an H-interpretation:
                     // H folded false, or one solve (not the forcing pass).
-                    let empty = Self::value(&pre, h) == Some(false) || {
+                    let empty = Self::settled(&pre, h) == Some(false) || {
                         room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
                         self.calls += 1;
                         let path = self.runtime(&pre, &self.class_base.clone())?;
@@ -1984,4 +2044,13 @@ fn components(edges: &[Vec<usize>]) -> Vec<usize> {
         next += 1;
     }
     component
+}
+/// The value of an expression with no reads: a constant, or no alternative.
+fn constant_of(e: &IExpr) -> Option<bool> {
+    match &e.nodes[e.root] {
+        ITerm::Constant(v) => Some(*v),
+        ITerm::Or(xs) if xs.is_empty() => Some(false),
+        ITerm::And(xs) if xs.is_empty() => Some(true),
+        _ => None,
+    }
 }
