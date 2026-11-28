@@ -49,6 +49,23 @@ pub(super) fn force(
     b: &mut Budget<'_>,
     remaining: &mut QueryLimits,
 ) -> Result<(Arc<Cone>, ForcingRecord)> {
+    force_skipping(e, c, context, pins, derived, &BTreeSet::new(), b, remaining)
+}
+/// `force` without testing the candidates in `skip` (constants the caller
+/// already holds for a region containing this one: they stay constant here).
+/// The cone is untouched; with every candidate skipped no solve runs, and the
+/// caller checks the context's satisfiability itself.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn force_skipping(
+    e: &Engine,
+    c: Arc<Cone>,
+    context: PruningContext,
+    pins: &[(usize, bool)],
+    derived: &[(usize, bool)],
+    skip: &BTreeSet<usize>,
+    b: &mut Budget<'_>,
+    remaining: &mut QueryLimits,
+) -> Result<(Arc<Cone>, ForcingRecord)> {
     let mut report = ForcingRecord {
         context: if context == PruningContext::World {
             "W"
@@ -63,7 +80,12 @@ pub(super) fn force(
         .iter()
         .enumerate()
         .filter_map(|(i, cyclic)| {
-            (*cyclic && i < c.atoms.len() && !c.input[i] && c.fixed[i].is_none()).then_some(i)
+            (*cyclic
+                && i < c.atoms.len()
+                && !c.input[i]
+                && c.fixed[i].is_none()
+                && !skip.contains(&i))
+            .then_some(i)
         })
         .collect();
     let components = candidates.iter().map(|i| graph.component[*i]).collect();

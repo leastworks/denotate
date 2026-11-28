@@ -519,19 +519,39 @@ impl Engine {
         outputs: Option<&BTreeSet<GroundAtom>>,
         hypothesis: bool,
     ) -> Result<PathStep> {
+        self.planning_path_step_skipping(path, outputs, hypothesis, &[])
+    }
+    /// `planning_path_step` without re-proving `known`: constants the caller
+    /// proved for a region containing this path, in the same scope and context
+    /// (a child path inherits its ancestors'). They stay constant here; they are
+    /// not reported again. The scope is untouched, and the path's satisfiability
+    /// is still established (by forcing's solves, or by one solve when every
+    /// candidate is known).
+    pub fn planning_path_step_skipping(
+        &self,
+        path: &RuntimePath,
+        outputs: Option<&BTreeSet<GroundAtom>>,
+        hypothesis: bool,
+        known: &[GroundAtom],
+    ) -> Result<PathStep> {
         self.scoped()
-            .planning_path_step_in(path, outputs, hypothesis)
+            .planning_path_step_in(path, outputs, hypothesis, known)
     }
     fn planning_path_step_in(
         &self,
         path: &RuntimePath,
         outputs: Option<&BTreeSet<GroundAtom>>,
         hypothesis: bool,
+        known: &[GroundAtom],
     ) -> Result<PathStep> {
         let limits = self.shared_limits(1);
         let mut budget = Budget::new(&limits);
         let (cone, members) = self.planning_scope(path, outputs, &mut budget)?;
         let (pins, derived) = self.planning_pins(path, &mut budget)?;
+        let skip: BTreeSet<usize> = known
+            .iter()
+            .filter_map(|a| self.program.atom_index.get(a).copied())
+            .collect();
         let forced = (|| {
             branches::force_on_path(
                 self,
@@ -539,6 +559,7 @@ impl Engine {
                 hypothesis,
                 &pins,
                 &derived,
+                &skip,
                 &mut budget,
             )
         })();

@@ -272,3 +272,34 @@ fn derived_path_pins_keep_their_definitions_in_every_scope() {
         ));
     }
 }
+
+#[test]
+fn skipping_every_known_constant_still_finds_an_empty_region() {
+    // x :- i, !x has no interpretation where i holds; x is the only forcing
+    // candidate. Skipping it (as a child path skips its ancestors' constants)
+    // must not turn the empty region into a forced one.
+    let p = loaded(&format!(
+        "input i();relation x();x():-i(),!x();relation h();h():-!x();{V}"
+    ));
+    let e = engine(&p, Default::default());
+    let on = |v| RuntimePath::from([(atom(&p, "i"), v)]);
+    let x = atom(&p, "x");
+    for skip in [vec![], vec![x.clone()]] {
+        assert!(matches!(
+            e.planning_path_step_skipping(&on(true), None, true, &skip)
+                .unwrap(),
+            PathStep::Empty
+        ));
+        // Where i is false, x is false and h holds: an interpretation exists;
+        // a skipped constant is not reported again.
+        match e
+            .planning_path_step_skipping(&on(false), None, true, &skip)
+            .unwrap()
+        {
+            PathStep::Forced { constants } => {
+                assert_eq!(constants.iter().any(|(a, _)| *a == x), skip.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

@@ -417,7 +417,15 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         self.calls += 1;
         let base = self.base(outputs);
         let path = self.runtime(s, &base)?;
-        self.engine.planning_path_step(&path, outputs, hypothesis)
+        // Constants an ancestor proved (classification's, substituted on this
+        // path) hold on its sub-region in both phases: not re-proved.
+        let known: Vec<GroundAtom> = s
+            .substituted
+            .keys()
+            .filter_map(|a| self.ground[*a].clone())
+            .collect();
+        self.engine
+            .planning_path_step_skipping(&path, outputs, hypothesis, &known)
     }
     /// The rules of `a` on this path: a rule with a literal its pins or
     /// path-known values falsify is dead, and literals they satisfy are dropped.

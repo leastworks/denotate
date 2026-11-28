@@ -27,12 +27,21 @@ pub(super) fn force_on_path(
     hypothesis: bool,
     pins: &[(usize, bool)],
     derived: &[(usize, bool)],
+    skip: &BTreeSet<usize>,
     b: &mut Budget<'_>,
 ) -> Result<PathForcing> {
     let context = path_context(e, hypothesis);
     let mut remaining = e.config.clone();
-    let (forced, report) =
-        forcing::force(e, cone.clone(), context, pins, derived, b, &mut remaining)?;
+    let (forced, report) = forcing::force_skipping(
+        e,
+        cone.clone(),
+        context,
+        pins,
+        derived,
+        skip,
+        b,
+        &mut remaining,
+    )?;
     if let Some(cause) = report.cutoff {
         return Err(CheckError::LimitExceeded {
             phase: cause.phase,
