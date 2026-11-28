@@ -1090,7 +1090,7 @@ fn completion_forcing(
     atom: &impl Fn(&GroundAtom) -> Result<Value>,
 ) -> Result<Vec<Value>> {
     records.iter().map(|r| Ok(json!({
-        "context":r.context,"candidates":r.candidates,"attempted":r.attempted,
+        "context":r.context,"candidates":r.candidates,"attempted":r.attempted,"summarized":r.summarized,
         "forced":r.forced,"forcedWitnesses":r.forced_witnesses,"discharged":r.discharged,"noModel":r.no_model,
         "witnesses":r.witnesses.iter().map(|(a,v)|Ok(json!({"atom":atom(a)?,"value":v}))).collect::<Result<Vec<_>>>()?,
         "examples":r.examples.iter().map(|(a,v)|Ok(json!({"atom":atom(a)?,"value":v}))).collect::<Result<Vec<_>>>()?,

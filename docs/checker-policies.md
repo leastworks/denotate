@@ -2407,6 +2407,14 @@ only (no solve, conflicts, propagations or polls); the sampled re-solve spends t
 ordinary allowance; cancellation and deadlines are checked on hit paths. Core hits
 stay advisory; core enforcement and cover-loop integration are later work.
 
+Forcing also keeps, per candidate, the values seen in the models its own solves
+found (two bits each). Every such model satisfies the pass's base assumptions (W,
+the pins, H when asked), so a value seen is a value some interpretation has there:
+a candidate seen both ways needs no solve, and one seen one way needs only the solve
+for the other value. Exact, uncapped (unlike the model store) and cheap (one scan
+of the candidates per model); `summarized` in forcing records counts the candidates
+it settled without a solve.
+
 ### Optional per-path completion forcing
 
 `--completion-force` / `CheckOptions::force` defaults off and requires positive

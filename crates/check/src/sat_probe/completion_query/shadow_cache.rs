@@ -280,6 +280,9 @@ pub(super) struct FixedQueries<'r, 'a, 'b, 'l> {
     encoding: (usize, usize, usize),
     enforce_models: bool,
     claimed_models: usize,
+    /// The last `solve` ran the solver and found a model (the solver's current
+    /// model is that answer's).
+    fresh: bool,
 }
 /// Every `MODEL_HIT_SAMPLE`th claimed model hit, starting with the first, is
 /// re-solved in enforcing mode.
@@ -306,6 +309,7 @@ impl<'r, 'a, 'b, 'l> FixedQueries<'r, 'a, 'b, 'l> {
             encoding,
             enforce_models,
             claimed_models: 0,
+            fresh: false,
         })
     }
     pub fn solve(&mut self, pins: &[Lit]) -> Result<bool> {
@@ -317,6 +321,7 @@ impl<'r, 'a, 'b, 'l> FixedQueries<'r, 'a, 'b, 'l> {
         if current != self.encoding {
             return Err(CheckError::Internal("shadow cache encoding changed"));
         }
+        self.fresh = false;
         // Cancellation and deadlines apply on every path, cache hits included.
         self.run.engine.limits.cancellation.check()?;
         self.run.budget.check("completion cached solve")?;
@@ -339,6 +344,7 @@ impl<'r, 'a, 'b, 'l> FixedQueries<'r, 'a, 'b, 'l> {
             }
             self.cache
                 .model(self.run.cnf.solver.get_model(), self.run.budget)?;
+            self.fresh = true;
             return Ok(true);
         }
         let actual = self.run.raw_solve(pins)?;
@@ -346,6 +352,7 @@ impl<'r, 'a, 'b, 'l> FixedQueries<'r, 'a, 'b, 'l> {
         if actual {
             self.cache
                 .model(self.run.cnf.solver.get_model(), self.run.budget)?;
+            self.fresh = true;
         } else {
             self.cache.core(
                 self.run.cnf.solver.unsat_core(),
@@ -358,6 +365,24 @@ impl<'r, 'a, 'b, 'l> FixedQueries<'r, 'a, 'b, 'l> {
     }
     pub fn stats(&self) -> &Stats {
         &self.cache.stats
+    }
+    /// Charge `n` work units to the query family's budget.
+    pub fn charge(&mut self, n: usize, phase: &'static str) -> Result<()> {
+        self.run.budget.charge(n, phase)
+    }
+    /// The value of `l` in the model of the last `solve`, when that call ran
+    /// the solver and found one (not after a cache hit or an UNSAT answer).
+    pub fn model_value(&self, l: Lit) -> Option<bool> {
+        if !self.fresh {
+            return None;
+        }
+        let v = *self
+            .run
+            .cnf
+            .solver
+            .get_model()
+            .get(l.var().idx() as usize)?;
+        (v == lbool::TRUE || v == lbool::FALSE).then(|| (v == lbool::TRUE) == l.sign())
     }
 }
 

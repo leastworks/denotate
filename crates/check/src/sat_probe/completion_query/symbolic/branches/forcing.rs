@@ -7,6 +7,9 @@ pub struct ForcingRecord {
     pub context: &'static str,
     pub candidates: usize,
     pub attempted: usize,
+    /// Attempted candidates whose two values earlier models of the pass had
+    /// already shown, so no solve was needed.
+    pub summarized: usize,
     pub forced: usize,
     pub forced_witnesses: usize,
     /// The view's retained definitions (this pass's or inherited) were implied
@@ -112,22 +115,56 @@ pub(super) fn force(
         } else {
             shadow_cache::FixedQueries::new(&mut run)?
         };
+        // Values seen per candidate, over every model this loop's solves
+        // found. All of them satisfy the same base assumptions, so a value seen
+        // is a value some interpretation has here: one bit per value answers
+        // what the bounded model store answers, without its cap. A candidate
+        // seen both ways is no constant and needs no solve.
+        let mut seen = vec![[false; 2]; candidates.len()];
+        let mark = |queries: &mut shadow_cache::FixedQueries<'_, '_, '_, '_>,
+                    seen: &mut Vec<[bool; 2]>|
+         -> Result<()> {
+            queries.charge(candidates.len(), "completion forcing summaries")?;
+            for (k, i) in candidates.iter().enumerate() {
+                if let Some(v) = queries.model_value(encoded.vars[*i]) {
+                    seen[k][usize::from(v)] = true;
+                }
+            }
+            Ok(())
+        };
         let outcome: Result<()> = (|| {
             if !queries.solve(&assumptions)? {
                 report.no_model = true;
                 return Ok(());
             }
-            for i in candidates {
+            mark(&mut queries, &mut seen)?;
+            for (k, &i) in candidates.iter().enumerate() {
                 report.attempted += 1;
-                assumptions.push(encoded.vars[i]);
-                let yes = queries.solve(&assumptions)?;
-                assumptions.pop();
+                if seen[k] == [true, true] {
+                    report.summarized += 1;
+                    continue;
+                }
+                let yes = seen[k][1] || {
+                    assumptions.push(encoded.vars[i]);
+                    let yes = queries.solve(&assumptions)?;
+                    assumptions.pop();
+                    if yes {
+                        mark(&mut queries, &mut seen)?;
+                    }
+                    yes
+                };
                 let value = if !yes {
                     Some(false)
                 } else {
-                    assumptions.push(!encoded.vars[i]);
-                    let no = queries.solve(&assumptions)?;
-                    assumptions.pop();
+                    let no = seen[k][0] || {
+                        assumptions.push(!encoded.vars[i]);
+                        let no = queries.solve(&assumptions)?;
+                        assumptions.pop();
+                        if no {
+                            mark(&mut queries, &mut seen)?;
+                        }
+                        no
+                    };
                     (!no).then_some(true)
                 };
                 if let Some(value) = value {
@@ -444,6 +481,50 @@ mod tests {
                 .odd_components,
             0
         );
+    }
+    #[test]
+    fn values_seen_in_earlier_models_spare_solves_without_hiding_a_constant() {
+        // x :- i, y, !w; y :- x; w :- i, !x: on i, x = y and w = !x vary, and the
+        // model that shows x true shows y true, so y needs no solve of its own;
+        // k :- k, !k is a cyclic constant (false) the pass must still prove.
+        // (The helper's flag is negative: `(r, true)` is `!r`.)
+        let mut c = Corpus::new();
+        let i = rel(&mut c, "i", true);
+        let x = rel(&mut c, "x", false);
+        let y = rel(&mut c, "y", false);
+        let w = rel(&mut c, "w", false);
+        let k = rel(&mut c, "k", false);
+        rule(&mut c, x, &[(i, false), (y, false), (w, true)]);
+        rule(&mut c, y, &[(x, false)]);
+        rule(&mut c, w, &[(i, false), (x, true)]);
+        rule(&mut c, k, &[(k, false), (k, true)]);
+        let h = rel(&mut c, "h", false);
+        rule(&mut c, h, &[]);
+        let v = verification(&mut c, Some(h), &[]);
+        let e = prepare(&c, v, &Default::default());
+        let (forced, report) = force(
+            &e,
+            e.cone.clone(),
+            PruningContext::World,
+            &[],
+            &[],
+            &mut Budget::new(&e.limits),
+            &mut e.config.clone(),
+        )
+        .unwrap();
+        assert_eq!(report.candidates, 4, "{report:?}");
+        assert!(report.summarized >= 1, "{report:?}");
+        let index = |r| {
+            e.cone
+                .atoms
+                .iter()
+                .position(|a: &GroundAtom| a.relation == r)
+                .unwrap()
+        };
+        assert_eq!(forced.fixed[index(k)], Some(false));
+        for r in [x, y, w] {
+            assert_eq!(forced.fixed[index(r)], None);
+        }
     }
     #[test]
     fn every_tiny_signed_equation_model_is_preserved_including_vacuous_contexts() {
