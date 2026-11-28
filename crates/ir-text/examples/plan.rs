@@ -17,7 +17,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME --output RELATION [-
   --completion-size-lfp (extra diagnostic pass, off by default)\n\
   --max-nodes N --max-oracle-calls N --max-available N\n\
   --max-split-depth N --max-splits N --max-split-candidates N --max-support-trials N\n\
-  --local-split-work N\n\
+  --local-split-work N --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.";
 #[derive(Clone)]
@@ -28,6 +28,8 @@ struct Args {
     limits: Limits,
     options: Options,
     queries: QueryLimits,
+    /// One-line JSON: indentation dominates the size of a deep plan tree.
+    compact: bool,
 }
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = args.into_iter();
@@ -39,10 +41,15 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         limits: Limits::default(),
         options: Options::default(),
         queries: QueryLimits::default(),
+        compact: false,
     };
     let mut explicit = std::collections::BTreeSet::new();
     while let Some(arg) = args.next() {
         explicit.insert(arg.clone());
+        if arg == "--compact" {
+            result.compact = true;
+            continue;
+        }
         if arg == "--completion-size-lfp" {
             result.limits.completion_sizes =
                 Some(denotate_check::CompletionSizes::with_least_analysis());
@@ -375,11 +382,16 @@ fn main() -> ExitCode {
         let (membership, sources) =
             filesystem::discover(&args.root).map_err(|e| format!("{e:?}"))?;
         let program = load(&membership, &sources).map_err(|e| format!("{e:?}"))?;
-        export(&program, &args)
+        export(&program, &args).map(|r| (r, args.compact))
     })();
     match result {
-        Ok((code, output)) => {
-            println!("{}", serde_json::to_string_pretty(&output).unwrap());
+        Ok(((code, output), compact)) => {
+            let text = if compact {
+                serde_json::to_string(&output)
+            } else {
+                serde_json::to_string_pretty(&output)
+            };
+            println!("{}", text.unwrap());
             ExitCode::from(code)
         }
         Err(e) => {
@@ -399,6 +411,23 @@ mod tests {
     }
     fn args() -> Args {
         parse(["root", "--verification", "checks", "--output", "out"].map(str::to_owned)).unwrap()
+    }
+    #[test]
+    fn compact_is_a_flag_without_a_value() {
+        assert!(!args().compact);
+        let a = parse(
+            [
+                "root",
+                "--verification",
+                "checks",
+                "--compact",
+                "--output",
+                "out",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert!(a.compact && a.outputs == ["out"]);
     }
     #[test]
     fn export_contains_dependency_plan_and_source_origins() {

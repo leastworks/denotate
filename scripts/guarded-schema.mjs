@@ -1,11 +1,26 @@
 // Neutral completion workload: format recognition, guarded blocks and field values.
+// Named shapes. The small ones are the completion plan fixtures under
+// crates/ir-text/tests/fixtures/guarded-schema/ (the zoo test keeps them current);
+// `rehearsal` is the large-program rehearsal: format dispatch on a field value,
+// a global splice, format-level self-admission decided by H, nested blocks
+// conditioned on parent-admitted payload and parent task output, and coupled
+// existence latches, at fieldcut scale.
+const small = {sets:2,depth:2,fanout:2,stmts:2,fieldcut:1};
+export const presets = {
+  'valid-small': {...small,valid:1},
+  'existence-small': {...small,valid:1,existence:3},
+  'ambiguous-small': {...small},
+  'rehearsal-small': {...small,payload:1,existence:3,couple:1},
+  'rehearsal-medium': {sets:32,depth:2,fanout:5,stmts:3,triggers:1,fieldcut:1,payload:1,existence:16,couple:1},
+  'rehearsal': {sets:275,depth:2,fanout:5,stmts:3,triggers:1,fieldcut:1,payload:1,existence:16,couple:1},
+};
 export function guardedSchema(options = {}) {
   const cfg = {sets: 8, depth: 2, fanout: 5, stmts: 3, triggers: 1, values: 2, reads: 1,
-    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, existence: 0, ...options};
+    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, existence: 0, payload: 0, couple: 0, ...options};
   for (const [key, value] of Object.entries(cfg)) {
     if (!Number.isSafeInteger(value) || value < 0) throw Error(`invalid guarded-schema ${key}`);
   }
-  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
+  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || cfg.payload > 1 || cfg.couple > 1 || (cfg.couple && !cfg.existence) || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
   const widths = cfg.blocks === undefined
     ? Array.from({length:cfg.depth},(_,d)=>cfg.fanout ** (d+1))
     : Array.from({length:cfg.depth},(_,d)=>Math.floor(cfg.blocks/cfg.depth)+(d<cfg.blocks%cfg.depth?1:0));
@@ -22,11 +37,26 @@ export function guardedSchema(options = {}) {
   const names=(prefix,n)=>Array.from({length:n},(_,i)=>`${prefix}${i}`);
   constants('Format',names('format_',cfg.sets));
   constants('Block',['global',...names('block_',count-1)]);
-  constants('Element',['type_field',...names('element_',cfg.elements)]);
-  constants('Value',[...names('tag_',cfg.sets),...Array.from({length:cfg.elements},(_,e)=>names(`value_${e}_`,cfg.values)).flat()]);
+  // Payload mode: every block with children gets its own payload field and its
+  // own task with one output field; children's conditions read those.
+  const parentIds=[];
+  if(cfg.payload) {
+    let id=0;
+    for(let f=0;f<cfg.sets;f++) {
+      let level=[id++];
+      for(let d=0;d<cfg.depth;d++) {
+        const next=[];
+        for(let j=0;j<widths[d];j++) next.push(id++);
+        parentIds.push(...level);
+        level=next;
+      }
+    }
+  }
+  constants('Element',['type_field',...names('element_',cfg.elements),...parentIds.flatMap(b=>[`payload_${b}`,`taskout_${b}`])]);
+  constants('Value',[...names('tag_',cfg.sets),...Array.from({length:cfg.elements},(_,e)=>names(`value_${e}_`,cfg.values)).flat(),...parentIds.flatMap(b=>[...names(`pv_${b}_`,cfg.values),...names(`ov_${b}_`,cfg.values)])]);
   constants('Statement',names('statement_',cfg.sets + cfg.sets*nested*cfg.stmts));
-  constants('Task',names('task_',cfg.tasks));
-  constants('Output',names('output_',cfg.tasks*cfg.outs));
+  constants('Task',[...names('task_',cfg.tasks),...parentIds.map(b=>`ptask_${b}`)]);
+  constants('Output',[...names('output_',cfg.tasks*cfg.outs),...parentIds.map(b=>`pout_${b}`)]);
   add(`relation format_root(f:Format,b:Block);
 relation format_statement(f:Format,c:Statement);
 relation leaf(f:Format);
@@ -101,6 +131,15 @@ lx(L) :- guard(L,left),!lz(L); lx(L) :- seed_x(L);
 lz(L) :- lx(L),guard(L,right); lz(L) :- seed_z(L);
 relation blocked(); blocked() :- lz(L);`);
     for(let l=0;l<cfg.existence;l++)add(`latch(latch_${l});`);
+    // Coupled latches: a ring of positive lz edges, each behind an input link,
+    // joins the latches into one component. Rings add interpretations without
+    // H (lz true around the ring), never remove one; under H, blocked() is
+    // false, so every lz is.
+    if(cfg.couple) {
+      add(`relation next_latch(l:Latch,n:Latch); input link(l:Latch) within latch;
+lz(L) :- link(L),next_latch(L,N),lz(N);`);
+      for(let l=0;l<cfg.existence;l++)add(`next_latch(latch_${l},latch_${(l+1)%cfg.existence});`);
+    }
   }
   // Presence read in addition to a value read, with a derived alternative that
   // closes an odd loop. Removing the implied conjunct cuts that edge, retaining
@@ -125,6 +164,7 @@ formula_profile(F) :- leaf(F),!formula_term(F),!formula_selected(F);`);
   if(cfg.fieldcut) {
     add(`relation scalar(e:Element); relation scalar_observed(e:Element,v:Value); scalar_observed(E,V) :- scalar(E),observed_value(E,V); relation format_tag(f:Format); scalar(type_field);`);
     for(let e=0;e<cfg.elements;e++)add(`scalar(element_${e});`);
+    for(const b of parentIds)add(`scalar(payload_${b});scalar(taskout_${b});`);
     for(let f=0;f<cfg.sets;f++)add(`format_tag(format_${f}) :- observed_value(type_field,tag_${f});`);
   }
   if(cfg.typecut || cfg.fieldcut) add(`${cfg.typecut ? "input format_tag(f:Format) exactly_one(group_by:());" : ""}
@@ -171,15 +211,19 @@ block_active(block_${id}) :- block_active(block_${parent}),$condition_${id}();`)
         // Valid mode: conditions read only the type field (always accepted, read
         // once), so no block admits the fields its own condition reads; the
         // remaining loop is format-level self-admission, which H decides.
-        const tests=cfg.valid
+        const tests=cfg.payload
+          ? [`element_value(payload_${parent},pv_${parent}_${id%cfg.values})`]
+          : cfg.valid
           ? [`element_value(type_field,tag_${(id+f+1)%cfg.sets})`]
           : Array.from({length:cfg.reads},(_,k)=>{
           const x=(id*7+k*11)%cfg.elements;return `element_value(element_${x},value_${x}_${(id+k)%cfg.values})`;
         });
         add(`$condition_${id}() :- ${tests.join(',')};`);
+        // Payload mode: or the parent's task wrote the expected value.
+        if(cfg.payload) add(`$condition_${id}() :- element_value(taskout_${parent},ov_${parent}_${(id+1)%cfg.values});`);
         // A deterministic mix of shared terms and absence guards; no random seed.
-        if(!cfg.valid && id%5===0) add(`$condition_${id}() :- term_holds(format_${(f+1)%cfg.sets});`);
-        if(!cfg.valid && id%7===0) add(`$condition_${id}() :- !element_present(element_${(id*7)%cfg.elements});`);
+        if(!cfg.valid && !cfg.payload && id%5===0) add(`$condition_${id}() :- term_holds(format_${(f+1)%cfg.sets});`);
+        if(!cfg.valid && !cfg.payload && id%7===0) add(`$condition_${id}() :- !element_present(element_${(id*7)%cfg.elements});`);
         for(let k=0;k<cfg.stmts;k++) {
           const x=(id*3+k)%cfg.elements;
           add(`statement_block(statement_${c},block_${id});statement_element(statement_${c},element_${x});statement_value(statement_${c},value_${x}_${k%cfg.values});block_expected(block_${id},element_${x});`); c++;
@@ -193,5 +237,11 @@ block_active(block_${id}) :- block_active(block_${parent}),$condition_${id}();`)
   // the ordinary positive/even cycles. It is deliberately not a valid lowering.
   if(cfg.odd) add('accepted_field(element_0) :- type_matches(format_0), !accepted_field(element_0);');
   for(const e of [...globalFields].sort((a,b)=>a-b)) add(`block_expected(global,element_${e});`);
+  // Payload fields: admitted by their block alone; the block's own task writes
+  // its output field (a result candidate through task_output and compared).
+  for(const b of parentIds) {
+    add(`block_expected(block_${b},payload_${b});block_task(block_${b},ptask_${b});task_output(ptask_${b},pout_${b},taskout_${b});`);
+    for(let v=0;v<cfg.values;v++) add(`compared(payload_${b},pv_${b}_${v});compared(taskout_${b},ov_${b}_${v});`);
+  }
   return {source:lines.join('\n')+'\n',shape:{...cfg,totalBlocks:count,nestedBlocks:cfg.sets*nested,conditionSites:cfg.sets*nested,statementRows:cfg.sets*nested*cfg.stmts}};
 }

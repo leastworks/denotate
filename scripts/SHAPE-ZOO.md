@@ -508,3 +508,22 @@ through `recognized() :- ..., !blocked(); blocked() :- lz(L)`. Use it with
 (inconclusive at default limits from about K = 16, also with forcing and pruning)
 while the completion planner settles each latch by a local split. A scale control
 for checker and planner working together; no timing goldens.
+
+`--schema-payload 1` gives every block with children its own payload field and its
+own task with one output field; children's conditions read the parent's payload
+value or the value the parent's task wrote. Admission stays acyclic below the format
+root while nested blocks stay conditioned on payload (absence guards and cross-format
+condition terms are dropped); with `fieldcut` the payload and task-output fields are
+scalars too, one observed value each. `--schema-couple 1` (with `--schema-existence K`) joins
+the latches into one component with a ring `lz(L) :- link(L), next_latch(L,N), lz(N)`
+behind an input link per latch: rings add interpretations without H, never remove one,
+and under H every `lz` is false.
+
+Named presets (`presets` in `guarded-schema.mjs`): `valid-small`, `existence-small`,
+`ambiguous-small` and `rehearsal-small` are the completion plan fixtures in
+`crates/ir-text/tests/fixtures/guarded-schema/` (a zoo test keeps them current; their
+plans are checked against the checker on sampled observations).
+`rehearsal-medium` (32 formats) and `rehearsal` (275 formats) are the large-program
+rehearsal: format dispatch on a field value, a global splice, format-level
+self-admission decided by H, payload-conditioned nested blocks, task-output reads and
+coupled existence latches.

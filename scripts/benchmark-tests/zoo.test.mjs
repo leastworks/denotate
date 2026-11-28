@@ -320,6 +320,18 @@ test('guarded schema is reproducible, scales facts independently and fixes block
   for(const cfg of [{wide:2},{depth:0},{self:101},{blocks:2,depth:3},{impossible:2},{valid:2}])assert.throws(()=>guardedSchema(cfg));
 });
 
+test('guarded schema plan fixtures match their presets',async()=>{
+  const {guardedSchema,presets}=await import('../guarded-schema.mjs');
+  for(const [name,file] of [['valid-small','valid'],['existence-small','existence'],['ambiguous-small','ambiguous'],['rehearsal-small','rehearsal']]) {
+    const fixture=fs.readFileSync(path.join('crates/ir-text/tests/fixtures/guarded-schema',`${file}.den`),'utf8');
+    assert.equal(guardedSchema(presets[name]).source,fixture,`${file}.den is stale: regenerate from presets['${name}']`);
+  }
+  const rehearsal=guardedSchema(presets.rehearsal).source;
+  assert.match(rehearsal,/payload_\d+/);assert.match(rehearsal,/scalar\(payload_(\d+)\);scalar\(taskout_\1\);/);assert.match(rehearsal,/lz\(L\) :- link\(L\),next_latch\(L,N\),lz\(N\);/);
+  assert.doesNotMatch(rehearsal,/message_set|\bgiven\b|\bkept\b|\bmti\b|\bSTIP\b/i);
+  for(const cfg of [{payload:2},{couple:1},{couple:1,existence:0}])assert.throws(()=>guardedSchema(cfg));
+});
+
 test('guarded schema completion reports recover stages and control semantics',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'den-guarded-schema-'));
   try {
