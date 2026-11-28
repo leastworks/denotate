@@ -76,6 +76,19 @@ struct Emitted {
     sources: Vec<usize>,
 }
 type Out = BTreeMap<A, Emitted>;
+/// A candidate walk (`Driver::walk`).
+struct Walk {
+    candidates: BTreeSet<A>,
+    seen: BTreeSet<A>,
+    direct: BTreeMap<A, BTreeSet<(A, usize)>>,
+    up: BTreeMap<A, Vec<A>>,
+}
+/// What a stuck path does next (`Driver::choose`).
+enum Choice {
+    Refuse(Problem),
+    Split(A),
+    None,
+}
 /// The topological pass of one settle round: path-simplified rules, the
 /// number of unavailable body atoms per atom, and the readers of each atom.
 struct Queue {
@@ -823,21 +836,22 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         self.propagate(&mut child, pinned)?;
         Ok(child)
     }
-    /// An unpinned input, or a pure computed atom, whose value cuts the stuck
-    /// atoms' rules or lets them sequence in at least one arm; the most rules
-    /// killed plus atoms sequenced over both arms, then the first by pre-score
-    /// (`candidates`).
-    fn split_input(&mut self, s: &State, stuck: &[A]) -> Result<Option<A>> {
-        if s.depth >= self.options.max_split_depth {
-            return Ok(None);
-        }
-        let (candidates, seen) = self.candidates(s, stuck)?;
+    /// The candidate with the highest structural score over the stuck atoms
+    /// (rules killed in `seen` plus atoms sequenced, both arms); the first on
+    /// ties; none if no candidate scores.
+    fn best(
+        &mut self,
+        s: &State,
+        stuck: &[A],
+        seen: &BTreeSet<A>,
+        candidates: Vec<A>,
+    ) -> Result<Option<A>> {
         let mut best: Option<(usize, A)> = None;
         for c in candidates {
             let mut score = 0;
             for value in [true, false] {
                 let mut child = self.pin(s, c, value)?;
-                for &a in &seen {
+                for &a in seen {
                     let before = self.simplified(a, s)?.len();
                     score += before - self.simplified(a, &child)?.len();
                 }
@@ -868,7 +882,13 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     /// `GROUP_SHARE` members per group in a first pass, so one large group
     /// cannot fill the window.
     fn candidates(&mut self, s: &State, stuck: &[A]) -> Result<(Vec<A>, BTreeSet<A>)> {
-        const GROUP_SHARE: usize = 8;
+        let w = self.walk(s, stuck)?;
+        let ranked = self.rank(s, &w, None)?;
+        Ok((ranked, w.seen))
+    }
+    /// The candidate walk of `candidates`: candidates, the closure walked, and
+    /// the stuck rules and pure readers for the pre-score.
+    fn walk(&mut self, s: &State, stuck: &[A]) -> Result<Walk> {
         let mut candidates = BTreeSet::new();
         let mut seen = BTreeSet::new();
         // Stuck rules reading an atom directly, and the pure readers of an atom.
@@ -917,14 +937,28 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 }
             }
         }
+        Ok(Walk {
+            candidates,
+            seen,
+            direct,
+            up,
+        })
+    }
+    /// `w`'s candidates (restricted to `only` when set), best first and capped.
+    fn rank(&mut self, s: &State, w: &Walk, only: Option<&BTreeSet<A>>) -> Result<Vec<A>> {
+        const GROUP_SHARE: usize = 8;
+        let (direct, up) = (&w.direct, &w.up);
         let mut memo: BTreeMap<A, BTreeSet<(A, usize)>> = BTreeMap::new();
         let mut scored = vec![];
-        for &c in &candidates {
-            let mut reach = self.reach(c, &direct, &up, &mut memo)?;
+        for &c in &w.candidates {
+            if only.is_some_and(|o| !o.contains(&c)) {
+                continue;
+            }
+            let mut reach = self.reach(c, direct, up, &mut memo)?;
             for g in self.group_of[c].clone() {
                 for m in self.groups[g].1.clone() {
                     if m != c && s.pins[m].is_none() {
-                        reach.extend(self.reach(m, &direct, &up, &mut memo)?);
+                        reach.extend(self.reach(m, direct, up, &mut memo)?);
                     }
                 }
             }
@@ -958,7 +992,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             .map(|(_, c)| c)
             .filter(|c| taken.contains(c))
             .collect();
-        Ok((ranked, seen))
+        Ok(ranked)
     }
     /// Stuck rules reached from `x`: those reading it, and those reached from
     /// its pure readers (the pure atoms form an acyclic graph).
@@ -1190,11 +1224,57 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             dependencies,
         }))
     }
-    /// The first bottom stuck component (no stuck dependency outside it) that
-    /// no split of its own cuts on this path and whose ambiguity question has
-    /// not been asked here. Splitting elsewhere cannot settle it structurally,
-    /// so the path asks the checker before splitting on.
-    fn uncut_component(&mut self, s: &State, stuck: &[A]) -> Result<Option<Vec<A>>> {
+    /// Whether pinning `c` cuts the bottom component `comp` in an arm: the arm
+    /// sequences a member, or `comp` is no longer one strongly connected
+    /// component. A rule killed elsewhere, or one that leaves the cycle whole,
+    /// is no cut.
+    fn cuts(&mut self, s: &State, comp: &[A], c: A) -> Result<bool> {
+        for value in [true, false] {
+            let mut child = self.pin(s, c, value)?;
+            let mut scratch = BTreeMap::new();
+            let saved = (self.nodes, self.in_local);
+            self.in_local = true;
+            let result = self.settle(&mut child, comp, false, &mut scratch);
+            (self.nodes, self.in_local) = saved;
+            result?;
+            if comp.iter().any(|a| child.available.get(*a)) {
+                return Ok(true);
+            }
+            let index: BTreeMap<A, usize> = comp.iter().enumerate().map(|(i, a)| (*a, i)).collect();
+            let mut edges = vec![vec![]; comp.len()];
+            for (i, &a) in comp.iter().enumerate() {
+                for r in self.simplified(a, &child)? {
+                    edges[i].extend(r.body.iter().filter_map(|(b, _)| index.get(b).copied()));
+                }
+            }
+            self.work
+                .tick(edges.iter().map(Vec::len).sum::<usize>() + comp.len())?;
+            let component = components(&edges);
+            if component.iter().any(|k| *k != component[0]) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// The next step of a stuck path, component by component, dependencies
+    /// first. A bottom stuck component (no stuck dependency outside it) that no
+    /// candidate of its own cuts (`cuts`) cannot be settled by splitting
+    /// elsewhere: the first such component not yet asked about makes the path
+    /// ask the checker for a pair on its input region (a pair refuses the
+    /// build; none means no component below is ambiguous in this phase).
+    /// Otherwise the split is for the first bottom component a candidate cuts,
+    /// chosen among its cutting candidates by the score over all stuck atoms
+    /// (so a cut shared across components counts), so a path settles one
+    /// component at a time instead of wandering across independent ones. With
+    /// no cuttable bottom component, the split over all stuck atoms.
+    fn choose(
+        &mut self,
+        phase: &'static str,
+        s: &mut State,
+        stuck: &[A],
+        outputs: Option<&BTreeSet<GroundAtom>>,
+    ) -> Result<Choice> {
+        let depth_left = s.depth < self.options.max_split_depth;
         let mut q = Queue {
             rules: BTreeMap::new(),
             missing: BTreeMap::new(),
@@ -1209,36 +1289,71 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             .enumerate()
             .flat_map(|(n, c)| c.iter().map(move |a| (*a, n)))
             .collect();
-        for (n, c) in components.iter().enumerate() {
-            let bottom = c.iter().all(|a| {
+        let whole = self.walk(s, stuck)?;
+        let mut cuttable: Option<Vec<A>> = None;
+        let mut uncut: Option<Vec<A>> = None;
+        for (n, comp) in components.iter().enumerate() {
+            let bottom = comp.iter().all(|a| {
                 q.rules[a]
                     .iter()
                     .flat_map(|r| r.body.iter())
                     .all(|(b, _)| member.get(b).is_none_or(|m| *m == n))
             });
-            if bottom && !s.asked.contains(&c[0]) && self.split_input(s, c)?.is_none() {
-                return Ok(Some(c.clone()));
+            if !bottom {
+                continue;
+            }
+            let mut cutting = vec![];
+            if depth_left {
+                let own = self.walk(s, comp)?.candidates;
+                for c in self.rank(s, &whole, Some(&own))? {
+                    if self.cuts(s, comp, c)? {
+                        cutting.push(c);
+                        // Any cut will do except for the component split on.
+                        if cuttable.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if cutting.is_empty() {
+                if uncut.is_none() && !s.unambiguous && !s.asked.contains(&comp[0]) {
+                    uncut = Some(comp.clone());
+                }
+            } else if cuttable.is_none() {
+                cuttable = Some(cutting);
+            }
+            if uncut.is_some() && cuttable.is_some() {
+                break;
             }
         }
-        Ok(None)
+        if let Some(comp) = uncut {
+            if let Some(p) = self.ask(phase, s, &comp, outputs)? {
+                return Ok(Choice::Refuse(p));
+            }
+        }
+        let on = match cuttable {
+            Some(cutting) => match self.best(s, stuck, &whole.seen, cutting.clone())? {
+                Some(on) => Some(on),
+                None => cutting.first().copied(),
+            },
+            None if depth_left => {
+                let ranked = self.rank(s, &whole, None)?;
+                self.best(s, stuck, &whole.seen, ranked)?
+            }
+            None => None,
+        };
+        Ok(on.map_or(Choice::None, Choice::Split))
     }
-    /// Ask the checker for a pair on this path's region when a bottom stuck
-    /// component has no split of its own. A confirmed pair ends the build;
-    /// otherwise (unique on the region, or cut off) the path splits as before
-    /// and does not ask about that component again.
-    fn ambiguous(
+    /// The checker's pair question for an uncut component on this path's
+    /// region. A confirmed pair ends the build; otherwise the component is not
+    /// asked about again here (and with no pair at all, nothing below is).
+    fn ask(
         &mut self,
         phase: &'static str,
         s: &mut State,
-        stuck: &[A],
+        component: &[A],
         outputs: Option<&BTreeSet<GroundAtom>>,
     ) -> Result<Option<Problem>> {
-        if s.unambiguous {
-            return Ok(None);
-        }
-        let Some(component) = self.uncut_component(s, stuck)? else {
-            return Ok(None);
-        };
         s.asked.insert(component[0]);
         room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
         self.calls += 1;
@@ -1247,13 +1362,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         match self.engine.planning_ambiguity(&path, outputs)? {
             q::PathAmbiguity::Pair { differing } => {
                 self.stopped = true;
-                let mut differing: Vec<_> = differing
+                // The checker lists the compared atoms (decisions or outputs)
+                // first.
+                let differing = differing
                     .iter()
                     .filter_map(|g| self.of_ground.get(g).map(|a| self.key(*a)))
                     .collect();
-                // The stuck component's own atoms first.
-                let own: BTreeSet<AtomKey> = component.iter().map(|a| self.key(*a)).collect();
-                differing.sort_by_key(|k| !own.contains(k));
                 Ok(Some(Problem::Ambiguous {
                     phase,
                     path: self.path(s),
@@ -1364,10 +1478,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 },
             }));
         }
-        if let Some(p) = self.ambiguous("classification", &mut s, &stuck, None)? {
-            return Ok(Err(p));
-        }
-        let Some(on) = self.split_input(&s, &stuck)? else {
+        let on = match self.choose("classification", &mut s, &stuck, None)? {
+            Choice::Refuse(p) => return Ok(Err(p)),
+            Choice::Split(on) => Some(on),
+            Choice::None => None,
+        };
+        let Some(on) = on else {
             return Ok(self
                 .unresolved("classification", &s, stuck)?
                 .map(|()| unreachable!()));
@@ -1508,10 +1624,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 next: AcceptedNext::Return,
             }));
         }
-        if let Some(p) = self.ambiguous("processing", &mut s, &stuck, Some(&outputs))? {
-            return Ok(Err(p));
-        }
-        let Some(on) = self.split_input(&s, &stuck)? else {
+        let on = match self.choose("processing", &mut s, &stuck, Some(&outputs))? {
+            Choice::Refuse(p) => return Ok(Err(p)),
+            Choice::Split(on) => Some(on),
+            Choice::None => None,
+        };
+        let Some(on) = on else {
             return Ok(self
                 .unresolved("processing", &s, stuck)?
                 .map(|()| unreachable!()));

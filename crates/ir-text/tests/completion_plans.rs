@@ -1096,3 +1096,22 @@ fn a_helper_asked_about_in_classification_is_asked_again_as_an_output() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_split_that_leaves_the_cycle_whole_is_no_cut() {
+    // On i = true, b :- b holds or not. Pinning k kills b :- b, k but leaves
+    // b's self-loop whole, so it is no split of b's own: the path asks at once,
+    // with no pin on k.
+    let p = loaded(
+        "input i();input k();relation h();h():-i();h():-b();relation b();b():-b(),i();b():-b(),k();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[b];assumptions:[];obligations:[];}",
+    );
+    let result = build(&p, &["b"], &Options::default());
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let Problem::Ambiguous { path, .. } = &**problem else {
+        panic!("{result:?}")
+    };
+    assert!(path.iter().all(|(a, _)| *a != key(&p, "k")), "{result:?}");
+}
