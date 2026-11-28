@@ -516,8 +516,10 @@ root while nested blocks stay conditioned on payload (absence guards and cross-f
 condition terms are dropped); with `fieldcut` the payload and task-output fields are
 scalars too, one observed value each. `--schema-couple 1` (with `--schema-existence K`) joins
 the latches into one component with a ring `lz(L) :- link(L), next_latch(L,N), lz(N)`
-behind an input link per latch: rings add interpretations without H, never remove one,
-and under H every `lz` is false.
+behind an input link per latch. Without H the rings change the interpretations (they
+add self-supported ones and replace others: a seeded `lz` makes its linked predecessor's
+`lz` true); under H every `lz` is false, so every ring body is, and the H-models are
+unchanged.
 
 Named presets (`presets` in `guarded-schema.mjs`): `valid-small`, `existence-small`,
 `ambiguous-small` and `rehearsal-small` are the completion plan fixtures in

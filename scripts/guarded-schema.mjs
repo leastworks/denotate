@@ -132,9 +132,11 @@ lz(L) :- lx(L),guard(L,right); lz(L) :- seed_z(L);
 relation blocked(); blocked() :- lz(L);`);
     for(let l=0;l<cfg.existence;l++)add(`latch(latch_${l});`);
     // Coupled latches: a ring of positive lz edges, each behind an input link,
-    // joins the latches into one component. Rings add interpretations without
-    // H (lz true around the ring), never remove one; under H, blocked() is
-    // false, so every lz is.
+    // joins the latches into one component. Without H, rings change the
+    // interpretations: they add self-supported ones (lz true around the ring)
+    // and replace others (an lz seeded on one latch makes its linked
+    // predecessor's lz true). Under H, blocked() is false, so every lz is and
+    // every ring body is false: the H-models are unchanged.
     if(cfg.couple) {
       add(`relation next_latch(l:Latch,n:Latch); input link(l:Latch) within latch;
 lz(L) :- link(L),next_latch(L,N),lz(N);`);
