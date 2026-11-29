@@ -1516,3 +1516,163 @@ fn source_coverage_is_the_obligation_and_call_order_is_the_planner() {
     );
     assert_unresolved(&result, &key(&p, "oa"));
 }
+
+#[test]
+fn a_call_never_reads_an_argument_whose_writer_the_path_decided_skipped() {
+    // `p` runs under its runtime guard `kind` at the root, since `c` needs its
+    // result. The crossed calls make the plan split on `kind`; on the arm where
+    // `kind` is false, `c` can apply once `fa` ran, but its source `r` is
+    // absent: no value exists for the argument.
+    let p = loaded(&format!(
+        "{}input y();input r();input out();\
+         relation c_on();c_on():-!kind(),y(),fa_out();relation seen();seen():-c_on(),out();",
+        CROSS
+    ));
+    let unguarded = |name: &str, argument: &str, result: &str| Task {
+        when: None,
+        ..task(&p, name, "kind", &[argument], &[result])
+    };
+    let result = build(
+        &p,
+        &["oa", "ob", "seen"],
+        &[
+            unguarded("fa", "fa_arg", "fa_out"),
+            unguarded("fb", "fb_arg", "fb_out"),
+            task(&p, "p", "kind", &[], &["r"]),
+            task(&p, "c", "c_on", &["r"], &["out"]),
+        ],
+    );
+    assert_unresolved(&result, &key(&p, "seen"));
+}
+
+/// One repeated field `d` (values v0 and v1) and three writers, each with its
+/// own results: the alternative whole writers `wa` (when `a`) and `wb` (when
+/// `b` and not `a`), each writing a set, and the partial writer `wp` (when
+/// `p`), which adds values. The workspace write is derived per writer.
+const DESTINATION: &str = "\
+    input a();input b();input p();\
+    input a_v0();input a_v1();input b_v0();input b_v1();input p_v0();input p_v1();\
+    relation a_on();a_on():-a();relation b_on();b_on():-b(),!a();relation p_on();p_on():-p();\
+    relation d_v0();d_v0():-a_on(),a_v0();d_v0():-b_on(),b_v0();d_v0():-p_on(),p_v0();\
+    relation d_v1();d_v1():-a_on(),a_v1();d_v1():-b_on(),b_v1();d_v1():-p_on(),p_v1();\
+    relation d_present();d_present():-d_v0();d_present():-d_v1();\
+    verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}";
+/// The field-keyed reference: one raw whole result set `r` for the field,
+/// visible when any whole writer applies, and one raw partial result set `c`.
+const DESTINATION_REFERENCE: &str = "\
+    input a();input b();input p();input r_v0();input r_v1();input c_v0();input c_v1();\
+    relation a_on();a_on():-a();relation b_on();b_on():-b(),!a();relation p_on();p_on():-p();\
+    relation computes();computes():-a_on();computes():-b_on();\
+    relation d_v0();d_v0():-computes(),r_v0();d_v0():-p_on(),c_v0();\
+    relation d_v1();d_v1():-computes(),r_v1();d_v1():-p_on(),c_v1();\
+    relation d_present();d_present():-d_v0();d_present():-d_v1();\
+    verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}";
+
+#[test]
+fn writers_sharing_a_destination_agree_with_the_field_keyed_reference() {
+    let p = loaded(DESTINATION);
+    let reference = loaded(DESTINATION_REFERENCE);
+    let outputs = ["d_v0", "d_v1", "d_present"];
+    let tasks = vec![
+        task(&p, "wa", "a_on", &[], &["a_v0", "a_v1"]),
+        task(&p, "wb", "b_on", &[], &["b_v0", "b_v1"]),
+        task(&p, "wp", "p_on", &[], &["p_v0", "p_v1"]),
+    ];
+    let plan = ready(build(&p, &outputs, &tasks));
+    let shape = outline(&plan);
+    assert_eq!(plan.splits(), 0, "{shape}");
+    assert_eq!(calls(&plan).len(), 3, "{shape}");
+    let control = Control {
+        p: &p,
+        entry: &["a", "b", "p"],
+        results: &["a_v0", "a_v1", "b_v0", "b_v1", "p_v0", "p_v1"],
+        outputs: &outputs,
+        hypothesis: None,
+        permitted: &|_| true,
+    };
+    // Callback behaviors covering every set for each writer: none, {v0},
+    // {v1} and both.
+    let (none, v0, v1, both) = ((false, false), (true, false), (false, true), (true, true));
+    let behaviors = [
+        (v0, both, none),
+        (both, v0, v1),
+        (none, v1, v0),
+        (v1, none, both),
+        (none, both, v1),
+        (both, both, none),
+    ];
+    let mut preserved = 0;
+    for (wa, wb, wp) in behaviors {
+        let returned = |name: &str| match name {
+            "wa" => wa,
+            "wb" => wb,
+            _ => wp,
+        };
+        let runs = agree(&control, &plan, &|i| {
+            let (v0, v1) = returned(i.task.name.as_ref());
+            let mut out = BTreeMap::new();
+            for (r, v) in i.results.iter().zip([v0, v1]) {
+                out.insert(r.clone(), v);
+            }
+            Ok(out)
+        });
+        for run in runs {
+            let at = format!("{:?} {wa:?} {wb:?} {wp:?}: {:?}", run.world, run.execution);
+            // Alternative writers: never both.
+            assert!(!(run.invoked("wa") && run.invoked("wb")), "{at}");
+            // The reference sees what the active writers returned.
+            let got = |t: &str, n: usize| run.invoked(t) && [returned(t).0, returned(t).1][n];
+            let mut observation: BTreeMap<String, bool> = run.world.clone();
+            for n in 0..2 {
+                observation.insert(format!("r_v{n}"), got("wa", n) || got("wb", n));
+                observation.insert(format!("c_v{n}"), got("wp", n));
+            }
+            let (_, values) = semantic(&reference, &observation, &outputs, None);
+            let Outcome::Accepted { outputs: actual } = &run.execution.outcome else {
+                panic!("{at}")
+            };
+            for o in outputs {
+                assert_eq!(
+                    values[o],
+                    BTreeSet::from([actual[&key(&p, o)]]),
+                    "{at}: {o}"
+                );
+            }
+            // A skipped whole writer leaves the other writers' values.
+            if !run.invoked("wa") && run.invoked("wb") && wb != (false, false) {
+                preserved += 1;
+                assert!(actual[&key(&p, "d_present")], "{at}");
+            }
+        }
+    }
+    assert!(preserved > 0);
+}
+
+#[test]
+fn a_processing_call_guarded_by_an_h_decided_cycle_does_not_block_classification() {
+    // `p` supports itself when `x` holds; H decides it. The task runs only
+    // after acceptance, where H holds, so classification may still substitute
+    // `p` under H.
+    let p = loaded(
+        "input x();input r();relation p();p():-p(),x();relation h();h():-p();\
+         relation seen();seen():-p(),r();\
+         verification v{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let plan = ready(build(&p, &["seen"], &[task(&p, "t", "p", &[], &["r"])]));
+    let control = Control {
+        p: &p,
+        entry: &["x"],
+        results: &["r"],
+        outputs: &["seen"],
+        hypothesis: Some("h"),
+        permitted: &|_| true,
+    };
+    let runs = agree(&control, &plan, &|_| {
+        Ok(BTreeMap::from([(key(&p, "r"), true)]))
+    });
+    for run in runs {
+        let accepted = matches!(run.execution.outcome, Outcome::Accepted { .. });
+        assert_eq!(accepted, run.world["x"]);
+        assert_eq!(run.invoked("t"), accepted);
+    }
+}

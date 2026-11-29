@@ -625,7 +625,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     }
     /// Whether task `t` may run here: outside a local split's arm (a call is
     /// not an expression to combine), its guard computed and not settled false,
-    /// every argument computed. Guard values settled on the path are runtime
+    /// every argument computed and not known skipped. Guard values settled on the path are runtime
     /// values: classification never substitutes an H-implied constant into a
     /// call's dependencies, and processing runs only on accepted messages.
     /// A task with a returned result (`returned`) needs its guard settled
@@ -639,7 +639,18 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 Some(v) => v,
                 None => self.present(s, w) && !returns,
             })
-            && task.arguments.iter().all(|b| s.available.get(*b))
+            && task
+                .arguments
+                .iter()
+                .all(|b| s.available.get(*b) && !self.skipped(s, *b))
+    }
+    /// A task result whose call this path decided skipped (its guard settled
+    /// false): unset however the call was scheduled. A call never takes it as
+    /// an argument: the value does not exist.
+    fn skipped(&self, s: &State, a: A) -> bool {
+        self.produced[a]
+            .and_then(|t| self.tasks[t].when)
+            .is_some_and(|w| Self::settled(s, w) == Some(false))
     }
     /// Whether `a` has a value on this path: computed, and if a task result,
     /// published by a call whose guard the path settled true.

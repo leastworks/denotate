@@ -322,10 +322,23 @@ test('guarded schema is reproducible, scales facts independently and fixes block
 
 test('guarded schema plan fixtures match their presets',async()=>{
   const {guardedSchema,presets}=await import('../guarded-schema.mjs');
-  for(const [name,file] of [['valid-small','valid'],['existence-small','existence'],['ambiguous-small','ambiguous'],['rehearsal-small','rehearsal']]) {
-    const fixture=fs.readFileSync(path.join('crates/ir-text/tests/fixtures/guarded-schema',`${file}.den`),'utf8');
+  const fixtures='crates/ir-text/tests/fixtures/guarded-schema';
+  for(const [name,file] of [['valid-small','valid'],['existence-small','existence'],['ambiguous-small','ambiguous'],['rehearsal-small','rehearsal'],['rehearsal-staged-small','rehearsal-staged'],['rehearsal-tasks-small','rehearsal-tasks']]) {
+    const fixture=fs.readFileSync(path.join(fixtures,`${file}.den`),'utf8');
     assert.equal(guardedSchema(presets[name]).source,fixture,`${file}.den is stale: regenerate from presets['${name}']`);
   }
+  // Callback descriptors: JSON with one-space indentation and a final newline.
+  const tasks=guardedSchema(presets['rehearsal-tasks-small']).tasks;
+  assert.equal(JSON.stringify(tasks,null,1)+'\n',fs.readFileSync(path.join(fixtures,'rehearsal-tasks.json'),'utf8'),"rehearsal-tasks.json is stale: regenerate from presets['rehearsal-tasks-small']");
+  // One producer per result; the field-keyed and callback forms differ only in
+  // how results are represented.
+  const results=tasks.flatMap(t=>t.results.map(r=>JSON.stringify(r)));
+  assert.equal(new Set(results).size,results.length);
+  assert.ok(tasks.some(t=>t.key.startsWith('ltask_'))&&tasks.some(t=>t.key.startsWith('ptask_')));
+  assert.equal(guardedSchema(presets['rehearsal-small']).tasks.length,0);
+  // Staged needs a format tag and conditions that read no element field;
+  // callbacks need task outputs (a descriptor needs results).
+  for(const cfg of [{fieldcut:0,staged:1},{payload:0,staged:1},{outs:0,callbacks:1}])assert.throws(()=>guardedSchema({...presets['rehearsal-small'],...cfg}));
   const rehearsal=guardedSchema(presets.rehearsal).source;
   assert.match(rehearsal,/payload_\d+/);assert.match(rehearsal,/scalar\(payload_(\d+)\);scalar\(taskout_\1\);/);assert.match(rehearsal,/lz\(L\) :- link\(L\),next_latch\(L,N\),lz\(N\);/);
   assert.doesNotMatch(rehearsal,/message_set|\bgiven\b|\bkept\b|\bmti\b|\bSTIP\b/i);

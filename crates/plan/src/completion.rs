@@ -377,27 +377,38 @@ impl<'a> Planner<'a> {
         output_scope.extend(classification_scope.iter().cloned());
         // The atoms the driver sequences: the output scope, plus the guard and
         // arguments of every task whose result they read, transitively. The
-        // checker's scopes stay the live cones.
-        let mut sequenced = output_scope.clone();
+        // checker's scopes stay the live cones. Tasks reached from C(H) can be
+        // called during classification, also on messages that reject: their
+        // guards' and arguments' cones are the call dependencies, which
+        // classification never substitutes under H. A processing-only call runs
+        // after acceptance, where H holds.
+        let mut sequenced = classification_scope.clone();
         let mut call_dependencies = BTreeSet::new();
         let mut reached = vec![];
-        loop {
-            let mut more = vec![];
-            for (n, t) in task_declarations.iter().enumerate() {
-                work.tick(1)?;
-                if !reached.contains(&n) && t.results.iter().any(|a| sequenced.contains(a)) {
-                    reached.push(n);
-                    more.extend(t.when.iter().chain(&t.arguments).cloned());
+        for classification in [true, false] {
+            if !classification {
+                sequenced.extend(output_scope.iter().cloned());
+            }
+            loop {
+                let mut more = vec![];
+                for (n, t) in task_declarations.iter().enumerate() {
+                    work.tick(1)?;
+                    if !reached.contains(&n) && t.results.iter().any(|a| sequenced.contains(a)) {
+                        reached.push(n);
+                        more.extend(t.when.iter().chain(&t.arguments).cloned());
+                    }
                 }
-            }
-            if more.is_empty() {
-                break;
-            }
-            let dependencies = g.dependency_cone(more.iter().cloned(), &self.limits)?.facts;
-            for atom in more.into_iter().chain(dependencies) {
-                work.tick(1)?;
-                call_dependencies.insert(AtomKey::from_atom(self.keys, &atom)?);
-                sequenced.insert(atom);
+                if more.is_empty() {
+                    break;
+                }
+                let dependencies = g.dependency_cone(more.iter().cloned(), &self.limits)?.facts;
+                for atom in more.into_iter().chain(dependencies) {
+                    work.tick(1)?;
+                    if classification {
+                        call_dependencies.insert(AtomKey::from_atom(self.keys, &atom)?);
+                    }
+                    sequenced.insert(atom);
+                }
             }
         }
         let mut atoms = BTreeMap::new();

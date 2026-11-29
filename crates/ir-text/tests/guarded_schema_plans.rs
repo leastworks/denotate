@@ -5,10 +5,10 @@
 use denotate_check::{AtomKey, GroundAtom, Limits, completion_query::*};
 use denotate_ir_text::*;
 use denotate_plan::{
-    Options, Order, Output,
+    Invocation, Options, Order, Output, Task,
     completion::{Build, Outcome, Planner, Problem},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn loaded(text: &str) -> LoadedProgram {
     let s = SourceFile::new("file:///guarded-schema.den", 1, text);
@@ -228,10 +228,585 @@ fn an_ambiguous_control_is_refused_with_its_differing_decision() {
     );
 }
 
+/// The atom `relation(arguments)`, by names.
+fn named(p: &LoadedProgram, relation: &str, arguments: &[&str]) -> GroundAtom {
+    GroundAtom::new(
+        p.corpus
+            .relations()
+            .find(|r| r.name == relation)
+            .unwrap()
+            .id,
+        arguments
+            .iter()
+            .map(|n| p.corpus.constants().find(|c| c.name == *n).unwrap().id),
+    )
+}
+/// The names of an atom.
+fn names(p: &LoadedProgram, a: &GroundAtom) -> (String, Vec<String>) {
+    (
+        p.corpus.relation(a.relation).unwrap().name.to_string(),
+        a.arguments
+            .iter()
+            .map(|c| p.corpus.constant(*c).unwrap().name.to_string())
+            .collect(),
+    )
+}
+/// The same atom in another program with the same declarations.
+fn translate(from: &LoadedProgram, a: &GroundAtom, to: &LoadedProgram) -> GroundAtom {
+    let (relation, arguments) = names(from, a);
+    named(
+        to,
+        &relation,
+        &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+}
+/// Descriptors written by the generator next to the program.
+fn descriptors(p: &LoadedProgram, json: &str) -> Vec<Task> {
+    let atom = |v: &serde_json::Value| {
+        let args: Vec<&str> = v[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        named(p, v[0].as_str().unwrap(), &args)
+    };
+    let atoms = |v: &serde_json::Value| v.as_array().unwrap().iter().map(atom).collect();
+    serde_json::from_str::<serde_json::Value>(json)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| Task {
+            key: denotate_ir::QualifiedKey::new("", t["key"].as_str().unwrap()),
+            when: Some(atom(&t["when"])),
+            arguments: atoms(&t["arguments"]),
+            results: atoms(&t["results"]),
+            sources: BTreeSet::new(),
+        })
+        .collect()
+}
+/// What the deterministic callbacks return for an output element:
+/// - a block task: a value of the element alone, so writers sharing it agree;
+/// - a payload task (payload values, then presence): value 0 when the payload
+///   is present. A child accepts payload value `i` or task output `i + 1`: the
+///   child wanting output 0 is enabled by the task also where its payload test
+///   fails, while its sibling depends on the payload alone, so sibling blocks
+///   (and their block tasks) can differ;
+/// - a lookup task (the term field's raw values): the value after the first
+///   raw value present. In the two-value preset, a raw 1 produces lookup
+///   value 0, satisfying the lookup statement while the raw-value test fails.
+fn returned(element: &str, values: usize, arguments: &[(AtomKey, bool)]) -> Option<usize> {
+    if element.starts_with("taskout_") {
+        let (present, payload) = arguments.split_last().unwrap();
+        assert_eq!(present.1, payload.iter().any(|(_, v)| *v));
+        return present.1.then_some(0);
+    }
+    if element.starts_with("lookup_") {
+        return arguments
+            .iter()
+            .position(|(_, v)| *v)
+            .map(|i| (i + 1) % values);
+    }
+    let e: usize = element.trim_start_matches("element_").parse().unwrap();
+    (e % (values + 1) < values).then_some(e % (values + 1))
+}
+/// Counts from a task-enabled parity run. Behavioral: each counts an observed
+/// effect, never a possible read.
+#[derive(Debug, Default)]
+struct Exercised {
+    permitted: usize,
+    accepted: usize,
+    invoked: usize,
+    skipped: usize,
+    /// Samples whose accept/reject flips when only the lookups answer nothing.
+    lookup_flips: usize,
+    /// `accepted_field` outputs that flip, on a sample accepted both ways,
+    /// when only the payload tasks answer nothing.
+    child_flips: BTreeSet<String>,
+    /// Accepted samples where an element with several writers is present with
+    /// a value one writer returned while another writer was skipped.
+    surviving: usize,
+    /// Executing the plan (one order per sample).
+    execution: std::time::Duration,
+}
+/// Which task families answer: a silenced family returns no value.
+#[derive(Clone, Copy)]
+struct Answers {
+    lookups: bool,
+    payloads: bool,
+}
+const ANSWER: Answers = Answers {
+    lookups: true,
+    payloads: true,
+};
+/// Task-enabled parity: the plan built with `tasks` runs on sampled entry
+/// inputs with the deterministic callbacks, in both orders, and agrees with
+/// the checker on the full observation (returned results, and W-consistent
+/// random values for results no call returned) and with the field-keyed
+/// `reference` with the same callback values.
+fn task_parity(
+    text: &str,
+    json: &str,
+    reference: &str,
+    samples: usize,
+    bounds: &Bounds,
+) -> Exercised {
+    let p = loaded(text);
+    let r = loaded(reference);
+    // Admission and presence: presence also reads the written values.
+    let presence = p
+        .corpus
+        .relations()
+        .find(|r| r.name == "element_present")
+        .unwrap()
+        .id;
+    let mut outs = outputs(&p);
+    outs.extend(
+        outputs(&p)
+            .into_iter()
+            .map(|a| GroundAtom::new(presence, a.arguments.iter().copied())),
+    );
+    let tasks = descriptors(&p, json);
+    let started = std::time::Instant::now();
+    let result = Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &bounds.limits,
+        bounds.queries.clone(),
+    )
+    .unwrap()
+    .build_with_tasks(
+        &outs
+            .iter()
+            .map(|a| Output {
+                atom: a.clone(),
+                priority: 0,
+            })
+            .collect::<Vec<_>>(),
+        &tasks,
+        &bounds.options,
+    )
+    .unwrap();
+    let built = started.elapsed();
+    let Build::Ready(plan) = result else {
+        panic!("no plan after {built:?}: {:.2000}", format!("{result:?}"))
+    };
+    let calls = plan
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.operation, denotate_plan::Operation::Call { .. }))
+        .count();
+    eprintln!(
+        "plan built in {built:?}: {} nodes, {} calls, {} splits, {} entry inputs, {} results",
+        plan.nodes().len(),
+        calls,
+        plan.splits(),
+        plan.inputs().len(),
+        plan.produced_inputs().len()
+    );
+    let engine = |q: &LoadedProgram| {
+        let outs: Vec<GroundAtom> = outs.iter().map(|a| translate(&p, a, q)).collect();
+        let p = q;
+        let Preparation::Ready(engine) = Engine::prepare_for_planning(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            &bounds.limits,
+            bounds.queries.clone(),
+            &outs,
+        )
+        .unwrap() else {
+            panic!("no engine")
+        };
+        engine
+    };
+    let (checker, reference) = (engine(&p), engine(&r));
+    let key = |a: &GroundAtom| AtomKey::from_atom(&p.keys, a).unwrap();
+    // Each result's element and value index.
+    let mut result_of: BTreeMap<AtomKey, (String, usize)> = BTreeMap::new();
+    let mut writers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for t in &tasks {
+        for a in &t.results {
+            let (_, args) = names(&p, a);
+            let index = args[2].rsplit('_').next().unwrap().parse().unwrap();
+            result_of.insert(key(a), (args[1].clone(), index));
+            writers
+                .entry(args[1].clone())
+                .or_default()
+                .insert(t.key.name.to_string());
+        }
+    }
+    // The generator's shape, read from the program: the number of values per
+    // element and of plain elements (the term field of format f is element
+    // f mod elements).
+    let constant_names: Vec<String> = p.corpus.constants().map(|c| c.name.to_string()).collect();
+    let values = constant_names
+        .iter()
+        .filter(|n| n.starts_with("value_0_"))
+        .count();
+    let elements = constant_names
+        .iter()
+        .filter(|n| {
+            n.strip_prefix("element_")
+                .is_some_and(|i| i.parse::<usize>().is_ok())
+        })
+        .count();
+    let produced: BTreeSet<GroundAtom> = tasks.iter().flat_map(|t| t.results.clone()).collect();
+    let entry_atoms: Vec<GroundAtom> = checker
+        .original_program()
+        .input_atoms()
+        .filter(|a| !produced.contains(*a))
+        .cloned()
+        .collect();
+    let groups: Vec<_> = checker
+        .planning_input_groups()
+        .unwrap()
+        .into_iter()
+        .filter(|(_, ms)| ms.iter().all(|m| !produced.contains(m)))
+        .collect();
+    let options = CheckOptions::default();
+    let mut rng = Lcg(0x7a5c);
+    let mut seen = Exercised::default();
+    for _ in 0..samples {
+        // Inputs mostly off (latch seeds and links reject), groups as in `parity`.
+        let mut path: RuntimePath = entry_atoms
+            .iter()
+            .map(|a| (a.clone(), rng.next(8) == 0))
+            .collect();
+        for (exact, members) in &groups {
+            for m in members {
+                path.insert(m.clone(), false);
+            }
+            if *exact || rng.next(4) != 0 {
+                let m = &members[rng.next(members.len() as u64) as usize];
+                path.insert(m.clone(), true);
+            }
+        }
+        let entry: BTreeMap<AtomKey, bool> = plan
+            .inputs()
+            .iter()
+            .map(|k| {
+                let a = entry_atoms.iter().find(|a| key(a) == *k).unwrap();
+                (k.clone(), path[a])
+            })
+            .collect();
+        // Each callback first checks its wiring against the generator's rules,
+        // independently of the descriptors: a lookup reads its format's term
+        // field from the message, a payload task its payload's values and
+        // presence, a block task nothing.
+        let wired = |i: &Invocation| {
+            let name = i.task.name.as_ref();
+            if let Some(f) = name.strip_prefix("ltask_") {
+                let e = f.parse::<usize>().unwrap() % elements;
+                let expected: Vec<(AtomKey, bool)> = (0..values)
+                    .map(|v| {
+                        let a = named(
+                            &p,
+                            "observed_value",
+                            &[&format!("element_{e}"), &format!("value_{e}_{v}")],
+                        );
+                        (key(&a), path[&a])
+                    })
+                    .collect();
+                assert_eq!(i.arguments, expected, "{name}: lookup arguments");
+            } else if let Some(b) = name.strip_prefix("ptask_") {
+                let payload = format!("payload_{b}");
+                let mut expected: Vec<AtomKey> = (0..values)
+                    .map(|v| {
+                        key(&named(
+                            &p,
+                            "element_value",
+                            &[&payload, &format!("pv_{b}_{v}")],
+                        ))
+                    })
+                    .collect();
+                expected.push(key(&named(&p, "element_present", &[&payload])));
+                let actual: Vec<AtomKey> = i.arguments.iter().map(|(k, _)| k.clone()).collect();
+                assert_eq!(actual, expected, "{name}: payload arguments");
+                let (present, payload) = i.arguments.split_last().unwrap();
+                assert_eq!(
+                    present.1,
+                    payload.iter().any(|(_, v)| *v),
+                    "{name}: presence"
+                );
+            } else {
+                assert!(i.arguments.is_empty(), "{name}: block task arguments");
+            }
+        };
+        let callback = |answers: Answers, i: &Invocation| {
+            wired(i);
+            let name = i.task.name.as_ref();
+            let silent = (name.starts_with("ltask_") && !answers.lookups)
+                || (name.starts_with("ptask_") && !answers.payloads);
+            Ok(i.results
+                .iter()
+                .map(|k| {
+                    let (element, index) = &result_of[k];
+                    let value = !silent && returned(element, values, &i.arguments) == Some(*index);
+                    (k.clone(), value)
+                })
+                .collect())
+        };
+        let execute = |answers: Answers, order: Order| {
+            plan.execute_with_tasks(&entry, order, 100_000_000, &mut |i| callback(answers, i))
+                .unwrap()
+        };
+        let started = std::time::Instant::now();
+        let run = execute(ANSWER, Order::Semantic);
+        seen.execution += started.elapsed();
+        let reverse = execute(ANSWER, Order::ReverseSemantic);
+        assert_eq!(run.outcome, reverse.outcome);
+        // The same calls with the same results, in either order.
+        let events = |e: &[denotate_plan::TaskEvent]| {
+            let mut e = e.to_vec();
+            e.sort_by(|a, b| a.task.cmp(&b.task));
+            e
+        };
+        assert_eq!(events(&run.tasks), events(&reverse.tasks));
+        // The full observation: returned results, and for every other result a
+        // random value, at most one per task and element (W).
+        let returned_results: BTreeMap<AtomKey, bool> =
+            run.tasks.iter().flat_map(|e| e.results.clone()).collect();
+        let mut full = path.clone();
+        let mut chosen: BTreeMap<(AtomKey, String), bool> = BTreeMap::new();
+        for a in &produced {
+            let k = key(a);
+            let value = match returned_results.get(&k) {
+                Some(v) => *v,
+                None => {
+                    let (_, args) = names(&p, a);
+                    let slot = (key(&named(&p, "task_active", &[&args[0]])), args[1].clone());
+                    let taken = chosen.get(&slot).copied().unwrap_or(false);
+                    let v = !taken && rng.next(3) == 0;
+                    chosen.insert(slot, taken || v);
+                    v
+                }
+            };
+            full.insert(a.clone(), value);
+        }
+        // The field-keyed reference: each written element's raw value is what
+        // its writers returned (a function of the element, or a payload or
+        // lookup task's actual return).
+        let field_of = |run: &denotate_plan::completion::Execution| -> RuntimePath {
+            let mut field: RuntimePath = path
+                .iter()
+                .map(|(a, v)| (translate(&p, a, &r), *v))
+                .collect();
+            for a in reference.original_program().input_atoms() {
+                let (relation, args) = names(&r, a);
+                if relation != "result_value" {
+                    continue;
+                }
+                let index: usize = args[1].rsplit('_').next().unwrap().parse().unwrap();
+                let value = if !args[0].starts_with("element_") {
+                    run.tasks.iter().any(|e| {
+                        e.invoked
+                            && e.results
+                                .iter()
+                                .any(|(k, v)| *v && result_of[k] == (args[0].clone(), index))
+                    })
+                } else {
+                    returned(&args[0], values, &[]) == Some(index)
+                };
+                field.insert(a.clone(), value);
+            }
+            field
+        };
+        let field = field_of(&run);
+        let context = checker.planning_context(&full, &options).unwrap();
+        let field_context = reference.planning_context(&field, &options).unwrap();
+        if context.outcome == PathOutcome::NoPermittedInputs {
+            assert_eq!(field_context.outcome, PathOutcome::NoPermittedInputs);
+            continue;
+        }
+        seen.permitted += 1;
+        let agreeing = match (&run.outcome, context.outcome, field_context.outcome) {
+            (Outcome::Rejected, PathOutcome::Reject, PathOutcome::Reject) => None,
+            (Outcome::Accepted { outputs }, PathOutcome::Accept, PathOutcome::Accept) => {
+                Some(outputs)
+            }
+            (o, c, f) => panic!("plan {o:?}, checker {c:?}, field-keyed {f:?}"),
+        };
+        if let Some(outputs) = agreeing {
+            seen.accepted += 1;
+            for a in &outs {
+                for (engine, path, atom) in [
+                    (&checker, &full, a.clone()),
+                    (&reference, &field, translate(&p, a, &r)),
+                ] {
+                    let PlanningConstant::Proven { value, .. } = engine
+                        .planning_constant(path, &atom, ConstantScope::Output, &options)
+                        .unwrap()
+                    else {
+                        panic!("{a:?} not proved constant on an accepted observation")
+                    };
+                    assert_eq!(outputs[&key(a)], value, "{a:?}");
+                }
+            }
+            // Count each sample once. If the message also supplied the field,
+            // its presence alone cannot demonstrate that a task write survived.
+            let observed: BTreeSet<_> = path
+                .iter()
+                .filter(|(a, v)| {
+                    **v && p.corpus.relation(a.relation).unwrap().name == "observed_value"
+                })
+                .map(|(a, _)| p.corpus.constant(a.arguments[0]).unwrap().name.as_str())
+                .collect();
+            for (element, ws) in writers.iter().filter(|(_, ws)| ws.len() > 1) {
+                if observed.contains(element.as_str()) {
+                    continue;
+                }
+                let wrote = run.tasks.iter().any(|e| {
+                    e.invoked
+                        && ws.contains(e.task.name.as_ref())
+                        && e.results
+                            .iter()
+                            .any(|(k, v)| *v && result_of[k].0 == *element)
+                });
+                let skipped = ws.iter().any(|w| {
+                    !run.tasks
+                        .iter()
+                        .any(|e| e.invoked && e.task.name.as_ref() == w)
+                });
+                let present = key(&named(&p, "element_present", &[element]));
+                if wrote && skipped && outputs[&present] {
+                    seen.surviving += 1;
+                    break;
+                }
+            }
+        }
+        seen.invoked += run.tasks.iter().filter(|e| e.invoked).count();
+        seen.skipped += run.tasks.iter().filter(|e| !e.invoked).count();
+        // Paired runs on the same message, one task family silenced; the
+        // field-keyed checker confirms each changed outcome.
+        let accepted = |o: &Outcome| matches!(o, Outcome::Accepted { .. });
+        let silent = execute(
+            Answers {
+                lookups: false,
+                ..ANSWER
+            },
+            Order::Semantic,
+        );
+        if accepted(&silent.outcome) != accepted(&run.outcome) {
+            seen.lookup_flips += 1;
+            let context = reference
+                .planning_context(&field_of(&silent), &options)
+                .unwrap();
+            let expected = if accepted(&silent.outcome) {
+                PathOutcome::Accept
+            } else {
+                PathOutcome::Reject
+            };
+            assert_eq!(context.outcome, expected);
+        }
+        let silent = execute(
+            Answers {
+                payloads: false,
+                ..ANSWER
+            },
+            Order::Semantic,
+        );
+        if let (Outcome::Accepted { outputs: before }, Outcome::Accepted { outputs: after }) =
+            (&run.outcome, &silent.outcome)
+        {
+            if before == after {
+                continue;
+            }
+            let field = field_of(&silent);
+            assert_eq!(
+                reference
+                    .planning_context(&field, &options)
+                    .unwrap()
+                    .outcome,
+                PathOutcome::Accept
+            );
+            for a in &outs {
+                let k = key(a);
+                if before[&k] == after[&k] {
+                    continue;
+                }
+                let (relation, args) = names(&p, a);
+                if relation != "accepted_field" {
+                    continue;
+                }
+                let PlanningConstant::Proven { value, .. } = reference
+                    .planning_constant(
+                        &field,
+                        &translate(&p, a, &r),
+                        ConstantScope::Output,
+                        &options,
+                    )
+                    .unwrap()
+                else {
+                    panic!("{a:?} not proved constant on an accepted observation")
+                };
+                assert_eq!(after[&k], value, "{a:?}");
+                seen.child_flips
+                    .insert(format!("{relation}({})", args.join(",")));
+            }
+        }
+    }
+    assert!(
+        seen.permitted * 2 >= samples,
+        "{} of {samples} permitted",
+        seen.permitted
+    );
+    seen
+}
+
+#[test]
+fn the_task_rehearsal_control_agrees_with_the_checker_and_the_field_keyed_reference() {
+    let seen = task_parity(
+        include_str!("fixtures/guarded-schema/rehearsal-tasks.den"),
+        include_str!("fixtures/guarded-schema/rehearsal-tasks.json"),
+        include_str!("fixtures/guarded-schema/rehearsal-staged.den"),
+        32,
+        &Bounds::defaults(),
+    );
+    eprintln!("{seen:?}");
+    // Calls run and skip; a lookup answer alone changes acceptance, a payload
+    // task's answer alone a child block's decision, and a written value
+    // survives another writer's skip.
+    assert!(seen.accepted > 0, "{seen:?}");
+    assert!(seen.invoked > 0 && seen.skipped > 0, "{seen:?}");
+    assert!(seen.lookup_flips > 0, "{seen:?}");
+    // block_1 (a child of format_0's root) admits payload_1.
+    assert!(
+        seen.child_flips.contains("accepted_field(payload_1)"),
+        "{seen:?}"
+    );
+    assert!(seen.surviving > 0, "{seen:?}");
+}
+
+#[test]
+#[should_panic(expected = "lookup arguments")]
+fn a_lookup_wired_to_the_wrong_inputs_fails_the_rehearsal() {
+    let mut json: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/guarded-schema/rehearsal-tasks.json")).unwrap();
+    for t in json.as_array_mut().unwrap() {
+        if t["key"].as_str().unwrap().starts_with("ltask_") {
+            t["arguments"] = serde_json::json!([]);
+        }
+    }
+    task_parity(
+        include_str!("fixtures/guarded-schema/rehearsal-tasks.den"),
+        &json.to_string(),
+        include_str!("fixtures/guarded-schema/rehearsal-staged.den"),
+        8,
+        &Bounds::defaults(),
+    );
+}
+
 /// For larger programs (not in the gate): `GUARDED_SCHEMA_DEN=program.den
 /// [GUARDED_SCHEMA_SAMPLES=16] [GUARDED_SCHEMA_ODDS=4] cargo test --release --test
 /// guarded_schema_plans -- --ignored` (ungrouped inputs true with probability
-/// 1 / odds: raise it where seeds or links reject most observations).
+/// 1 / odds: raise it where seeds or links reject most observations). With
+/// `GUARDED_SCHEMA_TASKS=tasks.json GUARDED_SCHEMA_REFERENCE=field-keyed.den`
+/// (a callbacks preset and its staged field-keyed twin), task-enabled parity.
 #[test]
 #[ignore]
 fn a_program_from_the_environment_agrees_with_the_checker() {
@@ -245,6 +820,20 @@ fn a_program_from_the_environment_agrees_with_the_checker() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(4);
     let text = std::fs::read_to_string(&file).unwrap();
+    // With descriptors and the field-keyed program: task-enabled parity.
+    if let Ok(json) = std::env::var("GUARDED_SCHEMA_TASKS") {
+        let reference =
+            std::env::var("GUARDED_SCHEMA_REFERENCE").expect("GUARDED_SCHEMA_REFERENCE");
+        let seen = task_parity(
+            &text,
+            &std::fs::read_to_string(json).unwrap(),
+            &std::fs::read_to_string(reference).unwrap(),
+            samples,
+            &Bounds::large(std::time::Duration::from_secs(1800)),
+        );
+        eprintln!("{file}: {seen:?}");
+        return;
+    }
     let accepted = parity_with(
         &text,
         samples,

@@ -343,13 +343,17 @@ descriptors, validated as for stable plans.
   empty. A call made during classification also runs on messages that reject,
   so the verification for the obligation omits the hypothesis. The planner
   establishes only that the value exists before the call, so two tasks that each
-  need the other's result are unresolved. At runtime, a call reading an unset
-  argument fails with `AbsentArgument`. An optional port is passed as a
+  need the other's result are unresolved, and so is a call on a path that
+  decided its argument's writer skipped. At runtime, a call reading an unset
+  argument (its writer's guard was open and false) fails with
+  `AbsentArgument`. An optional port is passed as a
   presence atom plus a value atom, so false is a present value.
 - **Scope.** The driver also sequences each reached task's guard and arguments,
   transitively. A call made during classification can run on a message that
-  will reject. The driver keeps H-dependent substitutions out of the rules
-  computing its guard and arguments. The checker's live cones are unchanged.
+  will reject. For tasks reached from C(H), the driver keeps H-dependent
+  substitutions out of the rules computing their guards and arguments. A task
+  reached only from the outputs runs after acceptance, where H holds, so its
+  guard may rest on an H-decided cycle. The checker's live cones are unchanged.
 - **Unresolved.** A guard that needs its own task's pending result is reported as
   unresolved.
 - **Execution.** `execute_with_tasks` takes entry inputs and a callback, and rejects
