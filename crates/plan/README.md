@@ -235,9 +235,9 @@ just plan-completion-example
 
 The first command exports a plan from `.den`, with no read descriptors or extra
 syntax. The second builds and executes a small Rust example in all three ready-node
-orders. Message inputs are available at entry. Task-produced inputs require the
-later completion task-scheduling increment; this API does not infer task ownership
-from names or accept task descriptors yet.
+orders. Message inputs are available at entry. The Rust API accepts task
+descriptors through `build_with_tasks`. The CLI currently builds plans from
+the relational program alone.
 
 Construction certifies only the input contract (W) up front. A path driver then
 walks runtime paths from entry: on each path (input pins along the splits taken)
@@ -297,6 +297,37 @@ performs no runtime SAT query. A rejected run cannot execute an accepted region.
 Reject-only plans are complete and `plan-den` exits 0 for them. Unresolved paths,
 meaning failures, ambiguity and limits exit 2 and expose no partial plan; the
 problem names the path. Checking verdicts remain independent.
+
+**Tasks.** `completion::Planner::build_with_tasks` takes the same `Task`
+descriptors, validated as for stable plans.
+- **Results.** A task's results stay inputs of the relational model, so the checker
+  quantifies over them, but they are not entry inputs. The plan reads a result only
+  after a call publishes it on that path. This holds for expressions, split
+  choices and local-split candidates. A selected cardinality constraint can
+  settle a predicate over a pending result. Folding that predicate publishes
+  nothing. Only the call supplies a raw result to another call or a runtime read.
+- **Calls.** A call is emitted where the task's guard is known true from the path's
+  splits (never from a constant assumed under H) and its arguments are computed. It
+  publishes all its results together and runs at most once per path. Calls do not
+  run inside a local split's arms. Where the guard is known false, the task is
+  skipped. It writes nothing and its results stay unset.
+- **Pending and absent.** A pending result (guard undecided or arguments not yet
+  computed) differs from an absent one. Reads of a pending result wait for a split
+  on the guard, and an atom that only a skipped task could have written computes
+  as absent before a call reads it.
+- **Scope.** The driver also sequences each reached task's guard and arguments,
+  transitively. A call made during classification can run on a message that
+  will reject. The driver keeps H-dependent substitutions out of the rules
+  computing its guard and arguments. The checker's live cones are unchanged.
+- **Unresolved.** A guard that needs its own task's pending result is reported as
+  unresolved.
+- **Execution.** `execute_with_tasks` takes entry inputs and a callback, and rejects
+  a task result supplied at entry. Plans declaring task results use this API
+  even when all calls are skipped.
+  The entry inputs and the returned results must extend to an observation that
+  satisfies W. Calls are decided per path, so a call node has no runtime guard and
+  is never skipped.
+- **Export.** v5 lists `producedInputs` apart from `inputs`.
 
 The v5 header names the verification, assumptions, hypothesis and decision
 selection, with live scope counts. `plan` is the tree: a region's `nodes`, then

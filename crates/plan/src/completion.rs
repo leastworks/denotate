@@ -82,12 +82,19 @@ pub struct Plan {
     classification_scope: usize,
     output_scope: usize,
     inputs: BTreeSet<AtomKey>,
+    /// Task results: inputs of the relational model, published by calls.
+    produced_inputs: BTreeSet<AtomKey>,
     outputs: BTreeMap<AtomKey, u32>,
     root: Region,
 }
 impl Plan {
+    /// Entry inputs: available before any operation runs.
     pub fn inputs(&self) -> &BTreeSet<AtomKey> {
         &self.inputs
+    }
+    /// Task results: never supplied at entry; readable once their call runs.
+    pub fn produced_inputs(&self) -> &BTreeSet<AtomKey> {
+        &self.produced_inputs
     }
     pub fn outputs(&self) -> &BTreeMap<AtomKey, u32> {
         &self.outputs
@@ -247,14 +254,32 @@ impl<'a> Planner<'a> {
         crate::relation_outputs(self.corpus, &self.domains, &self.limits, relation, priority)
     }
     pub fn build(&self, outputs: &[Output], options: &Options) -> Result<Build> {
-        match self.build_inner(outputs, options) {
+        self.build_with_tasks(outputs, &[], options)
+    }
+    /// As `build`, with lowerer-supplied task descriptors. A task's results are
+    /// inputs of the relational model, but the plan reads them only after a
+    /// call on a path where the task's guard is known true; a skipped task
+    /// writes nothing. Its guard and arguments join the atoms the driver
+    /// sequences (transitively); the checker's meaning scopes are unchanged.
+    pub fn build_with_tasks(
+        &self,
+        outputs: &[Output],
+        tasks: &[crate::Task],
+        options: &Options,
+    ) -> Result<Build> {
+        match self.build_inner(outputs, tasks, options) {
             Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
                 Ok(Build::Inconclusive(e))
             }
             other => other,
         }
     }
-    fn build_inner(&self, outputs: &[Output], options: &Options) -> Result<Build> {
+    fn build_inner(
+        &self,
+        outputs: &[Output],
+        task_declarations: &[crate::Task],
+        options: &Options,
+    ) -> Result<Build> {
         if outputs.is_empty() {
             return Err(CheckError::InvalidRequest("plan requires explicit outputs"));
         }
@@ -263,6 +288,18 @@ impl<'a> Planner<'a> {
                 "completion planning requires full meaning checks",
             ));
         }
+        // Explicit descriptor ports can be the only readers of a bounded input.
+        // Prepare their input domains without adding them to the decision scopes.
+        let planning_roots: Vec<_> = outputs
+            .iter()
+            .map(|o| &o.atom)
+            .chain(
+                task_declarations
+                    .iter()
+                    .flat_map(|t| t.when.iter().chain(&t.arguments).chain(&t.results)),
+            )
+            .cloned()
+            .collect();
         let engine = match q::Engine::prepare_for_planning(
             self.corpus,
             &self.domains,
@@ -270,7 +307,7 @@ impl<'a> Planner<'a> {
             self.verification,
             &self.limits,
             self.queries.clone(),
-            &outputs.iter().map(|o| o.atom.clone()).collect::<Vec<_>>(),
+            &planning_roots,
         )? {
             q::Preparation::Ready(e) => e,
             q::Preparation::InputDomains(issues) => {
@@ -283,6 +320,8 @@ impl<'a> Planner<'a> {
             start: Instant::now(),
             work: 0,
         };
+        let tasks =
+            crate::task::Tasks::prepare(self.corpus, self.keys, task_declarations, &mut work)?;
         let opts = q::CheckOptions {
             max_worlds: options.meaning.max_worlds,
             ..Default::default()
@@ -311,6 +350,10 @@ impl<'a> Planner<'a> {
             q::WorldAnswer::World(_) => {}
         }
         let g = engine.original_program();
+        for a in tasks.atoms.values() {
+            work.tick(a.arguments.len() + 1)?;
+            g.is_possible(a)?;
+        }
         let v = self.corpus.verification(self.verification).unwrap();
         let hypothesis = v.options.hypothesis.map(|r| GroundAtom::new(r, []));
         let mut requested = BTreeMap::<AtomKey, u32>::new();
@@ -332,8 +375,33 @@ impl<'a> Planner<'a> {
             .dependency_cone(roots.iter().cloned(), &self.limits)?
             .facts;
         output_scope.extend(classification_scope.iter().cloned());
+        // The atoms the driver sequences: the output scope, plus the guard and
+        // arguments of every task whose result they read, transitively. The
+        // checker's scopes stay the live cones.
+        let mut sequenced = output_scope.clone();
+        let mut call_dependencies = BTreeSet::new();
+        let mut reached = vec![];
+        loop {
+            let mut more = vec![];
+            for (n, t) in task_declarations.iter().enumerate() {
+                work.tick(1)?;
+                if !reached.contains(&n) && t.results.iter().any(|a| sequenced.contains(a)) {
+                    reached.push(n);
+                    more.extend(t.when.iter().chain(&t.arguments).cloned());
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            let dependencies = g.dependency_cone(more.iter().cloned(), &self.limits)?.facts;
+            for atom in more.into_iter().chain(dependencies) {
+                work.tick(1)?;
+                call_dependencies.insert(AtomKey::from_atom(self.keys, &atom)?);
+                sequenced.insert(atom);
+            }
+        }
         let mut atoms = BTreeMap::new();
-        for a in output_scope
+        for a in sequenced
             .iter()
             .chain(roots.iter())
             .chain(hypothesis.iter())
@@ -348,10 +416,20 @@ impl<'a> Planner<'a> {
             atoms.insert(k.clone(), a.clone());
             inputs.insert(k);
         }
+        // Task results are never entry inputs, reached or not.
+        let produced: BTreeSet<AtomKey> = tasks.by_result.keys().cloned().collect();
+        for result in &produced {
+            work.tick(1)?;
+            if !inputs.contains(result) {
+                return Err(CheckError::InvalidRequest(
+                    "task result is outside the eligible input universe",
+                ));
+            }
+        }
         let mut rules = BTreeMap::<AtomKey, Vec<Rule>>::new();
         for r in g.rules() {
             work.tick(1)?;
-            if !output_scope.contains(&r.head.atom) {
+            if !sequenced.contains(&r.head.atom) {
                 continue;
             }
             work.tick(r.body.len())?;
@@ -424,6 +502,28 @@ impl<'a> Planner<'a> {
             options,
             work,
             groups,
+            call_dependencies,
+            tasks: reached
+                .iter()
+                .map(|&n| {
+                    let t = &task_declarations[n];
+                    Ok(driver::TaskIn {
+                        key: t.key.clone(),
+                        when: t.when.as_ref().map(key).transpose()?,
+                        arguments: t
+                            .arguments
+                            .iter()
+                            .map(key)
+                            .collect::<std::result::Result<_, _>>()?,
+                        results: t
+                            .results
+                            .iter()
+                            .map(key)
+                            .collect::<std::result::Result<_, _>>()?,
+                        sources: t.sources.iter().cloned().collect(),
+                    })
+                })
+                .collect::<Result<_>>()?,
         });
         let root = match driver.classify(driver.entry())? {
             Ok(r) => Some(r),
@@ -474,7 +574,8 @@ impl<'a> Planner<'a> {
                 .transpose()?,
             classification_scope: classification_scope.len(),
             output_scope: output_scope.len(),
-            inputs,
+            inputs: inputs.difference(&produced).cloned().collect(),
+            produced_inputs: produced,
             outputs: requested,
             root,
         }))

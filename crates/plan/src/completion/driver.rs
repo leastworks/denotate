@@ -69,10 +69,29 @@ impl IExpr {
         })
     }
 }
-/// An emitted computation: its expression and the rules it cites.
+/// An emitted computation: its expression and the rules it cites, or the call
+/// of a task (keyed by its smallest result).
 #[derive(Debug, Clone)]
 struct Emitted {
     expression: IExpr,
+    sources: Vec<usize>,
+    call: Option<usize>,
+}
+/// A task descriptor as the planner hands it over, in key terms.
+pub(super) struct TaskIn {
+    pub key: denotate_ir::QualifiedKey,
+    pub when: Option<AtomKey>,
+    pub arguments: Vec<AtomKey>,
+    pub results: Vec<AtomKey>,
+    pub sources: Vec<RuleKey>,
+}
+/// A task in driver terms. Its results are inputs of the relational model that
+/// become available only through its call.
+struct DTask {
+    key: denotate_ir::QualifiedKey,
+    when: Option<A>,
+    arguments: Vec<A>,
+    results: Vec<A>,
     sources: Vec<usize>,
 }
 type Out = BTreeMap<A, Emitted>;
@@ -179,6 +198,9 @@ pub(super) struct Inputs<'e, 'o, 'w> {
     pub groups: Vec<(bool, Vec<AtomKey>)>,
     pub options: &'o Options,
     pub work: Work<'w>,
+    /// Tasks whose results the sequenced atoms read.
+    pub tasks: Vec<TaskIn>,
+    pub call_dependencies: BTreeSet<AtomKey>,
 }
 pub(super) struct Driver<'e, 'o, 'w> {
     engine: &'e q::Engine,
@@ -200,11 +222,17 @@ pub(super) struct Driver<'e, 'o, 'w> {
     group_of: Vec<Vec<usize>>,
     /// Heads of rules reading each atom.
     readers: Vec<Vec<A>>,
+    tasks: Vec<DTask>,
+    /// A pre-acceptance call observes real arguments, including on messages
+    /// that reject. Keep H-only substitutions out of their entire derivations.
+    call_dependencies: Bits,
+    /// The task producing each atom, if any.
+    produced: Vec<Option<usize>>,
     /// The checker's base scopes: C(H), and the output cones with C(H).
     class_base: Bits,
     output_base: Bits,
-    /// Atoms the plan's interface reads (outputs, H): they keep a node even
-    /// when constant.
+    /// Atoms the plan's interface reads (outputs, H) or a call reads (task
+    /// arguments): they keep a node even when constant.
     interface: Bits,
     options: &'o Options,
     pub work: Work<'w>,
@@ -246,6 +274,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         for (_, members) in &i.groups {
             keys.extend(members.iter().cloned());
         }
+        for t in &i.tasks {
+            keys.extend(t.when.iter().chain(&t.arguments).chain(&t.results).cloned());
+        }
         let keys: Vec<AtomKey> = keys.into_iter().collect();
         let of_key: BTreeMap<&AtomKey, A> = keys.iter().enumerate().map(|(n, k)| (k, n)).collect();
         let ground: Vec<_> = keys.iter().map(|k| i.atoms.get(k).cloned()).collect();
@@ -265,6 +296,31 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 });
             }
         }
+        let mut produced = vec![None; keys.len()];
+        let tasks: Vec<DTask> = i
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(n, t)| {
+                for r in &t.results {
+                    produced[of_key[r]] = Some(n);
+                }
+                DTask {
+                    key: t.key.clone(),
+                    when: t.when.as_ref().map(|k| of_key[k]),
+                    arguments: t.arguments.iter().map(|k| of_key[k]).collect(),
+                    results: t.results.iter().map(|k| of_key[k]).collect(),
+                    sources: t
+                        .sources
+                        .iter()
+                        .map(|k| {
+                            sources.push(k.clone());
+                            sources.len() - 1
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
         let index = |ks: &BTreeSet<AtomKey>| ks.iter().map(|k| of_key[k]).collect::<Vec<_>>();
         let mut input = vec![false; keys.len()];
         for k in &i.inputs {
@@ -302,6 +358,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         if let Some(h) = &i.hypothesis {
             interface.set(of_key[h]);
         }
+        for t in &tasks {
+            for &b in &t.arguments {
+                interface.set(b);
+            }
+        }
         Self {
             engine: i.engine,
             ground,
@@ -322,6 +383,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 .into_iter()
                 .map(|r| r.into_iter().collect())
                 .collect(),
+            tasks,
+            call_dependencies: bits(&i.call_dependencies),
+            produced,
             class_base,
             output_base,
             interface,
@@ -343,7 +407,10 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         let n = self.keys.len();
         let mut available = Bits::new(n);
         for a in &self.inputs {
-            available.set(*a);
+            // A task result is published by its call, never at entry.
+            if self.produced[*a].is_none() {
+                available.set(*a);
+            }
         }
         State {
             pins: vec![None; n],
@@ -475,6 +542,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         s: &State,
         value: fn(&State, A) -> Option<bool>,
     ) -> Result<Vec<IRule>> {
+        if let Some(t) = self.produced[a] {
+            return self.call_rule(t, s);
+        }
         let mut out = vec![];
         for r in &self.rules[a] {
             self.work.tick(r.body.len() + 1)?;
@@ -495,6 +565,65 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             });
         }
         Ok(out)
+    }
+    /// What a task result waits for, as one dependency rule for the sequencing
+    /// graph (never an expression: only the call publishes the result): the
+    /// guard until it is known true on the path, and the arguments not yet
+    /// computed. None when the guard is known false: the task is skipped here
+    /// and its results stay unset.
+    fn call_rule(&mut self, t: usize, s: &State) -> Result<Vec<IRule>> {
+        let task = &self.tasks[t];
+        self.work.tick(task.arguments.len() + 1)?;
+        let guard = task.when.map(|w| (w, Self::value(s, w)));
+        if guard.is_some_and(|(_, v)| v == Some(false)) {
+            return Ok(vec![]);
+        }
+        let body = guard
+            .filter(|(_, v)| v.is_none())
+            .map(|(w, _)| (w, true))
+            .into_iter()
+            .chain(
+                task.arguments
+                    .iter()
+                    .filter(|b| !s.available.get(**b))
+                    .map(|b| (*b, true)),
+            )
+            .collect();
+        // Not a rule of the program: no source is ever cited for it.
+        Ok(vec![IRule {
+            body,
+            source: usize::MAX,
+        }])
+    }
+    /// Whether task `t` may run here: outside a local split's arm (a call is
+    /// not an expression to combine), its guard known true on the path (a pin
+    /// or path-known value, never a constant assumed under H), every argument
+    /// computed.
+    fn callable(&self, t: usize, s: &State) -> bool {
+        let task = &self.tasks[t];
+        !self.in_arm
+            && task.when.is_none_or(|w| Self::value(s, w) == Some(true))
+            && task.arguments.iter().all(|b| s.available.get(*b))
+    }
+    /// Emit task `t`'s call: all its results become available together.
+    fn call(&mut self, s: &mut State, t: usize, out: &mut Out) -> Result<Vec<A>> {
+        room(self.nodes, self.options.max_nodes, "nodes")?;
+        self.nodes += 1;
+        let results = self.tasks[t].results.clone();
+        self.work.tick(results.len())?;
+        let first = *results.iter().min().expect("a task has results");
+        out.insert(
+            first,
+            Emitted {
+                expression: IExpr::constant(true),
+                sources: self.tasks[t].sources.clone(),
+                call: Some(t),
+            },
+        );
+        for &r in &results {
+            s.available.set(r);
+        }
+        Ok(results)
     }
     /// Record a pure atom's path-known value when its rules fold to a constant
     /// (one satisfied, or none live). True if it became known.
@@ -593,11 +722,32 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         out.iter()
             .map(|(a, e)| {
                 let k = self.key(*a);
+                let sources = e.sources.iter().map(|r| self.sources[*r].clone()).collect();
+                if let Some(t) = e.call {
+                    // Decided active on this path: no runtime guard.
+                    let task = &self.tasks[t];
+                    let call = crate::Call {
+                        task: task.key.clone(),
+                        when: None,
+                        arguments: task.arguments.iter().map(|b| self.key(*b)).collect(),
+                        results: task.results.iter().map(|r| self.key(*r)).collect(),
+                    };
+                    let node = Node {
+                        id: k.clone(),
+                        inputs: call.arguments.iter().cloned().collect(),
+                        sources,
+                        operation: Operation::Call {
+                            call,
+                            inactive: false,
+                        },
+                    };
+                    return (k, node);
+                }
                 let expression = self.keyed(&e.expression);
                 let node = Node {
                     id: k.clone(),
                     inputs: dependencies(&expression),
-                    sources: e.sources.iter().map(|r| self.sources[*r].clone()).collect(),
+                    sources,
                     operation: Operation::Compute {
                         output: k.clone(),
                         expression,
@@ -618,6 +768,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             Emitted {
                 expression,
                 sources,
+                call: None,
             },
         );
         Ok(())
@@ -652,7 +803,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         out: &mut Out,
     ) -> Result<()> {
         for (&a, &v) in constants {
-            if s.available.get(a) {
+            // A task result is published only by its call.
+            if s.available.get(a)
+                || self.produced[a].is_some()
+                || (processing.is_none() && self.call_dependencies.get(a))
+            {
                 continue;
             }
             s.fixed[a] = Some(v);
@@ -769,8 +924,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     .copied()
                     .filter(|a| !s.available.get(*a))
                     .collect();
-                // An open dependency is a cycle or reads one through stuck
-                // readers: a reader whose premises are all available was drained.
+                // An open dependency is a cycle, a task result its call has
+                // not published, or reads one through stuck readers: a reader
+                // whose premises are all available was drained.
                 let leaf = component.cyclic && !component.deps.iter().any(|&d| still_open[d]);
                 // Members are marked tried only when the split emitted nothing:
                 // a component it partly settles is retried on its remainder,
@@ -855,6 +1011,17 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         while let Some(a) = ready.pop() {
             self.work.tick(1)?;
             if s.available.get(a) {
+                continue;
+            }
+            if let Some(t) = self.produced[a] {
+                // Ready means the guard and arguments are computed; the call
+                // also needs the guard known true. Otherwise the result waits
+                // (a split on the guard, or a fold, may still decide it).
+                if self.callable(t, s) {
+                    for r in self.call(s, t, out)? {
+                        q.release(r, ready);
+                    }
+                }
                 continue;
             }
             // The rules at emission time: values the round folded since it
@@ -1017,6 +1184,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         let ranked = self.rank(s, &w, None)?;
         Ok((ranked, w.seen))
     }
+    /// An input the plan can read here: an entry input, or a task result its
+    /// call already published on this path.
+    fn readable_input(&self, s: &State, b: A) -> bool {
+        self.input[b] && (self.produced[b].is_none() || s.available.get(b))
+    }
     /// The candidate walk of `candidates`: candidates, the closure walked, and
     /// the stuck rules and pure readers for the pre-score.
     fn walk(&mut self, s: &State, stuck: &[A]) -> Result<Walk> {
@@ -1038,7 +1210,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     if Self::value(s, b).is_some() {
                         continue;
                     }
-                    if self.input[b] || s.pure.get(b) {
+                    if self.readable_input(s, b) || s.pure.get(b) {
                         candidates.insert(b);
                         direct.entry(b).or_default().insert((a, n));
                         if s.pure.get(b) {
@@ -1057,7 +1229,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             }
             for r in self.simplified(p, s)? {
                 for (b, _) in r.body {
-                    if Self::value(s, b).is_some() || !(self.input[b] || s.pure.get(b)) {
+                    if Self::value(s, b).is_some() || !(self.readable_input(s, b) || s.pure.get(b))
+                    {
                         continue;
                     }
                     candidates.insert(b);

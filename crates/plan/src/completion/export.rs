@@ -75,7 +75,8 @@ impl Plan {
             }).collect::<Vec<_>>()),
             "contract":"caller-certified W; on every permitted observation the plan accepts exactly when a classification interpretation with H exists (unique on the decisions), rejects otherwise (genuine rejection or invalid input), and returns the unique requested values when it accepts; outside output scopes not analysed",
             "assumptions":self.assumptions.iter().map(|a|qualified(&a.0)).collect::<Vec<_>>(),
-            "inputs":self.inputs.iter().map(atom).collect::<Vec<_>>(),"producedInputs":[],
+            "inputs":self.inputs.iter().map(atom).collect::<Vec<_>>(),
+            "producedInputs":self.produced_inputs.iter().map(atom).collect::<Vec<_>>(),
             "outputs":self.outputs.iter().map(|(a,p)|json!({"atom":atom(a),"priority":p})).collect::<Vec<_>>(),
             "meaningScope":{"kind":"completion-live-cones","classificationAtoms":self.classification_scope,"outputUnionAtoms":self.output_scope,"outsideAnalysed":false},
             "size":{"computations":self.nodes().len(),"schedulingSplits":self.splits()}

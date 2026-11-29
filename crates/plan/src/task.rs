@@ -8,8 +8,9 @@ use denotate_ir::{Corpus, QualifiedKey, RelationRole, SemanticKeys};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub key: QualifiedKey,
-    /// None means unconditional. False skips the callback and supplies false for
-    /// every result. The resulting complete observation must satisfy selected W.
+    /// None means unconditional. A false guard skips the callback. Stable plans
+    /// publish false for each skipped Boolean result. Completion plans leave
+    /// skipped results unset.
     pub when: Option<GroundAtom>,
     /// Ordered Boolean arguments (finite value encodings are ordinary atoms).
     pub arguments: Vec<GroundAtom>,
