@@ -62,20 +62,15 @@ fn ready(b: Build) -> Plan {
 }
 /// Brute force over a nullary program and one full observation (entry inputs
 /// and task results alike): whether a classification interpretation with H
-/// exists, and each output's values over interpretations of its cone and C(H)
-/// with H.
+/// exists (always, without H), and each output's values over interpretations
+/// of its cone and C(H) with H.
 fn semantic(
     p: &LoadedProgram,
     observation: &BTreeMap<String, bool>,
     outputs: &[&str],
+    hypothesis: Option<&str>,
 ) -> (bool, BTreeMap<String, BTreeSet<bool>>) {
     let id = |n: &str| p.corpus.relations().find(|r| r.name == n).unwrap().id;
-    let derived: Vec<String> = p
-        .corpus
-        .relations()
-        .map(|r| r.name.clone())
-        .filter(|n| !observation.contains_key(n))
-        .collect();
     let closure = |roots: &[&str]| {
         let mut scope: BTreeSet<_> = roots.iter().map(|n| id(n)).collect();
         loop {
@@ -93,7 +88,17 @@ fn semantic(
             scope = next;
         }
     };
-    let class = closure(&["h"]);
+    let class = closure(&hypothesis.into_iter().collect::<Vec<_>>());
+    let mut cones = class.clone();
+    for o in outputs {
+        cones.extend(closure(&[o]));
+    }
+    // Only the derived atoms of the scopes vary.
+    let derived: Vec<denotate_ir::RelationId> = cones
+        .iter()
+        .copied()
+        .filter(|r| !observation.keys().any(|n| id(n) == *r))
+        .collect();
     let mut accepts = false;
     let mut values_of: BTreeMap<String, BTreeSet<bool>> = outputs
         .iter()
@@ -101,10 +106,10 @@ fn semantic(
         .collect();
     for d in 0..1usize << derived.len() {
         let mut values: BTreeMap<_, bool> = observation.iter().map(|(n, v)| (id(n), *v)).collect();
-        for (i, n) in derived.iter().enumerate() {
-            values.insert(id(n), d & (1 << i) != 0);
+        for (i, r) in derived.iter().enumerate() {
+            values.insert(*r, d & (1 << i) != 0);
         }
-        if !values[&id("h")] {
+        if hypothesis.is_some_and(|h| !values[&id(h)]) {
             continue;
         }
         let holds = |r: denotate_ir::RelationId| {
@@ -122,7 +127,7 @@ fn semantic(
         let derived_in = |scope: &BTreeSet<denotate_ir::RelationId>| {
             scope
                 .iter()
-                .filter(|r| !observation.keys().any(|n| id(n) == **r))
+                .filter(|r| derived.contains(r))
                 .all(|r| holds(*r))
         };
         if !derived_in(&class) {
@@ -139,21 +144,284 @@ fn semantic(
     }
     (accepts, values_of)
 }
-/// Every node in the trace reads only entry inputs and values published earlier
-/// in the trace (a call publishes all its results at once).
-fn assert_trace_before_use(plan: &Plan, trace: &[AtomKey], entry: &BTreeMap<AtomKey, bool>) {
-    let nodes: BTreeMap<&AtomKey, &denotate_plan::Node> =
-        plan.nodes().into_iter().map(|n| (&n.id, n)).collect();
-    let mut published: BTreeSet<AtomKey> = entry.keys().cloned().collect();
-    for id in trace {
-        let n = nodes[id];
-        for k in &n.inputs {
-            assert!(
-                published.contains(k),
-                "{id:?} read {k:?} before it was published"
-            );
+/// A tiny executable control: the names of its entry inputs, task results and
+/// outputs, its hypothesis, and W on full observations.
+struct Control<'a> {
+    p: &'a LoadedProgram,
+    entry: &'a [&'a str],
+    results: &'a [&'a str],
+    outputs: &'a [&'a str],
+    hypothesis: Option<&'a str>,
+    permitted: &'a dyn Fn(&BTreeMap<String, bool>) -> bool,
+}
+type Callback<'a> = &'a dyn Fn(&Invocation) -> std::result::Result<BTreeMap<AtomKey, bool>, String>;
+struct Run {
+    world: BTreeMap<String, bool>,
+    order: Order,
+    execution: denotate_plan::completion::Execution,
+}
+impl Run {
+    fn invoked(&self, task: &str) -> bool {
+        self.execution
+            .tasks
+            .iter()
+            .any(|e| e.invoked && e.task.name.as_ref() == task)
+    }
+    /// The trace position of a node (a call is keyed by its smallest result).
+    fn at(&self, p: &LoadedProgram, id: &str) -> Option<usize> {
+        self.execution.trace.iter().position(|k| *k == key(p, id))
+    }
+}
+/// Run the plan on every entry input in both ready-node orders and check, for
+/// each run: at most one event per task; an invoked call publishes all its
+/// results and a skipped one writes nothing; every node runs after its inputs
+/// settle (published, or absent after a skipped writer); and every permitted
+/// completion of the entry inputs and returned results gives the runtime
+/// classification and outputs, with at least one completion.
+fn agree(c: &Control, plan: &Plan, callback: Callback) -> Vec<Run> {
+    let p = c.p;
+    let mut runs = vec![];
+    for bits in 0..1usize << c.entry.len() {
+        let world: BTreeMap<String, bool> = c
+            .entry
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), bits & (1 << i) != 0))
+            .collect();
+        let entry: BTreeMap<AtomKey, bool> = world.iter().map(|(n, v)| (key(p, n), *v)).collect();
+        for order in [Order::Semantic, Order::ReverseSemantic] {
+            let run = plan
+                .execute_with_tasks(&entry, order, 100_000, &mut |i| callback(i))
+                .unwrap_or_else(|e| panic!("{world:?} {order:?}: {e:?}\n{}", outline(plan)));
+            let at = format!("{world:?} {order:?}: {run:?}\n{}", outline(plan));
+            let called: BTreeSet<&str> = run.tasks.iter().map(|e| e.task.name.as_ref()).collect();
+            assert_eq!(called.len(), run.tasks.len(), "{at}");
+            assert_settled_before_use(plan, &run, &entry, &at);
+            let accepted = matches!(run.outcome, Outcome::Accepted { .. });
+            let returned: BTreeMap<String, bool> = run
+                .tasks
+                .iter()
+                .flat_map(|e| e.results.iter())
+                .map(|(k, v)| {
+                    let name = c.results.iter().find(|n| key(p, n) == *k).unwrap();
+                    (name.to_string(), *v)
+                })
+                .collect();
+            let free: Vec<&str> = c
+                .results
+                .iter()
+                .copied()
+                .filter(|n| !returned.contains_key(*n))
+                .collect();
+            let mut permitted = 0;
+            for f in 0..1usize << free.len() {
+                let mut observation = world.clone();
+                observation.extend(returned.clone());
+                for (i, n) in free.iter().enumerate() {
+                    observation.insert(n.to_string(), f & (1 << i) != 0);
+                }
+                if !(c.permitted)(&observation) {
+                    continue;
+                }
+                permitted += 1;
+                let (accepts, values) = semantic(p, &observation, c.outputs, c.hypothesis);
+                assert_eq!(accepts, accepted, "{at} at {observation:?}");
+                if let Outcome::Accepted { outputs } = &run.outcome {
+                    for o in c.outputs {
+                        assert_eq!(
+                            values[*o],
+                            BTreeSet::from([outputs[&key(p, o)]]),
+                            "{at} at {observation:?}: {o}"
+                        );
+                    }
+                }
+            }
+            assert!(permitted > 0, "{at}: no permitted completion");
+            runs.push(Run {
+                world: world.clone(),
+                order,
+                execution: run,
+            });
         }
-        published.extend(n.outputs());
+    }
+    runs
+}
+/// The plan's regions and nodes, one line each, for assertions and failure
+/// messages: `x = <expr>`, `call t(args) if g`, `split x`, terminals.
+fn outline(plan: &Plan) -> String {
+    use denotate_plan::completion::{AcceptedNext, Next, Terminal};
+    use denotate_plan::{Node, Operation, Term};
+    fn name(k: &AtomKey) -> String {
+        match &k.relation {
+            denotate_ir::RelationKey::Named(q) => q.name.to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+    fn term(e: &denotate_plan::Expression, n: usize) -> String {
+        match &e.nodes[n] {
+            Term::Constant(v) => v.to_string(),
+            Term::Read(k) => name(k),
+            Term::Not(c) => format!("!{}", term(e, *c)),
+            Term::And(xs) if xs.len() == 1 => term(e, xs[0]),
+            Term::Or(xs) if xs.len() == 1 => term(e, xs[0]),
+            Term::And(xs) | Term::Or(xs) if xs.is_empty() => {
+                matches!(e.nodes[n], Term::And(_)).to_string()
+            }
+            Term::And(xs) => format!(
+                "({})",
+                xs.iter()
+                    .map(|c| term(e, *c))
+                    .collect::<Vec<_>>()
+                    .join(" & ")
+            ),
+            Term::Or(xs) => format!(
+                "({})",
+                xs.iter()
+                    .map(|c| term(e, *c))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+            Term::If {
+                atom,
+                when_true,
+                when_false,
+            } => format!(
+                "if {} {{{}}} else {{{}}}",
+                name(atom),
+                term(e, *when_true),
+                term(e, *when_false)
+            ),
+        }
+    }
+    fn nodes<'a>(ns: impl Iterator<Item = &'a Node>, depth: usize, out: &mut String) {
+        for n in ns {
+            let line = match &n.operation {
+                Operation::Call { call, .. } => format!(
+                    "call {}({}){}",
+                    call.task.name,
+                    call.arguments
+                        .iter()
+                        .map(name)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    call.when
+                        .as_ref()
+                        .map(|w| format!(" if {}", name(w)))
+                        .unwrap_or_default()
+                ),
+                Operation::Compute { output, expression } => {
+                    format!("{} = {}", name(output), term(expression, expression.root))
+                }
+                other => format!("{other:?}"),
+            };
+            out.push_str(&format!("{}{line}\n", "  ".repeat(depth)));
+        }
+    }
+    fn accepted(a: &denotate_plan::completion::Accepted, depth: usize, out: &mut String) {
+        nodes(a.nodes.values(), depth, out);
+        let pad = "  ".repeat(depth);
+        match &a.next {
+            AcceptedNext::Return => out.push_str(&format!("{pad}return\n")),
+            AcceptedNext::Unreachable => out.push_str(&format!("{pad}unreachable\n")),
+            AcceptedNext::Split {
+                on,
+                then,
+                otherwise,
+            } => {
+                out.push_str(&format!("{pad}split {} true:\n", name(on)));
+                accepted(then, depth + 1, out);
+                out.push_str(&format!("{pad}split {} false:\n", name(on)));
+                accepted(otherwise, depth + 1, out);
+            }
+        }
+    }
+    fn region(r: &denotate_plan::completion::Region, depth: usize, out: &mut String) {
+        nodes(r.nodes.values(), depth, out);
+        let pad = "  ".repeat(depth);
+        match &r.next {
+            Next::Split {
+                on,
+                then,
+                otherwise,
+            } => {
+                out.push_str(&format!("{pad}split {} true:\n", name(on)));
+                region(then, depth + 1, out);
+                out.push_str(&format!("{pad}split {} false:\n", name(on)));
+                region(otherwise, depth + 1, out);
+            }
+            Next::Leaf {
+                checks,
+                terminal,
+                accepted: a,
+            } => {
+                for c in checks {
+                    out.push_str(&format!(
+                        "{pad}check {} == {} by {}\n",
+                        name(&c.atom),
+                        c.value,
+                        term(&c.definition, c.definition.root)
+                    ));
+                }
+                let t = match terminal {
+                    Terminal::Accept => "accept".to_string(),
+                    Terminal::Reject => "reject".to_string(),
+                    Terminal::Test(h) => format!("accept if {}", name(h)),
+                };
+                out.push_str(&format!("{pad}{t}\n"));
+                if let Some(a) = a {
+                    accepted(a, depth + 1, out);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    region(plan.root(), 0, &mut out);
+    out
+}
+/// Every node in the trace runs after its inputs settle: entry inputs, values
+/// published earlier, or results of a call already resolved as skipped. A
+/// call publishes all its results at once; a skipped call publishes none.
+fn assert_settled_before_use(
+    plan: &Plan,
+    run: &denotate_plan::completion::Execution,
+    entry: &BTreeMap<AtomKey, bool>,
+    at: &str,
+) {
+    // An atom may be computed in several regions; its node on this run is one
+    // of them.
+    let mut nodes: BTreeMap<&AtomKey, Vec<&denotate_plan::Node>> = BTreeMap::new();
+    for n in plan.nodes() {
+        nodes.entry(&n.id).or_default().push(n);
+    }
+    let mut events = run.tasks.iter();
+    let mut published: BTreeSet<AtomKey> = entry.keys().cloned().collect();
+    let mut absent: BTreeSet<AtomKey> = BTreeSet::new();
+    for id in &run.trace {
+        let variants = &nodes[id];
+        assert!(
+            variants.iter().any(|n| n
+                .inputs
+                .iter()
+                .all(|k| published.contains(k) || absent.contains(k))),
+            "{id:?} ran before its inputs settled: {at}"
+        );
+        if let denotate_plan::Operation::Call { call, .. } = &variants[0].operation {
+            let event = events.next().expect("a call node has an event");
+            assert_eq!(event.task, call.task, "{at}");
+            if event.invoked {
+                assert_eq!(
+                    event.results.keys().cloned().collect::<BTreeSet<_>>(),
+                    call.results,
+                    "{at}"
+                );
+                published.extend(call.results.iter().cloned());
+            } else {
+                assert!(event.results.is_empty(), "a skipped call wrote: {at}");
+                absent.extend(call.results.iter().cloned());
+            }
+        } else {
+            published.extend(variants[0].outputs());
+        }
     }
 }
 
@@ -227,6 +495,20 @@ fn callback(
     }
 }
 
+/// Each task's call in the control plan, with its runtime guard.
+fn calls(plan: &Plan) -> Vec<(String, Option<AtomKey>)> {
+    plan.nodes()
+        .iter()
+        .filter_map(|n| match &n.operation {
+            denotate_plan::Operation::Call { call, inactive } => {
+                assert!(!inactive);
+                Some((call.task.name.to_string(), call.when.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn a_parent_task_result_drives_a_child_guard_and_agrees_with_the_equations() {
     let p = loaded(CONTROL);
@@ -235,85 +517,61 @@ fn a_parent_task_result_drives_a_child_guard_and_agrees_with_the_equations() {
     let produced: BTreeSet<AtomKey> = RESULTS.iter().map(|n| key(&p, n)).collect();
     assert_eq!(plan.produced_inputs(), &produced);
     assert!(plan.inputs().is_disjoint(&produced));
+    // One shared order: every call once, under its own guard, and no split.
+    let shape = outline(&plan);
+    assert_eq!(plan.splits(), 0, "{shape}");
+    let mut sites = calls(&plan);
+    sites.sort();
+    assert_eq!(
+        sites,
+        [
+            ("annotate", "annotate_on"),
+            ("enrich", "enrich_on"),
+            ("fallback", "fallback_on"),
+            ("lookup", "parent_on"),
+        ]
+        .map(|(t, g)| (t.to_string(), Some(key(&p, g))))
+        .to_vec(),
+        "{shape}"
+    );
+    let control = Control {
+        p: &p,
+        entry: &ENTRY,
+        results: &RESULTS,
+        outputs: &OUTPUTS,
+        hypothesis: Some("h"),
+        // W: `need` requires fallback_out.
+        permitted: &|o| o["fallback_out"],
+    };
+    let runs = agree(&control, &plan, &|i| callback(&p, i));
     let mut consumed = false;
-    for bits in 0..1usize << ENTRY.len() {
-        let world: BTreeMap<String, bool> = ENTRY
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.to_string(), bits & (1 << i) != 0))
-            .collect();
-        let entry: BTreeMap<AtomKey, bool> = world.iter().map(|(n, v)| (key(&p, n), *v)).collect();
-        for order in [Order::Semantic, Order::ReverseSemantic] {
-            let run = plan
-                .execute_with_tasks(&entry, order, 100_000, &mut |i| callback(&p, i))
-                .unwrap();
-            let at = format!("{world:?} {order:?}: {run:?}");
-            // At most one call per task on a path; results only from calls.
-            let called: Vec<&str> = run.tasks.iter().map(|e| e.task.name.as_ref()).collect();
-            let unique: BTreeSet<&str> = called.iter().copied().collect();
-            assert_eq!(unique.len(), called.len(), "{at}");
-            assert!(run.tasks.iter().all(|e| e.invoked), "{at}");
-            assert_trace_before_use(&plan, &run.trace, &entry);
-            let accepted = matches!(run.outcome, Outcome::Accepted { .. });
-            // The parent runs exactly when its guard holds; processing calls never
-            // follow a rejection; the skipped writer never runs.
-            assert_eq!(unique.contains("lookup"), world["kind"], "{at}");
-            assert!(accepted || !unique.contains("enrich"), "{at}");
-            assert!(!unique.contains("fallback"), "{at}");
-            if accepted {
-                assert!(unique.contains("annotate"), "{at}");
-            }
-            // The child guard consumed the callback result.
-            if unique.contains("lookup") {
-                let call = run
-                    .trace
-                    .iter()
-                    .position(|k| *k == key(&p, "looked_up"))
-                    .expect("the call node is keyed by its smallest result");
-                let guard = run.trace.iter().position(|k| *k == key(&p, "recognized"));
-                consumed |= guard.is_some_and(|g| g > call);
-            }
-            // Every permitted completion of the entry inputs and the returned
-            // results gives the runtime classification and outputs; one exists.
-            let returned: BTreeMap<String, bool> = run
+    for run in &runs {
+        let at = format!(
+            "{:?} {:?}: {:?}\n{shape}",
+            run.world, run.order, run.execution
+        );
+        let accepted = matches!(run.execution.outcome, Outcome::Accepted { .. });
+        // The parent runs exactly when its guard holds; processing calls never
+        // follow a rejection; the writer W constrains is never invoked.
+        assert_eq!(run.invoked("lookup"), run.world["kind"], "{at}");
+        assert!(accepted || !run.invoked("enrich"), "{at}");
+        assert!(!run.invoked("fallback"), "{at}");
+        assert_eq!(run.invoked("annotate"), accepted, "{at}");
+        // The child guard ran after the call it reads, whichever way it went.
+        let call = run.at(&p, "looked_up").expect("lookup resolved");
+        let guard = run.at(&p, "recognized").expect("the child guard ran");
+        assert!(guard > call, "{at}");
+        consumed |= run.invoked("lookup");
+        // The optional argument waits for its only writer, then reads absent.
+        if accepted {
+            let skipped = run.at(&p, "fallback_out").expect("fallback resolved");
+            assert!(run.at(&p, "note").unwrap() > skipped, "{at}");
+            let annotate = run
+                .execution
                 .tasks
                 .iter()
-                .flat_map(|e| e.results.iter())
-                .map(|(k, v)| {
-                    let name = RESULTS.iter().find(|n| key(&p, n) == *k).unwrap();
-                    (name.to_string(), *v)
-                })
-                .collect();
-            let free: Vec<&str> = RESULTS
-                .iter()
-                .copied()
-                .filter(|n| !returned.contains_key(*n))
-                .collect();
-            let mut permitted = 0;
-            for f in 0..1usize << free.len() {
-                let mut observation = world.clone();
-                observation.extend(returned.clone());
-                for (i, n) in free.iter().enumerate() {
-                    observation.insert(n.to_string(), f & (1 << i) != 0);
-                }
-                // W: `need` requires fallback_out.
-                if !observation["fallback_out"] {
-                    continue;
-                }
-                permitted += 1;
-                let (accepts, values) = semantic(&p, &observation, &OUTPUTS);
-                assert_eq!(accepts, accepted, "{at} at {observation:?}");
-                if let Outcome::Accepted { outputs } = &run.outcome {
-                    for o in OUTPUTS {
-                        assert_eq!(
-                            values[o],
-                            BTreeSet::from([outputs[&key(&p, o)]]),
-                            "{at} at {observation:?}: {o}"
-                        );
-                    }
-                }
-            }
-            assert!(permitted > 0, "{at}: no permitted completion");
+                .find(|e| e.task.name.as_ref() == "annotate");
+            assert!(annotate.is_some_and(|e| e.invoked), "{at}");
         }
     }
     assert!(
@@ -360,21 +618,39 @@ fn the_export_lists_task_results_apart_from_entry_inputs_and_keeps_calls() {
         names(&json["producedInputs"]),
         BTreeSet::from(RESULTS.map(String::from))
     );
-    let calls: BTreeSet<String> = plan
-        .nodes()
-        .iter()
-        .filter_map(|n| match &n.operation {
-            denotate_plan::Operation::Call { call, inactive } => {
-                assert!(!inactive && call.when.is_none());
-                Some(call.task.name.to_string())
+    // Calls export with their runtime guards; a skipped call writes nothing.
+    fn exported(v: &serde_json::Value, out: &mut BTreeMap<String, String>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.get("kind").and_then(|k| k.as_str()) == Some("call") {
+                    assert_eq!(o["inactiveResults"], "unset");
+                    out.insert(
+                        o["task"]["name"].as_str().unwrap().to_string(),
+                        o["when"]["relation"]["named"]["name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    );
+                }
+                o.values().for_each(|v| exported(v, out));
             }
-            _ => None,
-        })
-        .collect();
-    // The skipped writer has no call anywhere in the plan.
+            serde_json::Value::Array(xs) => xs.iter().for_each(|v| exported(v, out)),
+            _ => {}
+        }
+    }
+    let mut guards = BTreeMap::new();
+    exported(&json, &mut guards);
     assert_eq!(
-        calls,
-        BTreeSet::from(["annotate", "enrich", "lookup"].map(String::from))
+        guards,
+        BTreeMap::from(
+            [
+                ("annotate", "annotate_on"),
+                ("enrich", "enrich_on"),
+                ("fallback", "fallback_on"),
+                ("lookup", "parent_on"),
+            ]
+            .map(|(t, g)| (t.to_string(), g.to_string()))
+        )
     );
 }
 
@@ -513,7 +789,10 @@ fn a_group_can_decide_a_predicate_without_publishing_its_skipped_result() {
                     },
                 )
                 .unwrap();
-            assert_eq!(run.tasks.len(), usize::from(entry));
+            assert_eq!(
+                run.tasks.iter().filter(|e| e.invoked).count(),
+                usize::from(entry)
+            );
             assert!(
                 run.tasks
                     .iter()
@@ -566,4 +845,674 @@ fn a_classification_callback_sees_its_actual_argument_even_on_rejecting_inputs()
             }
         }
     }
+}
+
+/// Independent guarded writers `ta`, `tb` (and `tc`), each on a message
+/// argument, then an unconditional consumer `merge` with an optional port per
+/// writer: the writer's guard (presence) and its gated value.
+const SHARED: &str = "\
+    input a();input b();input c();input xa();input xb();input xc();\
+    input ra();input rb();input rc();input merged();\
+    relation on_a();on_a():-a();relation on_b();on_b():-b();relation on_c();on_c():-c();\
+    relation seen_a();seen_a():-on_a(),ra();relation seen_b();seen_b():-on_b(),rb();\
+    relation seen_c();seen_c():-on_c(),rc();\
+    relation out();out():-merged();relation both();both():-seen_a(),seen_b();\
+    verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}";
+fn shared_tasks(p: &LoadedProgram, writers: &[&str]) -> Vec<Task> {
+    let mut tasks = vec![];
+    let mut ports = vec![];
+    for w in writers {
+        tasks.push(task(
+            p,
+            &format!("t{w}"),
+            &format!("on_{w}"),
+            &[&format!("x{w}")],
+            &[&format!("r{w}")],
+        ));
+        ports.push(format!("on_{w}"));
+        ports.push(format!("seen_{w}"));
+    }
+    let ports: Vec<&str> = ports.iter().map(String::as_str).collect();
+    tasks.push(Task {
+        when: None,
+        ..task(p, "merge", "on_a", &ports, &["merged"])
+    });
+    tasks
+}
+/// Writers return their argument; `merge` checks each optional port (absent
+/// is guard false and value false, a present false is guard true and value
+/// false) and returns whether every present value is false.
+fn shared_callback(
+    p: &LoadedProgram,
+    world: Option<&BTreeMap<String, bool>>,
+    i: &Invocation,
+) -> std::result::Result<BTreeMap<AtomKey, bool>, String> {
+    let name = i.task.name.to_string();
+    if name == "merge" {
+        let mut merged = true;
+        for pair in i.arguments.chunks(2) {
+            let (present, value) = (pair[0].1, pair[1].1);
+            assert!(present || !value, "an absent port has no value");
+            merged &= !value;
+        }
+        return Ok(BTreeMap::from([(key(p, "merged"), merged)]));
+    }
+    let w = &name[1..];
+    let argument = i.arguments[0].1;
+    if let Some(world) = world {
+        assert!(world[w], "{name} ran with its guard false");
+        assert_eq!(argument, world[&format!("x{w}")]);
+    }
+    Ok(BTreeMap::from([(key(p, &format!("r{w}")), argument)]))
+}
+
+#[test]
+fn independent_guarded_calls_share_one_continuation() {
+    let p = loaded(SHARED);
+    let mut sizes = vec![];
+    for writers in [&["a", "b"][..], &["a", "b", "c"]] {
+        let plan = ready(build(&p, &["out", "both"], &shared_tasks(&p, writers)));
+        let shape = outline(&plan);
+        assert_eq!(plan.splits(), 0, "{shape}");
+        let sites = calls(&plan);
+        assert_eq!(sites.len(), writers.len() + 1, "{shape}");
+        assert_eq!(
+            sites.iter().filter(|(t, _)| t == "merge").count(),
+            1,
+            "{shape}"
+        );
+        for w in writers {
+            assert!(
+                sites.contains(&(format!("t{w}"), Some(key(&p, &format!("on_{w}"))))),
+                "{shape}"
+            );
+        }
+        sizes.push(plan.nodes().len());
+        // Without H the plan's entry inputs are the program's, including the
+        // unused writer's.
+        let entry: Vec<String> = plan
+            .inputs()
+            .iter()
+            .map(|k| match &k.relation {
+                denotate_ir::RelationKey::Named(q) => q.name.to_string(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let entry: Vec<&str> = entry.iter().map(String::as_str).collect();
+        let results: Vec<String> = writers
+            .iter()
+            .map(|w| format!("r{w}"))
+            .chain(["merged".to_string()])
+            .collect();
+        let results: Vec<&str> = results.iter().map(String::as_str).collect();
+        let control = Control {
+            p: &p,
+            entry: &entry,
+            results: &results,
+            outputs: &["out", "both"],
+            hypothesis: None,
+            permitted: &|_| true,
+        };
+        let runs = agree(&control, &plan, &|i| shared_callback(&p, None, i));
+        for run in &runs {
+            let at = format!(
+                "{:?} {:?}: {:?}\n{shape}",
+                run.world, run.order, run.execution
+            );
+            // Writers run exactly when their guards hold; the consumer after
+            // every writer resolved, invoked or skipped.
+            let merge = run.at(&p, "merged").expect("merge ran");
+            for w in writers {
+                assert_eq!(run.invoked(&format!("t{w}")), run.world[*w], "{at}");
+                assert!(run.at(&p, &format!("r{w}")).unwrap() < merge, "{at}");
+            }
+            assert!(run.invoked("merge"), "{at}");
+            // A present false port (guard true, argument false) and a missing
+            // one both reach merge with the right presence.
+            let world = run.world.clone();
+            let entry: BTreeMap<AtomKey, bool> =
+                world.iter().map(|(n, v)| (key(&p, n), *v)).collect();
+            plan.execute_with_tasks(&entry, run.order, 100_000, &mut |i| {
+                if i.task.name.as_ref() == "merge" {
+                    for (n, w) in writers.iter().enumerate() {
+                        assert_eq!(i.arguments[2 * n].1, world[*w]);
+                        assert_eq!(
+                            i.arguments[2 * n + 1].1,
+                            world[*w] && world[&format!("x{w}")]
+                        );
+                    }
+                }
+                shared_callback(&p, Some(&world), i)
+            })
+            .unwrap();
+        }
+    }
+    // The third writer adds its guard, its call and its gated view; nothing of
+    // the continuation is duplicated.
+    assert_eq!(sizes[1], sizes[0] + 3, "{sizes:?}");
+}
+
+/// `fa` needs `fb`'s result when the kind is off, and `fb` needs `fa`'s when
+/// it is on: no single order serves both, so the plan splits on the kind and
+/// each arm calls in its own order.
+const CROSS: &str = "\
+    input kind();input fa_out();input fb_out();\
+    relation fa_arg();fa_arg():-kind();fa_arg():-!kind(),fb_out();\
+    relation fb_arg();fb_arg():-!kind();fb_arg():-kind(),fa_out();\
+    relation oa();oa():-fa_out();relation ob();ob():-fb_out();\
+    verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}";
+
+#[test]
+fn calls_that_need_different_orders_on_two_arms_keep_a_path_split() {
+    let p = loaded(CROSS);
+    let unguarded = |name: &str, argument: &str, result: &str| Task {
+        when: None,
+        ..task(&p, name, "kind", &[argument], &[result])
+    };
+    let plan = ready(build(
+        &p,
+        &["oa", "ob"],
+        &[
+            unguarded("fa", "fa_arg", "fa_out"),
+            unguarded("fb", "fb_arg", "fb_out"),
+        ],
+    ));
+    let shape = outline(&plan);
+    assert_eq!(plan.splits(), 1, "{shape}");
+    let control = Control {
+        p: &p,
+        entry: &["kind"],
+        results: &["fa_out", "fb_out"],
+        outputs: &["oa", "ob"],
+        hypothesis: None,
+        permitted: &|_| true,
+    };
+    let runs = agree(&control, &plan, &|i| {
+        let out = if i.task.name.as_ref() == "fa" {
+            "fa_out"
+        } else {
+            "fb_out"
+        };
+        Ok(BTreeMap::from([(key(&p, out), !i.arguments[0].1)]))
+    });
+    for run in &runs {
+        let order: Vec<&str> = run
+            .execution
+            .tasks
+            .iter()
+            .map(|e| e.task.name.as_ref())
+            .collect();
+        let expected = if run.world["kind"] {
+            ["fa", "fb"]
+        } else {
+            ["fb", "fa"]
+        };
+        assert_eq!(order, expected, "{shape}");
+    }
+}
+
+/// The verification named `name`.
+fn verification(p: &LoadedProgram, name: &str) -> denotate_ir::VerificationId {
+    p.corpus
+        .verifications()
+        .find(|v| v.name == name)
+        .unwrap()
+        .id
+}
+/// The missing-port tuples the obligation `supplied` reports under the named
+/// verification, each with its witness's input values; the check completes.
+fn missing_ports(p: &LoadedProgram, name: &str) -> Vec<(String, BTreeMap<String, bool>)> {
+    use denotate_check::completion_query::{CheckOptions, Engine, Preparation, QueryLimits};
+    let Preparation::Ready(engine) = Engine::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        verification(p, name),
+        &Limits::default(),
+        QueryLimits::default(),
+    )
+    .unwrap() else {
+        panic!("{name} is not ready")
+    };
+    let report = engine.check(&p.keys, &CheckOptions::default()).unwrap();
+    let (_, result) = report.obligations.iter().next().expect("one obligation");
+    assert!(result.complete(), "{name}: {result:?}");
+    let inputs: BTreeSet<_> = p
+        .corpus
+        .relations()
+        .filter(|r| r.role == denotate_ir::RelationRole::Input)
+        .map(|r| r.id)
+        .collect();
+    result
+        .parts
+        .iter()
+        .filter(|part| part.failed)
+        .map(|part| {
+            let port = p
+                .corpus
+                .constant(part.tuples[0].arguments[0])
+                .unwrap()
+                .name
+                .clone();
+            let world = part
+                .example
+                .as_ref()
+                .expect("a witness")
+                .interpretation()
+                .filter(|(a, _)| inputs.contains(&a.relation))
+                .map(|(a, v)| (p.corpus.relation(a.relation).unwrap().name.clone(), v))
+                .collect();
+            (port, world)
+        })
+        .collect()
+}
+/// A mandatory port supplied by the message: `lookup` reads `code` and runs
+/// before acceptance; the message carries the field when `has_code`. H needs
+/// the field, so every accepted message supplies it: an accepted-only check
+/// misses the call on a message that then rejects. `sent` (a kind is sent with
+/// its code) closes the gap; a message without the kind skips the call and
+/// needs no code.
+const MESSAGE_PORT: &str = "\
+    sort Port;const lookup_code:Port;\
+    input kind();input has_code();input code();input found();\
+    relation lookup_on();lookup_on():-kind();\
+    relation recognized();recognized():-lookup_on(),found();\
+    relation h();h():-has_code(),recognized();\
+    relation missing(p:Port);missing(lookup_code):-lookup_on(),!has_code();\
+    obligation supplied:empty(missing);\
+    relation unsent();unsent():-kind(),!has_code();\
+    assumption sent:empty(unsent);\
+    verification processing{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[supplied];}\
+    verification invocation{semantics:completion;decisions:[];assumptions:[];obligations:[supplied];}\
+    verification contract{semantics:completion;decisions:[];assumptions:[sent];obligations:[supplied];}";
+
+#[test]
+fn a_mandatory_message_port_is_checked_on_every_invocation_not_only_accepted_ones() {
+    let p = loaded(MESSAGE_PORT);
+    // Accepted messages always carry the code.
+    assert_eq!(missing_ports(&p, "processing"), vec![]);
+    // The call before classification also runs on a message that rejects.
+    let missing = missing_ports(&p, "invocation");
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    let (port, world) = &missing[0];
+    assert_eq!(port, "lookup_code");
+    assert!(world["kind"] && !world["has_code"], "{world:?}");
+    // With the contract, no reachable call lacks its source; a skipped call
+    // without one is no violation.
+    assert_eq!(missing_ports(&p, "contract"), vec![]);
+    // A present false value reaches the callback as false.
+    let plan = ready(build(
+        &p,
+        &["h"],
+        &[task(&p, "lookup", "lookup_on", &["code"], &["found"])],
+    ));
+    let entry = BTreeMap::from([
+        (key(&p, "kind"), true),
+        (key(&p, "has_code"), true),
+        (key(&p, "code"), false),
+    ]);
+    let run = plan
+        .execute_with_tasks(&entry, Order::Semantic, 1000, &mut |i| {
+            assert_eq!(i.arguments, vec![(key(&p, "code"), false)]);
+            Ok(BTreeMap::from([(key(&p, "found"), true)]))
+        })
+        .unwrap();
+    assert!(matches!(run.outcome, Outcome::Accepted { .. }));
+}
+
+/// A mandatory port supplied by an earlier task: `check` reads `lookup`'s
+/// result `found`, which exists only when `lookup` ran. `check` runs before
+/// acceptance (its result can reject). `annotate` has an optional message
+/// port: its presence `has_note` and value `note`.
+fn task_port(check_on: &str) -> String {
+    format!(
+        "sort Port;const check_found:Port;\
+         input kind();input other();input code();input has_note();input note();\
+         input found();input refused();input annotated();\
+         relation lookup_on();lookup_on():-kind();\
+         relation check_on();check_on():-{check_on};\
+         relation blocked();blocked():-check_on(),refused();\
+         relation h();h():-!blocked();\
+         relation annotate_on();annotate_on():-other();\
+         relation tagged();tagged():-annotate_on(),annotated();\
+         relation missing(p:Port);missing(check_found):-check_on(),!lookup_on();\
+         obligation supplied:empty(missing);\
+         verification plan{{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}}\
+         verification ports{{semantics:completion;decisions:[];assumptions:[];obligations:[supplied];}}"
+    )
+}
+fn task_port_tasks(p: &LoadedProgram) -> Vec<Task> {
+    vec![
+        task(p, "lookup", "lookup_on", &["code"], &["found"]),
+        task(p, "check", "check_on", &["found"], &["refused"]),
+        task(
+            p,
+            "annotate",
+            "annotate_on",
+            &["has_note", "note"],
+            &["annotated"],
+        ),
+    ]
+}
+fn task_port_callback(
+    p: &LoadedProgram,
+    i: &Invocation,
+) -> std::result::Result<BTreeMap<AtomKey, bool>, String> {
+    let arg = |n: usize| i.arguments[n].1;
+    let (result, value) = match i.task.name.as_ref() {
+        "lookup" => ("found", arg(0)),
+        "check" => ("refused", !arg(0)),
+        // A missing optional port and a present false value differ.
+        "annotate" => ("annotated", arg(0) && !arg(1)),
+        other => return Err(format!("unknown task {other}")),
+    };
+    Ok(BTreeMap::from([(key(p, result), value)]))
+}
+
+#[test]
+fn a_mandatory_task_port_needs_its_writer_wherever_the_reader_runs() {
+    // Supplied: `check` runs only after `lookup`.
+    let p = loaded(&task_port("lookup_on(),other()"));
+    assert_eq!(missing_ports(&p, "ports"), vec![]);
+    let plan = ready(build(&p, &["tagged"], &task_port_tasks(&p)));
+    let control = Control {
+        p: &p,
+        entry: &["kind", "other", "code", "has_note", "note"],
+        results: &["found", "refused", "annotated"],
+        outputs: &["tagged"],
+        hypothesis: Some("h"),
+        permitted: &|_| true,
+    };
+    let runs = agree(&control, &plan, &|i| task_port_callback(&p, i));
+    let mut seen = BTreeSet::new();
+    for run in &runs {
+        if run.invoked("annotate") {
+            seen.insert((run.world["has_note"], run.world["note"]));
+        }
+        // A rejected message never reaches the processing call.
+        if !matches!(run.execution.outcome, Outcome::Accepted { .. }) {
+            assert!(!run.invoked("annotate"));
+        }
+    }
+    assert!(seen.contains(&(false, false)) && seen.contains(&(true, false)));
+
+    // Unsupplied: `check` can run without `lookup`; the obligation names the
+    // port, and the run on such a message stops at the call.
+    let p = loaded(&task_port("other()"));
+    let missing = missing_ports(&p, "ports");
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].0, "check_found");
+    assert!(
+        missing[0].1["other"] && !missing[0].1["kind"],
+        "{missing:?}"
+    );
+    let plan = ready(build(&p, &["tagged"], &task_port_tasks(&p)));
+    let entry: BTreeMap<AtomKey, bool> = [
+        ("kind", false),
+        ("other", true),
+        ("code", true),
+        ("has_note", false),
+        ("note", false),
+    ]
+    .into_iter()
+    .map(|(n, v)| (key(&p, n), v))
+    .collect();
+    assert_eq!(
+        plan.execute_with_tasks(&entry, Order::Semantic, 1000, &mut |i| task_port_callback(
+            &p, i
+        ))
+        .unwrap_err(),
+        denotate_plan::ExecutionError::AbsentArgument(
+            QualifiedKey::new("", "check"),
+            key(&p, "found")
+        )
+    );
+}
+
+/// Every path of a problem build is `Unresolved` and names `atom`.
+fn assert_unresolved(result: &Build, atom: &AtomKey) {
+    let Build::Problem(problem) = result else {
+        panic!("{result:?}")
+    };
+    let problems = match problem.as_ref() {
+        Problem::Paths { problems, .. } => problems.iter().collect(),
+        other => vec![other],
+    };
+    assert!(!problems.is_empty());
+    for problem in problems {
+        let Problem::Unresolved { atoms, .. } = problem else {
+            panic!("{problem:?}")
+        };
+        assert!(atoms.contains(atom), "{atom:?} not in {atoms:?}");
+    }
+}
+
+#[test]
+fn a_group_sibling_owned_by_a_task_outside_the_cone_is_never_split_on() {
+    // Both bits are task results and both tasks always skip; `implied` reads
+    // only bit(a). The sibling's task is outside the output's cone, but its
+    // result is still no entry input: nothing can decide bit(a).
+    let p = loaded(
+        "sort S;const a,b:S;input bit(x:S);assumption one:exactly_one(bit,group_by:());\
+         relation never();relation implied();implied():-bit(a);\
+         verification v{semantics:completion;decisions:[];assumptions:[one];obligations:[];}",
+    );
+    let bit = |name: &str| {
+        GroundAtom::new(
+            p.corpus.relations().find(|r| r.name == "bit").unwrap().id,
+            [p.corpus.constants().find(|c| c.name == name).unwrap().id],
+        )
+    };
+    let skipped = |name: &str, result: &str| Task {
+        results: vec![bit(result)],
+        ..task(&p, name, "never", &[], &[])
+    };
+    let result = build(&p, &["implied"], &[skipped("ta", "a"), skipped("tb", "b")]);
+    assert_unresolved(&result, &key(&p, "implied"));
+}
+
+#[test]
+fn a_returned_result_needs_a_value_on_every_accepted_path() {
+    let text = |assume: &str| {
+        format!(
+            "input x();input r();relation on();on():-x();\
+             relation present();present():-on();relation value();value():-on(),r();\
+             assumption sent:at_least_one(x,group_by:());\
+             verification v{{semantics:completion;decisions:[];assumptions:[{assume}];obligations:[];}}"
+        )
+    };
+    // The raw result is unset where the guard is false.
+    let p = loaded(&text(""));
+    let tasks = [task(&p, "t", "on", &[], &["r"])];
+    assert_unresolved(&build(&p, &["r"], &tasks), &key(&p, "r"));
+    // Presence and a gated value are returned on every path, a present false
+    // included.
+    let plan = ready(build(&p, &["present", "value"], &tasks));
+    for (x, r) in [(false, false), (true, false), (true, true)] {
+        let run = plan
+            .execute_with_tasks(
+                &BTreeMap::from([(key(&p, "x"), x)]),
+                Order::Semantic,
+                1000,
+                &mut |_| Ok(BTreeMap::from([(key(&p, "r"), r)])),
+            )
+            .unwrap();
+        assert_eq!(
+            run.outcome,
+            Outcome::Accepted {
+                outputs: BTreeMap::from([(key(&p, "present"), x), (key(&p, "value"), x && r)])
+            }
+        );
+    }
+    // Where W makes the guard hold on every message, the raw result returns.
+    let p = loaded(&text("sent"));
+    let plan = ready(build(&p, &["r"], &[task(&p, "t", "on", &[], &["r"])]));
+    for r in [false, true] {
+        let run = plan
+            .execute_with_tasks(
+                &BTreeMap::from([(key(&p, "x"), true)]),
+                Order::Semantic,
+                1000,
+                &mut |_| Ok(BTreeMap::from([(key(&p, "r"), r)])),
+            )
+            .unwrap();
+        assert_eq!(
+            run.outcome,
+            Outcome::Accepted {
+                outputs: BTreeMap::from([(key(&p, "r"), r)])
+            }
+        );
+    }
+}
+
+#[test]
+fn independently_guarded_alternatives_of_one_reader_grow_linearly() {
+    // any() :- g_i(), r_i(); per task t_i guarded by the entry bit g_i.
+    let program = |n: usize| {
+        let mut text = String::from("relation any();");
+        for i in 0..n {
+            let body = if i % 2 == 0 {
+                format!("g{i}(),r{i}()")
+            } else {
+                format!("r{i}(),g{i}()")
+            };
+            text += &format!("input g{i}();input r{i}();any():-{body};");
+        }
+        text + "verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}"
+    };
+    let mut terms = vec![];
+    for n in [2, 4, 6, 8, 10] {
+        let p = loaded(&program(n));
+        let tasks: Vec<Task> = (0..n)
+            .map(|i| {
+                task(
+                    &p,
+                    &format!("t{i}"),
+                    &format!("g{i}"),
+                    &[],
+                    &[&format!("r{i}")],
+                )
+            })
+            .collect();
+        let plan = ready(build(&p, &["any"], &tasks));
+        assert_eq!(plan.splits(), 0, "{}", outline(&plan));
+        let any = plan
+            .nodes()
+            .into_iter()
+            .find_map(|n| match &n.operation {
+                denotate_plan::Operation::Compute { output, expression }
+                    if *output == key(&p, "any") =>
+                {
+                    Some(expression.nodes.len())
+                }
+                _ => None,
+            })
+            .unwrap();
+        terms.push((n, any));
+        if n == 4 {
+            let entry: Vec<String> = (0..n).map(|i| format!("g{i}")).collect();
+            let entry: Vec<&str> = entry.iter().map(String::as_str).collect();
+            let results: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+            let results: Vec<&str> = results.iter().map(String::as_str).collect();
+            let control = Control {
+                p: &p,
+                entry: &entry,
+                results: &results,
+                outputs: &["any"],
+                hypothesis: None,
+                permitted: &|_| true,
+            };
+            agree(&control, &plan, &|i| {
+                Ok(i.results.iter().map(|r| (r.clone(), true)).collect())
+            });
+        }
+    }
+    // A bounded number of terms per guarded alternative.
+    for &(n, t) in &terms {
+        assert!(t <= 5 * n + 1, "{terms:?}");
+    }
+}
+
+#[test]
+fn a_split_where_a_scheduled_call_skips_cannot_read_its_raw_result() {
+    // With enabled false, the two permitted values of raw give different
+    // answers for visible. A skipped call cannot distinguish them.
+    let p = loaded(
+        "input enabled();input raw();relation visible();visible():-raw();visible():-enabled();\
+         verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let b = build(
+        &p,
+        &["visible"],
+        &[task(&p, "lookup", "enabled", &[], &["raw"])],
+    );
+    assert_unresolved(&b, &key(&p, "visible"));
+}
+
+#[test]
+fn a_callback_result_can_guard_a_later_call_only_where_it_was_published() {
+    let p = loaded(
+        "input enabled();input authorized();input answer();input permission();input result();\
+         relation visible();visible():-enabled(),permission(),result();\
+         verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let plan = ready(build(
+        &p,
+        &["visible"],
+        &[
+            task(&p, "authorize", "enabled", &["authorized"], &["permission"]),
+            task(&p, "lookup", "permission", &["answer"], &["result"]),
+        ],
+    ));
+    let c = Control {
+        p: &p,
+        entry: &["enabled", "authorized", "answer"],
+        results: &["permission", "result"],
+        outputs: &["visible"],
+        hypothesis: None,
+        permitted: &|_| true,
+    };
+    let runs = agree(&c, &plan, &|i| {
+        let name = match i.task.name.as_ref() {
+            "authorize" => "permission",
+            "lookup" => "result",
+            other => panic!("unknown task {other}"),
+        };
+        Ok(BTreeMap::from([(key(&p, name), i.arguments[0].1)]))
+    });
+    for run in runs {
+        assert_eq!(run.invoked("authorize"), run.world["enabled"]);
+        assert_eq!(
+            run.invoked("lookup"),
+            run.world["enabled"] && run.world["authorized"]
+        );
+    }
+}
+
+/// Two always-active tasks, each with a mandatory port the other writes.
+const MUTUAL: &str = "\
+    sort Port;const fa_in,fb_in:Port;\
+    input oa();input ob();relation always();always();\
+    relation fa_on();fa_on():-always();relation fb_on();fb_on():-always();\
+    relation missing(p:Port);missing(fa_in):-fa_on(),!fb_on();missing(fb_in):-fb_on(),!fa_on();\
+    obligation supplied:empty(missing);\
+    verification ports{semantics:completion;decisions:[];assumptions:[];obligations:[supplied];}";
+
+#[test]
+fn source_coverage_is_the_obligation_and_call_order_is_the_planner() {
+    // The library obligation establishes that a writer applies wherever a
+    // reader runs: here it holds.
+    let p = loaded(MUTUAL);
+    assert_eq!(missing_ports(&p, "ports"), vec![]);
+    // The planner establishes that the value exists before the call: neither
+    // task can run first.
+    let result = build(
+        &p,
+        &["oa", "ob"],
+        &[
+            task(&p, "fa", "fa_on", &["ob"], &["oa"]),
+            task(&p, "fb", "fb_on", &["oa"], &["ob"]),
+        ],
+    );
+    assert_unresolved(&result, &key(&p, "oa"));
 }

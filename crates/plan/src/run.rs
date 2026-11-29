@@ -11,6 +11,11 @@ pub enum Order {
 pub enum ExecutionError {
     MissingInput(AtomKey),
     ProducedInputAtEntry(AtomKey),
+    /// A read of a value no writer published (its only writer was skipped).
+    AbsentValue(AtomKey),
+    /// A task ran without a value for an argument: its mandatory-input
+    /// obligation does not hold for this input.
+    AbsentArgument(denotate_ir::QualifiedKey, AtomKey),
     TaskCallbackRequired,
     TaskFailed(denotate_ir::QualifiedKey, String),
     InvalidTaskResults(denotate_ir::QualifiedKey),
@@ -92,6 +97,7 @@ impl Plan {
             callback,
             &mut tasks,
             &mut executed,
+            None,
         )?;
         let outputs = self
             .outputs
@@ -112,52 +118,95 @@ impl Plan {
     }
 }
 
+/// A published value; a skipped writer's result is absent, not false.
+pub(crate) fn read(
+    values: &BTreeMap<AtomKey, bool>,
+    absent: Option<&BTreeSet<AtomKey>>,
+    k: &AtomKey,
+) -> Result<bool, ExecutionError> {
+    match values.get(k) {
+        Some(v) => Ok(*v),
+        None if absent.is_some_and(|a| a.contains(k)) => {
+            Err(ExecutionError::AbsentValue(k.clone()))
+        }
+        None => Err(ExecutionError::InvalidPlan),
+    }
+}
+
+/// Evaluate only what the root needs: an `If` reads its atom and then only the
+/// chosen branch, so a branch guarded by a writer's guard never reads the
+/// writer's result when the guard is false.
 pub(crate) fn evaluate(
     expr: &Expression,
     values: &BTreeMap<AtomKey, bool>,
+    absent: Option<&BTreeSet<AtomKey>>,
     work: &mut Work,
 ) -> Result<bool, ExecutionError> {
-    let mut computed: Vec<bool> = Vec::new();
-    for n in &expr.nodes {
+    let n = expr.nodes.len();
+    if expr.root >= n {
+        return Err(ExecutionError::InvalidPlan);
+    }
+    // Children precede their parents: mark the needed nodes from the root down.
+    let mut live = vec![false; n];
+    live[expr.root] = true;
+    for i in (0..n).rev() {
+        if !live[i] {
+            continue;
+        }
         work.tick()?;
-        let value = match n {
-            Term::Constant(v) => *v,
-            Term::Read(k) => *values.get(k).ok_or(ExecutionError::InvalidPlan)?,
-            Term::Not(i) => !computed[*i],
-            Term::And(xs) => {
-                let mut v = true;
-                for i in xs {
-                    work.tick()?;
-                    v &= computed[*i];
-                }
-                v
+        let mut mark = |c: usize| {
+            if c >= i {
+                return Err(ExecutionError::InvalidPlan);
             }
-            Term::Or(xs) => {
-                let mut v = false;
-                for i in xs {
+            live[c] = true;
+            Ok(())
+        };
+        match &expr.nodes[i] {
+            Term::Constant(_) | Term::Read(_) => {}
+            Term::Not(c) => mark(*c)?,
+            Term::And(xs) | Term::Or(xs) => {
+                for c in xs {
                     work.tick()?;
-                    v |= computed[*i];
+                    mark(*c)?;
                 }
-                v
             }
             Term::If {
                 atom,
                 when_true,
                 when_false,
+            } => mark(if read(values, absent, atom)? {
+                *when_true
+            } else {
+                *when_false
+            })?,
+        }
+    }
+    let mut computed = vec![false; n];
+    for (i, node) in expr.nodes.iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
+        work.tick()?;
+        computed[i] = match node {
+            Term::Constant(v) => *v,
+            Term::Read(k) => read(values, absent, k)?,
+            Term::Not(c) => !computed[*c],
+            Term::And(xs) => xs.iter().all(|c| computed[*c]),
+            Term::Or(xs) => xs.iter().any(|c| computed[*c]),
+            Term::If {
+                atom,
+                when_true,
+                when_false,
             } => {
-                computed[if *values.get(atom).ok_or(ExecutionError::InvalidPlan)? {
+                computed[if read(values, absent, atom)? {
                     *when_true
                 } else {
                     *when_false
                 }]
             }
         };
-        computed.push(value);
     }
-    computed
-        .get(expr.root)
-        .copied()
-        .ok_or(ExecutionError::InvalidPlan)
+    Ok(computed[expr.root])
 }
 
 fn priorities(
@@ -194,6 +243,9 @@ pub(crate) fn execute_region(
     callback: &mut dyn FnMut(&Invocation) -> Result<BTreeMap<AtomKey, bool>, String>,
     tasks: &mut Vec<TaskEvent>,
     executed: &mut BTreeSet<denotate_ir::QualifiedKey>,
+    // Completion plans: a skipped call writes nothing and its results join
+    // this set (settled, absent). Stable plans (None) publish false instead.
+    mut absent: Option<&mut BTreeSet<AtomKey>>,
 ) -> Result<(), ExecutionError> {
     let mut remaining: BTreeMap<_, _> = nodes.iter().collect();
     let priorities = priorities(nodes, outputs, work)?;
@@ -205,7 +257,8 @@ pub(crate) fn execute_region(
             let mut available = true;
             for k in &n.inputs {
                 work.tick()?;
-                available &= values.contains_key(k);
+                available &=
+                    values.contains_key(k) || absent.as_deref().is_some_and(|a| a.contains(k));
             }
             if available {
                 ready.push((*id).clone());
@@ -231,7 +284,7 @@ pub(crate) fn execute_region(
                 let active = !inactive
                     && match &call.when {
                         None => true,
-                        Some(k) => *values.get(k).ok_or(ExecutionError::InvalidPlan)?,
+                        Some(k) => read(values, absent.as_deref(), k)?,
                     };
                 let result = if active {
                     let arguments = call
@@ -239,10 +292,13 @@ pub(crate) fn execute_region(
                         .iter()
                         .map(|k| {
                             work.tick()?;
-                            Ok((
-                                k.clone(),
-                                *values.get(k).ok_or(ExecutionError::InvalidPlan)?,
-                            ))
+                            let v = match read(values, absent.as_deref(), k) {
+                                Err(ExecutionError::AbsentValue(k)) => {
+                                    Err(ExecutionError::AbsentArgument(call.task.clone(), k))
+                                }
+                                v => v,
+                            }?;
+                            Ok((k.clone(), v))
                         })
                         .collect::<Result<_, ExecutionError>>()?;
                     for _ in &call.results {
@@ -254,14 +310,21 @@ pub(crate) fn execute_region(
                         results: call.results.clone(),
                     })
                     .map_err(|e| ExecutionError::TaskFailed(call.task.clone(), e))?
+                } else if let Some(absent) = absent.as_deref_mut() {
+                    for k in &call.results {
+                        work.tick()?;
+                        absent.insert(k.clone());
+                    }
+                    BTreeMap::new()
                 } else {
                     call.results.iter().map(|k| (k.clone(), false)).collect()
                 };
                 for _ in &result {
                     work.tick()?;
                 }
-                if result.len() != call.results.len()
-                    || result.keys().any(|k| !call.results.contains(k))
+                if active
+                    && (result.len() != call.results.len()
+                        || result.keys().any(|k| !call.results.contains(k)))
                 {
                     return Err(ExecutionError::InvalidTaskResults(call.task.clone()));
                 }
@@ -273,7 +336,7 @@ pub(crate) fn execute_region(
                 });
             }
             Operation::Compute { output, expression } => {
-                let value = evaluate(expression, values, work)?;
+                let value = evaluate(expression, values, absent.as_deref(), work)?;
                 values.insert(output.clone(), value);
             }
             Operation::Split {
@@ -282,7 +345,7 @@ pub(crate) fn execute_region(
                 when_true,
                 when_false,
             } => {
-                let choice = *values.get(on).ok_or(ExecutionError::InvalidPlan)?;
+                let choice = read(values, absent.as_deref(), on)?;
                 branches.push((on.clone(), choice));
                 let arm = if choice { when_true } else { when_false };
                 let arm = arm.as_ref().ok_or(ExecutionError::InfeasiblePath)?;
@@ -296,8 +359,17 @@ pub(crate) fn execute_region(
                     .map(|k| (k.clone(), priorities.get(&id).copied().unwrap_or(u32::MAX)))
                     .collect();
                 execute_region(
-                    &arm.nodes, &targets, &mut local, order, work, trace, branches, callback,
-                    tasks, executed,
+                    &arm.nodes,
+                    &targets,
+                    &mut local,
+                    order,
+                    work,
+                    trace,
+                    branches,
+                    callback,
+                    tasks,
+                    executed,
+                    absent.as_deref_mut(),
                 )?;
                 for k in joined {
                     work.tick()?;
@@ -316,7 +388,7 @@ pub(crate) fn execute_region(
                         let mut holds = true;
                         for (k, positive) in &r.body {
                             work.tick()?;
-                            holds &= values.get(k).ok_or(ExecutionError::InvalidPlan)? == positive;
+                            holds &= read(values, absent.as_deref(), k)? == *positive;
                         }
                         if holds && !values[&r.head] {
                             values.insert(r.head.clone(), true);

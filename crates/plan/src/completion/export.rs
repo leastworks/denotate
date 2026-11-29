@@ -47,7 +47,10 @@ fn region(r: &Region) -> Value {
             ("accepted", a.as_deref().map_or(Value::Null, accepted)),
         ]),
     };
-    object([("nodes", nodes_json(&r.nodes)), ("next", next)])
+    object([
+        ("nodes", nodes_json(&r.nodes, &json!("unset"))),
+        ("next", next),
+    ])
 }
 fn accepted(a: &Accepted) -> Value {
     let next = match &a.next {
@@ -64,7 +67,10 @@ fn accepted(a: &Accepted) -> Value {
             ("else", accepted(otherwise)),
         ]),
     };
-    object([("nodes", nodes_json(&a.nodes)), ("next", next)])
+    object([
+        ("nodes", nodes_json(&a.nodes, &json!("unset"))),
+        ("next", next),
+    ])
 }
 impl Plan {
     pub fn to_json(&self) -> Value {

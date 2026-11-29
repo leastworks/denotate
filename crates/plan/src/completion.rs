@@ -503,6 +503,7 @@ impl<'a> Planner<'a> {
             work,
             groups,
             call_dependencies,
+            owned: produced.clone(),
             tasks: reached
                 .iter()
                 .map(|&n| {

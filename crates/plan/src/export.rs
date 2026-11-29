@@ -37,13 +37,15 @@ pub(crate) fn expression(e: &Expression) -> Value {
 pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
 }
-pub(crate) fn nodes_json(nodes: &BTreeMap<AtomKey, Node>) -> Value {
+/// `skipped` is what a call publishes when inactive: false in stable plans,
+/// nothing ("unset") in completion plans.
+pub(crate) fn nodes_json(nodes: &BTreeMap<AtomKey, Node>, skipped: &Value) -> Value {
     Value::Array(nodes.values().map(|n| {
         let operation=match &n.operation {
-            Operation::Call {call,inactive}=>json!({"kind":"call","task":qualified(&call.task),"when":call.when.as_ref().map(atom),"arguments":call.arguments.iter().map(atom).collect::<Vec<_>>(),"results":call.results.iter().map(atom).collect::<Vec<_>>(),"inactive":inactive,"inactiveResults":false}),
+            Operation::Call {call,inactive}=>json!({"kind":"call","task":qualified(&call.task),"when":call.when.as_ref().map(atom),"arguments":call.arguments.iter().map(atom).collect::<Vec<_>>(),"results":call.results.iter().map(atom).collect::<Vec<_>>(),"inactive":inactive,"inactiveResults":skipped}),
             Operation::Compute {output,expression:e}=>json!({"kind":"compute","output":atom(output),"expression":expression(e)}),
             Operation::Fixpoint {outputs,rules}=>json!({"kind":"least-fixpoint","outputs":outputs.iter().map(atom).collect::<Vec<_>>(),"rules":rules.iter().map(|r|json!({"head":atom(&r.head),"body":r.body.iter().map(|(k,p)|json!({"atom":atom(k),"positive":p})).collect::<Vec<_>>(),"source":rule(&r.source)})).collect::<Vec<_>>()}),
-            Operation::Split {on,outputs,when_true,when_false}=>object([("kind",json!("split")),("on",atom(on)),("then",when_true.as_ref().map_or(Value::Null,|r|nodes_json(&r.nodes))),("else",when_false.as_ref().map_or(Value::Null,|r|nodes_json(&r.nodes))),("join",json!({"outputs":outputs.iter().map(atom).collect::<Vec<_>>()}))]),
+            Operation::Split {on,outputs,when_true,when_false}=>object([("kind",json!("split")),("on",atom(on)),("then",when_true.as_ref().map_or(Value::Null,|r|nodes_json(&r.nodes,skipped))),("else",when_false.as_ref().map_or(Value::Null,|r|nodes_json(&r.nodes,skipped))),("join",json!({"outputs":outputs.iter().map(atom).collect::<Vec<_>>()}))]),
         };
         object([("id",atom(&n.id)),("inputs",Value::Array(n.inputs.iter().map(atom).collect())),("sources",Value::Array(n.sources.iter().map(rule).collect())),("operation",operation)])
     }).collect())
@@ -116,7 +118,7 @@ impl Plan {
         let s = size(&self.nodes);
         json!({"version":4,"state":"ready","verification":qualified(&self.verification.0),"contract":"permitted-inputs; unique output-cone meaning checked; outside not analysed",
             "meaningScope":scope_json(Some(&self.scope)),"assumptions":self.assumptions.iter().map(|k|qualified(&k.0)).collect::<Vec<_>>(),"inputs":self.inputs.iter().map(atom).collect::<Vec<_>>(),"producedInputs":self.produced_inputs.iter().map(atom).collect::<Vec<_>>(),"outputs":self.outputs.iter().map(|(k,p)|json!({"atom":atom(k),"priority":p})).collect::<Vec<_>>(),
-            "nodes":nodes_json(&self.nodes),"size":{"nodes":s.nodes,"branches":s.branches,"joins":s.joins,"depth":s.depth}})
+            "nodes":nodes_json(&self.nodes,&json!(false)),"size":{"nodes":s.nodes,"branches":s.branches,"joins":s.joins,"depth":s.depth}})
     }
 }
 

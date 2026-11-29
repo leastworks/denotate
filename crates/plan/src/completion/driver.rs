@@ -70,12 +70,13 @@ impl IExpr {
     }
 }
 /// An emitted computation: its expression and the rules it cites, or the call
-/// of a task (keyed by its smallest result).
+/// of a task (keyed by its smallest result) with its runtime guard, if the path
+/// has not decided it.
 #[derive(Debug, Clone)]
 struct Emitted {
     expression: IExpr,
     sources: Vec<usize>,
-    call: Option<usize>,
+    call: Option<(usize, Option<A>)>,
 }
 /// A task descriptor as the planner hands it over, in key terms.
 pub(super) struct TaskIn {
@@ -95,6 +96,11 @@ struct DTask {
     sources: Vec<usize>,
 }
 type Out = BTreeMap<A, Emitted>;
+/// One alternative of an expression (`Driver::conjunction`).
+enum Conjunction {
+    Constant(bool),
+    Node(usize),
+}
 /// A candidate walk (`Driver::walk`).
 struct Walk {
     candidates: BTreeSet<A>,
@@ -200,6 +206,8 @@ pub(super) struct Inputs<'e, 'o, 'w> {
     pub work: Work<'w>,
     /// Tasks whose results the sequenced atoms read.
     pub tasks: Vec<TaskIn>,
+    /// Every declared task result, reached or not: none is an entry input.
+    pub owned: BTreeSet<AtomKey>,
     pub call_dependencies: BTreeSet<AtomKey>,
 }
 pub(super) struct Driver<'e, 'o, 'w> {
@@ -228,11 +236,19 @@ pub(super) struct Driver<'e, 'o, 'w> {
     call_dependencies: Bits,
     /// The task producing each atom, if any.
     produced: Vec<Option<usize>>,
+    /// Every declared task result, including those of tasks outside the
+    /// sequenced atoms: never available at entry, readable only once published.
+    owned: Bits,
+    /// Task results the plan returns or tests at a terminal (outputs, H,
+    /// classification targets): their calls are never left under an open
+    /// guard, since the value must exist on every path that returns it.
+    returned: Bits,
     /// The checker's base scopes: C(H), and the output cones with C(H).
     class_base: Bits,
     output_base: Bits,
     /// Atoms the plan's interface reads (outputs, H) or a call reads (task
-    /// arguments): they keep a node even when constant.
+    /// arguments): they keep a node even when constant. A guard the call tests
+    /// at runtime is never constant on the path.
     interface: Bits,
     options: &'o Options,
     pub work: Work<'w>,
@@ -352,6 +368,16 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             }
             b
         };
+        let mut owned = Bits::new(keys.len());
+        for k in &i.owned {
+            if let Some(&a) = of_key.get(k) {
+                owned.set(a);
+            }
+        }
+        let mut returned = bits(&i.outputs);
+        for k in i.class_targets.iter().chain(&i.hypothesis) {
+            returned.set(of_key[k]);
+        }
         let class_base = bits(&i.class_scope);
         let output_base = bits(&i.output_scope);
         let mut interface = bits(&i.outputs);
@@ -386,6 +412,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             tasks,
             call_dependencies: bits(&i.call_dependencies),
             produced,
+            owned,
+            returned,
             class_base,
             output_base,
             interface,
@@ -408,7 +436,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         let mut available = Bits::new(n);
         for a in &self.inputs {
             // A task result is published by its call, never at entry.
-            if self.produced[*a].is_none() {
+            if self.produced[*a].is_none() && !self.owned.get(*a) {
                 available.set(*a);
             }
         }
@@ -568,13 +596,13 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     }
     /// What a task result waits for, as one dependency rule for the sequencing
     /// graph (never an expression: only the call publishes the result): the
-    /// guard until it is known true on the path, and the arguments not yet
-    /// computed. None when the guard is known false: the task is skipped here
+    /// guard until it is computed or settled true, and the arguments not yet
+    /// computed. None when the guard is settled false: the task is skipped here
     /// and its results stay unset.
     fn call_rule(&mut self, t: usize, s: &State) -> Result<Vec<IRule>> {
         let task = &self.tasks[t];
         self.work.tick(task.arguments.len() + 1)?;
-        let guard = task.when.map(|w| (w, Self::value(s, w)));
+        let guard = task.when.map(|w| (w, Self::settled(s, w)));
         if guard.is_some_and(|(_, v)| v == Some(false)) {
             return Ok(vec![]);
         }
@@ -596,28 +624,58 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         }])
     }
     /// Whether task `t` may run here: outside a local split's arm (a call is
-    /// not an expression to combine), its guard known true on the path (a pin
-    /// or path-known value, never a constant assumed under H), every argument
-    /// computed.
+    /// not an expression to combine), its guard computed and not settled false,
+    /// every argument computed. Guard values settled on the path are runtime
+    /// values: classification never substitutes an H-implied constant into a
+    /// call's dependencies, and processing runs only on accepted messages.
+    /// A task with a returned result (`returned`) needs its guard settled
+    /// true: the path then splits on the guard rather than leave the value
+    /// unset where the guard is false.
     fn callable(&self, t: usize, s: &State) -> bool {
         let task = &self.tasks[t];
+        let returns = task.results.iter().any(|r| self.returned.get(*r));
         !self.in_arm
-            && task.when.is_none_or(|w| Self::value(s, w) == Some(true))
+            && task.when.is_none_or(|w| match Self::settled(s, w) {
+                Some(v) => v,
+                None => self.present(s, w) && !returns,
+            })
             && task.arguments.iter().all(|b| s.available.get(*b))
     }
-    /// Emit task `t`'s call: all its results become available together.
+    /// Whether `a` has a value on this path: computed, and if a task result,
+    /// published by a call whose guard the path settled true.
+    fn present(&self, s: &State, a: A) -> bool {
+        s.available.get(a)
+            && self.produced[a].is_none_or(|t| {
+                self.tasks[t]
+                    .when
+                    .is_none_or(|w| Self::settled(s, w) == Some(true))
+            })
+    }
+    /// The guard of a result's task that the path has not decided: its call
+    /// runs only where the guard is true at runtime, and elsewhere writes
+    /// nothing.
+    fn open_guard(&self, s: &State, r: A) -> Option<A> {
+        let w = self.tasks[self.produced[r]?].when?;
+        Self::settled(s, w).is_none().then_some(w)
+    }
+    /// Emit task `t`'s call: all its results become available together, as
+    /// published values where the path decided the guard true, otherwise under
+    /// the guard (`open_guard`): readers then test the guard before reading.
     fn call(&mut self, s: &mut State, t: usize, out: &mut Out) -> Result<Vec<A>> {
         room(self.nodes, self.options.max_nodes, "nodes")?;
         self.nodes += 1;
         let results = self.tasks[t].results.clone();
         self.work.tick(results.len())?;
         let first = *results.iter().min().expect("a task has results");
+        let when = self.tasks[t]
+            .when
+            .filter(|w| Self::settled(s, *w) != Some(true));
         out.insert(
             first,
             Emitted {
                 expression: IExpr::constant(true),
                 sources: self.tasks[t].sources.clone(),
-                call: Some(t),
+                call: Some((t, when)),
             },
         );
         for &r in &results {
@@ -657,7 +715,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         Ok(())
     }
     /// An expression over available values: true if a live rule is
-    /// unconditional; none if any live rule reads an unavailable atom.
+    /// unconditional; none if any live rule reads an unavailable atom. In each
+    /// alternative, a read of a task result whose guard the path has not
+    /// decided is placed under an `If` on that guard; with the guard false the
+    /// result is absent, and an alternative still reading it leaves the atom to
+    /// a split. Alternatives are guarded separately, so independent guards add
+    /// up rather than multiply.
     fn expression(&mut self, rs: &[IRule], s: &State) -> Result<Option<IExpr>> {
         let mut bodies = vec![];
         let mut unavailable = false;
@@ -677,8 +740,60 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         let mut nodes = vec![];
         let mut alternatives = vec![];
         for body in bodies {
+            match self.conjunction(&body, s, &mut vec![], &mut nodes)? {
+                None => return Ok(None),
+                Some(Conjunction::Constant(true)) => return Ok(Some(IExpr::constant(true))),
+                Some(Conjunction::Constant(false)) => {}
+                Some(Conjunction::Node(n)) => alternatives.push(n),
+            }
+        }
+        nodes.push(ITerm::Or(alternatives));
+        self.work.tick(nodes.len())?;
+        let root = nodes.len() - 1;
+        Ok(Some(IExpr { nodes, root }))
+    }
+    /// One alternative under the guard values `assumed` on the way to it.
+    fn conjunction(
+        &mut self,
+        body: &[(A, bool)],
+        s: &State,
+        assumed: &mut Vec<(A, bool)>,
+        nodes: &mut Vec<ITerm>,
+    ) -> Result<Option<Conjunction>> {
+        self.work.tick(body.len() + 1)?;
+        // A false conjunct kills the whole alternative, even when an earlier
+        // literal would read an unset result on this arm.
+        if body
+            .iter()
+            .any(|(b, p)| assumed.iter().any(|(g, v)| b == g && p != v))
+        {
+            return Ok(Some(Conjunction::Constant(false)));
+        }
+        let mut rest = vec![];
+        let mut open = None;
+        for &(b, p) in body {
+            if assumed.iter().any(|(g, _)| *g == b) {
+                continue;
+            }
+            rest.push((b, p));
+            if let Some(g) = self.open_guard(s, b) {
+                match assumed.iter().find(|(a, _)| *a == g) {
+                    // Absent under this branch: the reader needs a split.
+                    Some((_, false)) => return Ok(None),
+                    Some((_, true)) => {}
+                    None => open = open.or(Some(g)),
+                }
+            } else if !self.present(s, b) {
+                // A call scheduled in an ancestor can be known skipped here.
+                return Ok(None);
+            }
+        }
+        if rest.is_empty() {
+            return Ok(Some(Conjunction::Constant(true)));
+        }
+        let Some(g) = open else {
             let mut terms = vec![];
-            for (b, p) in body {
+            for (b, p) in rest {
                 nodes.push(ITerm::Read(b));
                 if !p {
                     nodes.push(ITerm::Not(nodes.len() - 1));
@@ -686,12 +801,40 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 terms.push(nodes.len() - 1);
             }
             nodes.push(ITerm::And(terms));
-            alternatives.push(nodes.len() - 1);
+            return Ok(Some(Conjunction::Node(nodes.len() - 1)));
+        };
+        let mut branch = |me: &mut Self, v: bool, nodes: &mut Vec<ITerm>| {
+            assumed.push((g, v));
+            let n = me.conjunction(&rest, s, assumed, nodes);
+            assumed.pop();
+            n
+        };
+        let Some(then) = branch(self, true, nodes)? else {
+            return Ok(None);
+        };
+        let Some(otherwise) = branch(self, false, nodes)? else {
+            return Ok(None);
+        };
+        if let (Conjunction::Constant(a), Conjunction::Constant(b)) = (&then, &otherwise)
+            && a == b
+        {
+            return Ok(Some(then));
         }
-        nodes.push(ITerm::Or(alternatives));
-        self.work.tick(nodes.len())?;
-        let root = nodes.len() - 1;
-        Ok(Some(IExpr { nodes, root }))
+        let node = |c: Conjunction, nodes: &mut Vec<ITerm>| match c {
+            Conjunction::Node(n) => n,
+            Conjunction::Constant(v) => {
+                nodes.push(ITerm::Constant(v));
+                nodes.len() - 1
+            }
+        };
+        let then = node(then, nodes);
+        let otherwise = node(otherwise, nodes);
+        nodes.push(ITerm::If {
+            atom: g,
+            then,
+            otherwise,
+        });
+        Ok(Some(Conjunction::Node(nodes.len() - 1)))
     }
     fn keyed(&self, e: &IExpr) -> Expression {
         Expression {
@@ -723,18 +866,18 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             .map(|(a, e)| {
                 let k = self.key(*a);
                 let sources = e.sources.iter().map(|r| self.sources[*r].clone()).collect();
-                if let Some(t) = e.call {
-                    // Decided active on this path: no runtime guard.
+                if let Some((t, when)) = e.call {
+                    // A runtime guard only where the path left it open.
                     let task = &self.tasks[t];
                     let call = crate::Call {
                         task: task.key.clone(),
-                        when: None,
+                        when: when.map(|w| self.key(w)),
                         arguments: task.arguments.iter().map(|b| self.key(*b)).collect(),
                         results: task.results.iter().map(|r| self.key(*r)).collect(),
                     };
                     let node = Node {
                         id: k.clone(),
-                        inputs: call.arguments.iter().cloned().collect(),
+                        inputs: call.dependencies(false),
                         sources,
                         operation: Operation::Call {
                             call,
@@ -1185,9 +1328,16 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         Ok((ranked, w.seen))
     }
     /// An input the plan can read here: an entry input, or a task result its
-    /// call already published on this path.
+    /// call already published on this path, with the guard settled true (a
+    /// result under an open guard may be absent).
     fn readable_input(&self, s: &State, b: A) -> bool {
-        self.input[b] && (self.produced[b].is_none() || s.available.get(b))
+        self.input[b]
+            && if self.produced[b].is_some() {
+                self.present(s, b)
+            } else {
+                // A result of a task outside the sequenced atoms never runs.
+                !self.owned.get(b)
+            }
     }
     /// The candidate walk of `candidates`: candidates, the closure walked, and
     /// the stuck rules and pure readers for the pre-score.
@@ -1216,8 +1366,24 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                         if s.pure.get(b) {
                             below.push(b);
                         }
-                    } else if !s.available.get(b) {
+                    } else if !s.available.get(b) || self.open_guard(s, b).is_some() {
                         pending.push(b);
+                    }
+                    // A task result the plan cannot read here may still be
+                    // decided by a W group through a readable member's pin.
+                    if self.owned.get(b) && !self.readable_input(s, b) {
+                        for &g in &self.group_of[b] {
+                            for &m in &self.groups[g].1 {
+                                self.work.tick(1)?;
+                                if m != b
+                                    && Self::value(s, m).is_none()
+                                    && self.readable_input(s, m)
+                                {
+                                    candidates.insert(m);
+                                    direct.entry(m).or_default().insert((a, n));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2156,6 +2322,18 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     q::Discharge::NotImplied => continue,
                     q::Discharge::Inconclusive(cause) => return self.inconclusive(&s, cause),
                 }
+            }
+            // Every returned Boolean needs a value on this path, whatever the
+            // calls that wrote it (a skipped call leaves its result unset).
+            let unset: Vec<A> = targets
+                .iter()
+                .copied()
+                .filter(|a| !self.present(&s, *a))
+                .collect();
+            if !unset.is_empty() {
+                return Ok(self
+                    .unresolved("processing", &s, unset)?
+                    .map(|()| unreachable!()));
             }
             self.resolved += 1;
             return Ok(Ok(Accepted {

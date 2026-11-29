@@ -36,9 +36,11 @@ impl Plan {
     /// As `execute_permitted`, calling pure deterministic callbacks for the
     /// plan's tasks. Only entry inputs are supplied; a task result at entry is
     /// an error. A call runs once its arguments are computed, at most once per
-    /// path, and publishes all its results together. A task the path skips
-    /// writes nothing: its results stay unset. The entry inputs with the
-    /// returned results must extend to an observation satisfying W.
+    /// path, and publishes all its results together. A task the path skips, or
+    /// whose runtime guard is false, writes nothing: its results stay unset,
+    /// and reading one is `AbsentValue` (`AbsentArgument` for a call's
+    /// argument). The entry inputs with the returned results must extend to an
+    /// observation satisfying W.
     pub fn execute_with_tasks(
         &self,
         inputs: &BTreeMap<AtomKey, bool>,
@@ -69,8 +71,11 @@ impl Plan {
         let mut branches = Vec::new();
         let mut tasks = Vec::new();
         let mut executed = BTreeSet::new();
+        // Results of skipped calls: settled, never written.
+        let mut absent = BTreeSet::new();
         let mut run = |nodes: &BTreeMap<AtomKey, Node>,
                        values: &mut BTreeMap<AtomKey, bool>,
+                       absent: &mut BTreeSet<AtomKey>,
                        work: &mut crate::run::Work,
                        trace: &mut Vec<AtomKey>,
                        branches: &mut Vec<(AtomKey, bool)>| {
@@ -85,6 +90,7 @@ impl Plan {
                 callback,
                 &mut tasks,
                 &mut executed,
+                Some(absent),
             )
         };
         let mut region = &self.root;
@@ -92,6 +98,7 @@ impl Plan {
             run(
                 &region.nodes,
                 &mut values,
+                &mut absent,
                 &mut work,
                 &mut trace,
                 &mut branches,
@@ -103,7 +110,7 @@ impl Plan {
                     otherwise,
                 } => {
                     work.tick()?;
-                    let value = *values.get(on).ok_or(ExecutionError::InvalidPlan)?;
+                    let value = crate::run::read(&values, Some(&absent), on)?;
                     branches.push((on.clone(), value));
                     region = if value { then } else { otherwise };
                 }
@@ -114,7 +121,9 @@ impl Plan {
                 } => {
                     let mut accept = true;
                     for c in checks {
-                        if crate::run::evaluate(&c.definition, &values, &mut work)? != c.value {
+                        if crate::run::evaluate(&c.definition, &values, Some(&absent), &mut work)?
+                            != c.value
+                        {
                             accept = false;
                             break;
                         }
@@ -123,7 +132,7 @@ impl Plan {
                     accept &= match terminal {
                         Terminal::Accept => true,
                         Terminal::Reject => false,
-                        Terminal::Test(h) => *values.get(h).ok_or(ExecutionError::InvalidPlan)?,
+                        Terminal::Test(h) => crate::run::read(&values, Some(&absent), h)?,
                     };
                     if !accept {
                         return Ok(Execution {
@@ -142,6 +151,7 @@ impl Plan {
             run(
                 &part.nodes,
                 &mut values,
+                &mut absent,
                 &mut work,
                 &mut trace,
                 &mut branches,
@@ -156,7 +166,7 @@ impl Plan {
                     otherwise,
                 } => {
                     work.tick()?;
-                    let value = *values.get(on).ok_or(ExecutionError::InvalidPlan)?;
+                    let value = crate::run::read(&values, Some(&absent), on)?;
                     branches.push((on.clone(), value));
                     part = if value { then } else { otherwise };
                 }

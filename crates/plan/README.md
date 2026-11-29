@@ -303,18 +303,45 @@ descriptors, validated as for stable plans.
 - **Results.** A task's results stay inputs of the relational model, so the checker
   quantifies over them, but they are not entry inputs. The plan reads a result only
   after a call publishes it on that path. This holds for expressions, split
-  choices and local-split candidates. A selected cardinality constraint can
+  choices and local-split candidates, and for every declared result, including
+  those of tasks the requested outputs do not reach. A selected cardinality constraint can
   settle a predicate over a pending result. Folding that predicate publishes
   nothing. Only the call supplies a raw result to another call or a runtime read.
-- **Calls.** A call is emitted where the task's guard is known true from the path's
-  splits (never from a constant assumed under H) and its arguments are computed. It
-  publishes all its results together and runs at most once per path. Calls do not
-  run inside a local split's arms. Where the guard is known false, the task is
-  skipped. It writes nothing and its results stay unset.
-- **Pending and absent.** A pending result (guard undecided or arguments not yet
-  computed) differs from an absent one. Reads of a pending result wait for a split
-  on the guard, and an atom that only a skipped task could have written computes
-  as absent before a call reads it.
+- **Calls.** A call is emitted once its guard and arguments are computed, outside
+  a local split's arms. Where the path settles the guard true, the call has no
+  runtime guard. Where the guard is computed but undecided, the call tests it at
+  runtime, so both outcomes continue in one shared order instead of a split per
+  guard. With the guard false the task writes nothing and its results stay
+  unset; where the path settles the guard false, the plan has no call. A task
+  whose result is itself an output, H or a classification target waits for its
+  guard to settle true, since a returned Boolean needs a value on every path
+  that returns it. Where the guard can be false, that output is unresolved;
+  returning the guard and a gated value instead works. A call
+  publishes all its results together and runs at most once per path. If one
+  callback supplies another call's guard, the plan can test that guard only
+  on a path where the first callback published it. Guard
+  values settled on a path are runtime values: classification never substitutes
+  an H-implied constant into a call's dependencies, and processing runs only on
+  accepted messages.
+- **Readers.** In each alternative of a reader, a read of a result whose guard
+  the path left open sits under an `If` on that guard. Alternatives are guarded
+  separately, so independent guards add terms rather than multiply them. The
+  false branch is simplified with the guard false and must not read the result. A rule that still reads it there leaves the atom for
+  a split. Splits and local splits never test such a result. Paths still split
+  where no shared order exists, such as two calls that each need the other's
+  result on different arms.
+- **Pending and absent.** A pending result (call not yet resolved) differs from
+  an absent one (call skipped). A reader runs only after every call it depends on
+  has run or been skipped. An atom that only a skipped task could have written
+  computes as absent.
+- **Mandatory arguments.** The plan does not check that a mandatory argument has a
+  source; it establishes only that the value exists before the call, so two
+  tasks that each need the other's result are unresolved. The DSL library states that as an obligation: a violation holds where
+  the task applies and the source is absent, and the relation must be empty. A
+  call made during classification also runs on messages that reject, so the
+  verification for the obligation omits the hypothesis. At runtime, a call
+  reading an unset argument fails with `AbsentArgument`. An optional port is
+  passed as a presence atom plus a value atom, so false is a present value.
 - **Scope.** The driver also sequences each reached task's guard and arguments,
   transitively. A call made during classification can run on a message that
   will reject. The driver keeps H-dependent substitutions out of the rules
@@ -325,9 +352,12 @@ descriptors, validated as for stable plans.
   a task result supplied at entry. Plans declaring task results use this API
   even when all calls are skipped.
   The entry inputs and the returned results must extend to an observation that
-  satisfies W. Calls are decided per path, so a call node has no runtime guard and
-  is never skipped.
-- **Export.** v5 lists `producedInputs` apart from `inputs`.
+  satisfies W. A skipped call's event has `invoked: false` and no results.
+  Reading an unset value fails with `AbsentValue`. Expressions evaluate only the
+  `If` branch they take. Stable plans keep their convention: a skipped call
+  publishes false.
+- **Export.** v5 lists `producedInputs` apart from `inputs`. A completion call's
+  `inactiveResults` is `"unset"`; a stable call's is `false`.
 
 The v5 header names the verification, assumptions, hypothesis and decision
 selection, with live scope counts. `plan` is the tree: a region's `nodes`, then
@@ -339,7 +369,7 @@ does not prove that no executable order exists.
 
 Existing node, oracle-call, split, split-depth, work and deadline bounds apply.
 Repeated builds prepare fresh immutable engines: there is no planner cache or scale
-claim. Joins of compatible continuations, splits on computed expressions, SAT
-diagnosis of stuck paths and conditional tasks follow. On the public guarded-schema
+claim. Joins of compatible continuations, splits on computed expressions and SAT
+diagnosis of stuck paths follow. On the public guarded-schema
 controls the input-split strategy does not yet finish (it splits one element-level
 input at a time).
