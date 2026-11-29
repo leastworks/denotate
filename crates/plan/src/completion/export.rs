@@ -1,11 +1,13 @@
 use super::*;
-use crate::export::{atom, expression, nodes_json, qualified};
+use crate::export::{atom, expression, nodes_json, object, qualified};
 use serde_json::{Value, json};
+// Children are built once and moved into their parents (`object`): `json!`
+// would serialize each subtree again at every ancestor.
 fn terminal(t: &Terminal) -> Value {
     match t {
         Terminal::Accept => json!({"kind":"accept"}),
         Terminal::Reject => json!({"kind":"reject"}),
-        Terminal::Test(h) => json!({"kind":"classify","on":atom(h)}),
+        Terminal::Test(h) => object([("kind", json!("classify")), ("on", atom(h))]),
     }
 }
 fn region(r: &Region) -> Value {
@@ -14,17 +16,38 @@ fn region(r: &Region) -> Value {
             on,
             then,
             otherwise,
-        } => json!({"kind":"split","on":atom(on),"then":region(then),"else":region(otherwise)}),
+        } => object([
+            ("kind", json!("split")),
+            ("on", atom(on)),
+            ("then", region(then)),
+            ("else", region(otherwise)),
+        ]),
         Next::Leaf {
             checks,
             terminal: t,
             accepted: a,
-        } => json!({"kind":"leaf",
-            "checks":checks.iter().map(|c| json!({"atom":atom(&c.atom),"value":c.value,"definition":expression(&c.definition)})).collect::<Vec<_>>(),
-            "terminal":terminal(t),
-            "accepted":a.as_deref().map(accepted)}),
+        } => object([
+            ("kind", json!("leaf")),
+            (
+                "checks",
+                Value::Array(
+                    checks
+                        .iter()
+                        .map(|c| {
+                            object([
+                                ("atom", atom(&c.atom)),
+                                ("value", json!(c.value)),
+                                ("definition", expression(&c.definition)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("terminal", terminal(t)),
+            ("accepted", a.as_deref().map_or(Value::Null, accepted)),
+        ]),
     };
-    json!({"nodes":nodes_json(&r.nodes),"next":next})
+    object([("nodes", nodes_json(&r.nodes)), ("next", next)])
 }
 fn accepted(a: &Accepted) -> Value {
     let next = match &a.next {
@@ -34,13 +57,18 @@ fn accepted(a: &Accepted) -> Value {
             on,
             then,
             otherwise,
-        } => json!({"kind":"split","on":atom(on),"then":accepted(then),"else":accepted(otherwise)}),
+        } => object([
+            ("kind", json!("split")),
+            ("on", atom(on)),
+            ("then", accepted(then)),
+            ("else", accepted(otherwise)),
+        ]),
     };
-    json!({"nodes":nodes_json(&a.nodes),"next":next})
+    object([("nodes", nodes_json(&a.nodes)), ("next", next)])
 }
 impl Plan {
     pub fn to_json(&self) -> Value {
-        json!({"version":5,"state":"ready","semantics":"completion",
+        let mut j = json!({"version":5,"state":"ready","semantics":"completion",
             "verification":qualified(&self.verification.0),"hypothesis":self.hypothesis.as_ref().map(atom),
             "decisions":self.decisions.as_ref().map(|rs| rs.iter().map(|r| {
                 atom(&AtomKey { relation: r.clone(), arguments: vec![] })["relation"].clone()
@@ -50,8 +78,9 @@ impl Plan {
             "inputs":self.inputs.iter().map(atom).collect::<Vec<_>>(),"producedInputs":[],
             "outputs":self.outputs.iter().map(|(a,p)|json!({"atom":atom(a),"priority":p})).collect::<Vec<_>>(),
             "meaningScope":{"kind":"completion-live-cones","classificationAtoms":self.classification_scope,"outputUnionAtoms":self.output_scope,"outsideAnalysed":false},
-            "plan":region(&self.root),
             "size":{"computations":self.nodes().len(),"schedulingSplits":self.splits()}
-        })
+        });
+        j["plan"] = region(&self.root);
+        j
     }
 }

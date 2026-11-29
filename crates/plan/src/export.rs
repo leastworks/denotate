@@ -31,16 +31,22 @@ pub(crate) fn expression(e: &Expression) -> Value {
         Term::Constant(v)=>json!({"constant":v}),Term::Read(k)=>json!({"read":atom(k)}),Term::Not(i)=>json!({"not":i}),Term::And(xs)=>json!({"and":xs}),Term::Or(xs)=>json!({"or":xs}),Term::If {atom:k,when_true,when_false}=>json!({"if":atom(k),"then":when_true,"else":when_false})
     }).collect::<Vec<_>>()})
 }
+/// A JSON object from fields, moving each value in. `json!` would serialize an
+/// embedded `Value` again (`to_value`), which nested trees repeat at every
+/// ancestor.
+pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+}
 pub(crate) fn nodes_json(nodes: &BTreeMap<AtomKey, Node>) -> Value {
-    json!(nodes.values().map(|n| {
+    Value::Array(nodes.values().map(|n| {
         let operation=match &n.operation {
             Operation::Call {call,inactive}=>json!({"kind":"call","task":qualified(&call.task),"when":call.when.as_ref().map(atom),"arguments":call.arguments.iter().map(atom).collect::<Vec<_>>(),"results":call.results.iter().map(atom).collect::<Vec<_>>(),"inactive":inactive,"inactiveResults":false}),
             Operation::Compute {output,expression:e}=>json!({"kind":"compute","output":atom(output),"expression":expression(e)}),
             Operation::Fixpoint {outputs,rules}=>json!({"kind":"least-fixpoint","outputs":outputs.iter().map(atom).collect::<Vec<_>>(),"rules":rules.iter().map(|r|json!({"head":atom(&r.head),"body":r.body.iter().map(|(k,p)|json!({"atom":atom(k),"positive":p})).collect::<Vec<_>>(),"source":rule(&r.source)})).collect::<Vec<_>>()}),
-            Operation::Split {on,outputs,when_true,when_false}=>json!({"kind":"split","on":atom(on),"then":when_true.as_ref().map(|r|nodes_json(&r.nodes)),"else":when_false.as_ref().map(|r|nodes_json(&r.nodes)),"join":{"outputs":outputs.iter().map(atom).collect::<Vec<_>>()}}),
+            Operation::Split {on,outputs,when_true,when_false}=>object([("kind",json!("split")),("on",atom(on)),("then",when_true.as_ref().map_or(Value::Null,|r|nodes_json(&r.nodes))),("else",when_false.as_ref().map_or(Value::Null,|r|nodes_json(&r.nodes))),("join",json!({"outputs":outputs.iter().map(atom).collect::<Vec<_>>()}))]),
         };
-        json!({"id":atom(&n.id),"inputs":n.inputs.iter().map(atom).collect::<Vec<_>>(),"sources":n.sources.iter().map(rule).collect::<Vec<_>>(),"operation":operation})
-    }).collect::<Vec<_>>())
+        object([("id",atom(&n.id)),("inputs",Value::Array(n.inputs.iter().map(atom).collect())),("sources",Value::Array(n.sources.iter().map(rule).collect())),("operation",operation)])
+    }).collect())
 }
 #[derive(Default)]
 struct Size {

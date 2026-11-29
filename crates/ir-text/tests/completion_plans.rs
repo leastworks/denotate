@@ -1349,3 +1349,39 @@ fn a_cycle_below_another_through_a_reader_gets_its_local_split_once_that_cycle_s
         }
     }
 }
+
+#[test]
+fn an_accepted_split_exports_its_arms_in_place_including_an_unreachable_one() {
+    // H = x through a guarded cycle, so processing does not know x. Off accepted
+    // messages o and q form an even loop: processing splits on x, and no
+    // accepted message reaches its false arm.
+    let p = loaded(
+        "input x();input y();relation h();relation g();h():-x(),!g();g():-!x(),!h();\
+         relation o();relation q();o():-x(),y();q():-x(),!y();o():-!x(),!q();q():-!x(),!o();\
+         verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let plan = ready(build(&p, &["o"], &Options::default()));
+    let json = plan.to_json();
+    let leaf = &json["plan"]["next"];
+    assert_eq!(leaf["terminal"]["kind"], "classify");
+    let split = &leaf["accepted"]["next"];
+    assert_eq!(split["kind"], "split", "{json}");
+    assert_eq!(split["on"]["relation"]["named"]["name"], "x");
+    assert_eq!(split["then"]["next"]["kind"], "return");
+    assert_eq!(
+        split["then"]["nodes"][0]["id"]["relation"]["named"]["name"],
+        "o"
+    );
+    assert_eq!(split["else"]["next"]["kind"], "unreachable");
+    assert_eq!(split["else"]["nodes"], serde_json::json!([]));
+    for (world, accepts, outputs) in &semantic(&p, &["x", "y"], "o") {
+        let observed: BTreeMap<_, _> = world.iter().map(|(n, v)| (key(&p, n), *v)).collect();
+        let run = plan
+            .execute_permitted(&observed, Order::Semantic, 10_000)
+            .unwrap();
+        assert_eq!(matches!(run.outcome, Outcome::Accepted { .. }), *accepts);
+        if let Outcome::Accepted { outputs: actual } = run.outcome {
+            assert_eq!(*outputs, BTreeSet::from([actual[&key(&p, "o")]]));
+        }
+    }
+}
