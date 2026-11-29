@@ -1265,3 +1265,40 @@ fn a_constant_sequencing_computes_from_a_substituted_one_resimplifies_its_reader
         assert_eq!(outputs[&key(&p, "x")], i);
     }
 }
+
+#[test]
+fn a_reader_downstream_of_an_open_cycle_agrees_with_the_equations_on_every_input() {
+    let programs = [
+        // Either pin on g kills d's only read of the free helper u: d is raw
+        // in both arms while u's cycle stays open.
+        "input g();input raw();relation h();h();relation u();u():-u();\
+         relation d();d():-g(),raw();d():-!g(),raw();d():-g(),!g(),u();",
+        // Only the true arm needs u (= raw there); with g false u is free and
+        // d is raw.
+        "input g();input raw();relation h();h();relation u();u():-!g(),u();u():-g(),raw();\
+         relation d();d():-g(),!u();d():-!g(),raw();",
+    ];
+    for text in programs {
+        let p = loaded(&format!("{text}{V}"));
+        let expected = semantic(&p, &["g", "raw"], "d");
+        let plan = ready(build(&p, &["d"], &Options::default()));
+        for (world, accepts, outputs) in &expected {
+            let observed: BTreeMap<_, _> = world.iter().map(|(n, v)| (key(&p, n), *v)).collect();
+            for order in [Order::Semantic, Order::ReverseSemantic] {
+                let run = plan.execute_permitted(&observed, order, 10_000).unwrap();
+                assert_eq!(
+                    matches!(run.outcome, Outcome::Accepted { .. }),
+                    *accepts,
+                    "{text} at {world:?}"
+                );
+                if let Outcome::Accepted { outputs: actual } = run.outcome {
+                    assert_eq!(
+                        *outputs,
+                        BTreeSet::from([actual[&key(&p, "d")]]),
+                        "{text} at {world:?}"
+                    );
+                }
+            }
+        }
+    }
+}
