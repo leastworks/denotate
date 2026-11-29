@@ -304,9 +304,10 @@ descriptors, validated as for stable plans.
   quantifies over them, but they are not entry inputs. The plan reads a result only
   after a call publishes it on that path. This holds for expressions, split
   choices and local-split candidates, and for every declared result, including
-  those of tasks the requested outputs do not reach. A selected cardinality constraint can
-  settle a predicate over a pending result. Folding that predicate publishes
-  nothing. Only the call supplies a raw result to another call or a runtime read.
+  those of tasks the requested outputs do not reach. A selected cardinality
+  constraint can settle a predicate over a pending result. Folding that predicate
+  publishes nothing. Only the call supplies a raw result to another call or a
+  runtime read.
 - **Calls.** A call is emitted once its guard and arguments are computed, outside
   a local split's arms. Where the path settles the guard true, the call has no
   runtime guard. Where the guard is computed but undecided, the call tests it at
@@ -316,32 +317,35 @@ descriptors, validated as for stable plans.
   whose result is itself an output, H or a classification target waits for its
   guard to settle true, since a returned Boolean needs a value on every path
   that returns it. Where the guard can be false, that output is unresolved;
-  returning the guard and a gated value instead works. A call
-  publishes all its results together and runs at most once per path. If one
-  callback supplies another call's guard, the plan can test that guard only
-  on a path where the first callback published it. Guard
-  values settled on a path are runtime values: classification never substitutes
-  an H-implied constant into a call's dependencies, and processing runs only on
-  accepted messages.
+  returning the guard and a gated value instead works. A call publishes all its
+  results together and runs at most once per path. If one callback supplies
+  another call's guard, the plan can test that guard only on a path where the
+  first callback published it. Guard values settled on a path are runtime
+  values: classification never substitutes an H-implied constant into a call's
+  dependencies, and processing runs only on accepted messages.
 - **Readers.** In each alternative of a reader, a read of a result whose guard
   the path left open sits under an `If` on that guard. Alternatives are guarded
   separately, so independent guards add terms rather than multiply them. The
-  false branch is simplified with the guard false and must not read the result. A rule that still reads it there leaves the atom for
-  a split. Splits and local splits never test such a result. Paths still split
-  where no shared order exists, such as two calls that each need the other's
-  result on different arms.
+  false branch is simplified with the guard false and must not read the result.
+  A rule that still reads it there leaves the atom for a split. A read of a
+  result whose call the path has decided skipped leaves the atom unresolved:
+  the skipped call gives the plan no value to distinguish the observations.
+  Splits and local splits never test such a result. Paths still split where no
+  shared order exists, such as two calls that each need the other's result on
+  different arms.
 - **Pending and absent.** A pending result (call not yet resolved) differs from
   an absent one (call skipped). A reader runs only after every call it depends on
   has run or been skipped. An atom that only a skipped task could have written
   computes as absent.
-- **Mandatory arguments.** The plan does not check that a mandatory argument has a
-  source; it establishes only that the value exists before the call, so two
-  tasks that each need the other's result are unresolved. The DSL library states that as an obligation: a violation holds where
-  the task applies and the source is absent, and the relation must be empty. A
-  call made during classification also runs on messages that reject, so the
-  verification for the obligation omits the hypothesis. At runtime, a call
-  reading an unset argument fails with `AbsentArgument`. An optional port is
-  passed as a presence atom plus a value atom, so false is a present value.
+- **Mandatory arguments.** The plan does not check that a mandatory argument has
+  a source. The DSL library states that as an obligation: a violation holds
+  where the task applies and the source is absent, and the relation must be
+  empty. A call made during classification also runs on messages that reject,
+  so the verification for the obligation omits the hypothesis. The planner
+  establishes only that the value exists before the call, so two tasks that each
+  need the other's result are unresolved. At runtime, a call reading an unset
+  argument fails with `AbsentArgument`. An optional port is passed as a
+  presence atom plus a value atom, so false is a present value.
 - **Scope.** The driver also sequences each reached task's guard and arguments,
   transitively. A call made during classification can run on a message that
   will reject. The driver keeps H-dependent substitutions out of the rules
