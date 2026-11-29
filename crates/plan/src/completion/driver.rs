@@ -95,6 +95,15 @@ enum Choice {
     Split(A),
     None,
 }
+/// A strongly connected component of the stuck atoms (`Driver::stuck_components`).
+struct Component {
+    /// In key order.
+    members: Vec<A>,
+    /// Several members, or one reading itself.
+    cyclic: bool,
+    /// Positions of the other components its members read (all earlier).
+    deps: Vec<usize>,
+}
 /// The topological pass of one settle round: path-simplified rules, the
 /// number of unavailable body atoms per atom, and the readers of each atom.
 struct Queue {
@@ -741,26 +750,43 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             // feeds the ready queue, so its readers sequence before the next
             // component is tried; the closure is rebuilt once per round, not
             // once per split, and a large cycle is tried once, not per atom.
+            // Only leaf cycles are tried: a component downstream of an open
+            // cycle (directly or through acyclic readers) mostly needs that
+            // cycle's values in an arm, so it waits for them (a later round, or
+            // a global split) and stays open, neither tried nor refused.
             let mut progress = false;
-            for component in self.stuck_components(&stuck, &queue)? {
+            let components = self.stuck_components(&stuck, &queue)?;
+            // Whether each visited component still has an open member. Only
+            // components after it (none upstream of it) split later in the
+            // round, so this is final for the round.
+            let mut still_open = vec![false; components.len()];
+            for (n, component) in components.iter().enumerate() {
+                self.work
+                    .tick(component.deps.len() + 2 * component.members.len())?;
                 let open: Vec<A> = component
-                    .into_iter()
+                    .members
+                    .iter()
+                    .copied()
                     .filter(|a| !s.available.get(*a))
                     .collect();
+                // An open dependency is a cycle or reads one through stuck
+                // readers: a reader whose premises are all available was drained.
+                let leaf = component.cyclic && !component.deps.iter().any(|&d| still_open[d]);
                 // Members are marked tried only when the split emitted nothing:
-                // a component it partly settles is retried on its remainder.
-                if open.iter().all(|a| tried.contains(a)) {
-                    continue;
+                // a component it partly settles is retried on its remainder,
+                // relabeled by the next round (which the progress starts).
+                if leaf && !open.is_empty() && !open.iter().all(|a| tried.contains(a)) {
+                    let emitted = self.local_split(s, &open, out)?;
+                    if emitted.is_empty() {
+                        tried.extend(open);
+                    }
+                    progress |= !emitted.is_empty();
+                    for a in emitted {
+                        queue.release(a, &mut ready);
+                    }
+                    self.drain(s, &mut queue, &mut ready, out)?;
                 }
-                let emitted = self.local_split(s, &open, out)?;
-                if emitted.is_empty() {
-                    tried.extend(open);
-                }
-                progress |= !emitted.is_empty();
-                for a in emitted {
-                    queue.release(a, &mut ready);
-                }
-                self.drain(s, &mut queue, &mut ready, out)?;
+                still_open[n] = component.members.iter().any(|a| !s.available.get(*a));
             }
             // A value folded this round may kill rules the round's queue
             // simplified earlier: another round re-simplifies them (and may
@@ -776,7 +802,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     }
     /// The stuck atoms' strongly connected components over their unavailable
     /// body atoms, dependencies first, members in key order.
-    fn stuck_components(&mut self, stuck: &[A], q: &Queue) -> Result<Vec<Vec<A>>> {
+    fn stuck_components(&mut self, stuck: &[A], q: &Queue) -> Result<Vec<Component>> {
         let index: BTreeMap<A, usize> = stuck.iter().enumerate().map(|(i, a)| (*a, i)).collect();
         let mut edges = vec![vec![]; stuck.len()];
         for (i, a) in stuck.iter().enumerate() {
@@ -787,15 +813,35 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         }
         let component = components(&edges);
         // Kosaraju numbers components readers first: dependencies have the
-        // highest numbers.
-        let mut groups: BTreeMap<std::cmp::Reverse<usize>, Vec<A>> = BTreeMap::new();
+        // highest numbers, so the last number comes first.
+        let count = component.iter().max().map_or(0, |m| m + 1);
+        let position = |i: usize| count - 1 - component[i];
+        let mut out: Vec<Component> = (0..count)
+            .map(|_| Component {
+                members: vec![],
+                cyclic: false,
+                deps: vec![],
+            })
+            .collect();
         for (i, a) in stuck.iter().enumerate() {
-            groups
-                .entry(std::cmp::Reverse(component[i]))
-                .or_default()
-                .push(*a);
+            let c = &mut out[position(i)];
+            c.members.push(*a);
+            self.work.tick(edges[i].len() + 1)?;
+            for &w in &edges[i] {
+                if position(w) == position(i) {
+                    // A member reading a member (or itself) is on a cycle.
+                    c.cyclic = true;
+                } else {
+                    c.deps.push(position(w));
+                }
+            }
         }
-        Ok(groups.into_values().collect())
+        for c in &mut out {
+            c.cyclic |= c.members.len() > 1;
+            c.deps.sort_unstable();
+            c.deps.dedup();
+        }
+        Ok(out)
     }
     /// Emit every ready atom whose rules give an expression, releasing its
     /// readers.
@@ -1503,24 +1549,15 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             q.rules.insert(a, self.simplified(a, s)?);
         }
         let components = self.stuck_components(stuck, &q)?;
-        let member: BTreeMap<A, usize> = components
-            .iter()
-            .enumerate()
-            .flat_map(|(n, c)| c.iter().map(move |a| (*a, n)))
-            .collect();
         let whole = self.walk(s, stuck)?;
         let mut cuttable: Option<Vec<A>> = None;
         let mut uncut: Option<Vec<A>> = None;
-        for (n, comp) in components.iter().enumerate() {
-            let bottom = comp.iter().all(|a| {
-                q.rules[a]
-                    .iter()
-                    .flat_map(|r| r.body.iter())
-                    .all(|(b, _)| member.get(b).is_none_or(|m| *m == n))
-            });
-            if !bottom {
-                continue;
-            }
+        // Bottom components only: they read no other stuck component.
+        for comp in components
+            .iter()
+            .filter(|c| c.deps.is_empty())
+            .map(|c| &c.members)
+        {
             let mut cutting = vec![];
             if depth_left {
                 let own = self.walk(s, comp)?.candidates;

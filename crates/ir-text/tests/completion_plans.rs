@@ -1302,3 +1302,50 @@ fn a_reader_downstream_of_an_open_cycle_agrees_with_the_equations_on_every_input
         }
     }
 }
+
+#[test]
+fn a_cycle_below_another_through_a_reader_gets_its_local_split_once_that_cycle_settles() {
+    // {p, q} reads the cycle above it only through the acyclic reader r. It
+    // waits while that cycle is open, then gets its own local split on e: after
+    // the cycle's split succeeds outright, and after a partial success whose
+    // remainder {z, w} needs a second local split.
+    let programs = [
+        (
+            "input c();input e();relation h();h();\
+             relation x();relation y();x():-c(),!y();y():-!c(),!x();relation r();r():-x();",
+            &["c", "e"][..],
+        ),
+        (
+            "input c();input d();input e();relation h();h();\
+             relation x();relation y();relation z();relation w();\
+             x():-c(),!y();x():-c(),!c(),z();y():-!c(),!x();\
+             z():-d(),!w(),x();w():-!d(),!z(),x();relation r();r():-z();",
+            &["c", "d", "e"][..],
+        ),
+    ];
+    for (upstream, inputs) in programs {
+        let text =
+            format!("{upstream}relation p();relation q();p():-e(),!q(),r();q():-!e(),!p();{V}");
+        let p = loaded(&text);
+        let plan = ready(build(&p, &["p"], &Options::default()));
+        assert_eq!(plan.splits(), 0, "{text}: {plan:?}");
+        for (world, accepts, outputs) in &semantic(&p, inputs, "p") {
+            let observed: BTreeMap<_, _> = world.iter().map(|(n, v)| (key(&p, n), *v)).collect();
+            for order in [Order::Semantic, Order::ReverseSemantic] {
+                let run = plan.execute_permitted(&observed, order, 10_000).unwrap();
+                assert_eq!(
+                    matches!(run.outcome, Outcome::Accepted { .. }),
+                    *accepts,
+                    "{text} at {world:?}"
+                );
+                if let Outcome::Accepted { outputs: actual } = run.outcome {
+                    assert_eq!(
+                        *outputs,
+                        BTreeSet::from([actual[&key(&p, "p")]]),
+                        "{text} at {world:?}"
+                    );
+                }
+            }
+        }
+    }
+}

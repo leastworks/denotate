@@ -269,6 +269,11 @@ returns the unique requested values.
   must cut stuck rules or let stuck atoms sequence in an arm. A pin propagates W's
   input groups. A guarded cycle that one pin settles in both arms is computed in
   place as a conditional expression (a local split), one per stuck component.
+  Only leaf cycles are tried: a component that reads an open cycle, directly or
+  through acyclic readers, stays open until that cycle settles (then a later round
+  tries it) or a plan split decides it. Its local splits would mostly need the
+  upstream values in an arm. Each round rebuilds the components, so the remainder
+  of a partly settled cycle is relabeled.
 - **Ambiguity.** The checker is asked for two interpretations (with H) on the
   path's input region that differ on the decisions (classification) or the outputs
   (processing): as a probe with deterministic SAT caps (`probe_conflicts`,
