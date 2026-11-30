@@ -71,12 +71,12 @@ impl IExpr {
 }
 /// An emitted computation: its expression and the rules it cites, or the call
 /// of a task (keyed by its smallest result) with its runtime guard, if the path
-/// has not decided it.
+/// has not decided it, and the representatives of the writers it waits for.
 #[derive(Debug, Clone)]
 struct Emitted {
     expression: IExpr,
     sources: Vec<usize>,
-    call: Option<(usize, Option<A>)>,
+    call: Option<(usize, Option<A>, Vec<A>)>,
 }
 /// A task descriptor as the planner hands it over, in key terms.
 pub(super) struct TaskIn {
@@ -85,6 +85,8 @@ pub(super) struct TaskIn {
     pub arguments: Vec<AtomKey>,
     pub results: Vec<AtomKey>,
     pub sources: Vec<RuleKey>,
+    /// Indices in the reached task list of writers this call waits for.
+    pub waits: Vec<usize>,
 }
 /// A task in driver terms. Its results are inputs of the relational model that
 /// become available only through its call.
@@ -94,6 +96,8 @@ struct DTask {
     arguments: Vec<A>,
     results: Vec<A>,
     sources: Vec<usize>,
+    /// Writers (task indices) whose resolution this call waits for.
+    waits: Vec<usize>,
 }
 type Out = BTreeMap<A, Emitted>;
 /// One alternative of an expression (`Driver::conjunction`).
@@ -163,6 +167,9 @@ pub(super) struct State {
     /// derived pins, so their values must not rest on substituted constants).
     fixed: Vec<Option<bool>>,
     available: Bits,
+    /// Tasks whose call this path emitted (by task index): the only evidence
+    /// that a writer ran. Values known from W, H, pins or folding are not.
+    called: Bits,
     /// Classification constants substituted on this path. At the leaf, exactly
     /// this set is either shown implied or checked at runtime; their bodies are
     /// sequenced so the checks can be evaluated.
@@ -329,6 +336,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     when: t.when.as_ref().map(|k| of_key[k]),
                     arguments: t.arguments.iter().map(|k| of_key[k]).collect(),
                     results: t.results.iter().map(|k| of_key[k]).collect(),
+                    waits: t.waits.clone(),
                     sources: t
                         .sources
                         .iter()
@@ -449,6 +457,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             known: vec![None; n],
             fixed: vec![None; n],
             available,
+            called: Bits::new(self.tasks.len()),
             substituted: BTreeMap::new(),
             pure: Bits::new(n),
             depth: 0,
@@ -605,12 +614,13 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     /// and its results stay unset.
     fn call_rule(&mut self, t: usize, s: &State) -> Result<Vec<IRule>> {
         let task = &self.tasks[t];
-        self.work.tick(task.arguments.len() + 1)?;
+        self.work
+            .tick(task.arguments.len() + task.waits.len() + 1)?;
         let guard = task.when.map(|w| (w, Self::settled(s, w)));
         if guard.is_some_and(|(_, v)| v == Some(false)) {
             return Ok(vec![]);
         }
-        let body = guard
+        let mut body: Vec<(A, bool)> = guard
             .filter(|(_, v)| v.is_none())
             .map(|(w, _)| (w, true))
             .into_iter()
@@ -621,6 +631,17 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     .map(|b| (*b, true)),
             )
             .collect();
+        // A call the path runs for certain needs its writers resolved: their
+        // representatives join the dependencies (and so the demand). Under an
+        // open guard the call may be skipped, so its waits create no demand
+        // and only order it after writers needed anyway (`settle`).
+        if guard.is_none_or(|(_, v)| v == Some(true)) {
+            for &w in &task.waits {
+                if !self.resolved(s, w) {
+                    body.push((self.representative(w), true));
+                }
+            }
+        }
         // Not a rule of the program: no source is ever cited for it.
         Ok(vec![IRule {
             body,
@@ -647,6 +668,26 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 .arguments
                 .iter()
                 .all(|b| s.available.get(*b) && !self.skipped(s, *b))
+            && task.waits.iter().all(|&w| self.resolved(s, w))
+    }
+    /// Whether writer `w` has resolved on this path: its call was emitted here
+    /// or in an ancestor region (it then returns or tests its guard false
+    /// before any node that waits for it), or the path settled its guard
+    /// false (skipped on every message of the path).
+    fn resolved(&self, s: &State, w: usize) -> bool {
+        s.called.get(w)
+            || self.tasks[w]
+                .when
+                .is_some_and(|g| Self::settled(s, g) == Some(false))
+    }
+    /// The node a call is keyed by: its smallest result. Every result is
+    /// owned by the task and resolves with the whole bundle.
+    fn representative(&self, t: usize) -> A {
+        *self.tasks[t]
+            .results
+            .iter()
+            .min()
+            .expect("a task has results")
     }
     /// A task result whose call this path decided skipped (its guard settled
     /// false): unset however the call was scheduled. A call never takes it as
@@ -680,17 +721,26 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         room(self.nodes, self.options.max_nodes, "nodes")?;
         self.nodes += 1;
         let results = self.tasks[t].results.clone();
-        self.work.tick(results.len())?;
+        self.work.tick(results.len() + self.tasks[t].waits.len())?;
         let first = *results.iter().min().expect("a task has results");
         let when = self.tasks[t]
             .when
             .filter(|w| Self::settled(s, *w) != Some(true));
+        // Writers called on this path are prerequisites of the call node; one
+        // the path skipped has no node to wait for.
+        let waits: Vec<A> = self.tasks[t]
+            .waits
+            .iter()
+            .filter(|w| s.called.get(**w))
+            .map(|w| self.representative(*w))
+            .collect();
+        s.called.set(t);
         out.insert(
             first,
             Emitted {
                 expression: IExpr::constant(true),
                 sources: self.tasks[t].sources.clone(),
-                call: Some((t, when)),
+                call: Some((t, when, waits)),
             },
         );
         for &r in &results {
@@ -931,7 +981,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             .map(|(a, e)| {
                 let k = self.key(*a);
                 let sources = e.sources.iter().map(|r| self.sources[*r].clone()).collect();
-                if let Some((t, when)) = e.call {
+                if let Some((t, when, waits)) = &e.call {
+                    let (t, when) = (*t, *when);
                     // A runtime guard only where the path left it open.
                     let task = &self.tasks[t];
                     let call = crate::Call {
@@ -940,9 +991,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                         arguments: task.arguments.iter().map(|b| self.key(*b)).collect(),
                         results: task.results.iter().map(|r| self.key(*r)).collect(),
                     };
+                    let mut inputs = call.dependencies(false);
+                    inputs.extend(waits.iter().map(|w| self.key(*w)));
                     let node = Node {
                         id: k.clone(),
-                        inputs: call.dependencies(false),
+                        inputs,
                         sources,
                         operation: Operation::Call {
                             call,
@@ -1188,11 +1241,25 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             let mut readers: BTreeMap<A, Vec<A>> = BTreeMap::new();
             for &a in &needed {
                 let rs = self.simplified(a, s)?;
-                let deps: BTreeSet<A> = rs
+                let mut deps: BTreeSet<A> = rs
                     .iter()
                     .flat_map(|r| r.body.iter().map(|(b, _)| *b))
                     .filter(|b| !s.available.get(*b))
                     .collect();
+                // A call under an open guard waits for the writers something
+                // else needs (whose call the plan emits anyway); a writer only
+                // it would demand stays unresolved, and the path splits on the
+                // guard instead of calling the writer for a skipped reader.
+                if let Some(t) = self.produced[a].filter(|_| self.open_guard(s, a).is_some()) {
+                    for &w in &self.tasks[t].waits {
+                        self.work.tick(1)?;
+                        if !self.resolved(s, w)
+                            && self.tasks[w].results.iter().any(|r| needed.contains(r))
+                        {
+                            deps.insert(self.representative(w));
+                        }
+                    }
+                }
                 for d in &deps {
                     readers.entry(*d).or_default().push(a);
                 }

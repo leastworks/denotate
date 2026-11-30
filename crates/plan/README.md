@@ -362,6 +362,24 @@ descriptors, validated as for stable plans.
   argument (its writer's guard was open and false) fails with
   `AbsentArgument`. An optional port is passed as a
   presence atom plus a value atom, so false is a present value.
+- **Workspace waits.** `build_with_tasks_and_waits` also takes `(reader,
+  writer)` pairs of task keys from the lowerer: the reader's call reads a whole
+  workspace element the writer can write, so it runs only after the writer has
+  resolved on its path. A writer resolves when its call returns (an emission of
+  nothing included), its runtime guard tests false, or the path settles its
+  guard false. A value known from W, H, a pin or folding is never evidence that
+  the writer ran. Writers impose no order among themselves. A reached reader
+  reaches its writers, also when no value of theirs is needed, under the same
+  classification safeguards. A reader the path runs for certain demands its
+  writers. Under an open guard it can share a schedule with writers already
+  needed elsewhere. Otherwise the path splits so a wait by itself creates
+  demand only where its reader runs. Two active readers waiting for each other
+  are unresolved. In the plan, the wait is a prerequisite of the reader's call node:
+  the writer's smallest result joins `Node::inputs`, not `Call::arguments`. The
+  interpreter releases the node when that result is published or recorded
+  absent. Exporters and code generators must honor node inputs that are not
+  arguments. Which reads need a wait is the lowering's decision; a decision
+  that reads one membership needs none.
 - **Scope.** The driver also sequences each reached task's guard and arguments,
   transitively. A call made during classification can run on a message that
   will reject. For tasks reached from C(H), the driver keeps H-dependent

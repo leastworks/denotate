@@ -267,7 +267,23 @@ impl<'a> Planner<'a> {
         tasks: &[crate::Task],
         options: &Options,
     ) -> Result<Build> {
-        match self.build_inner(outputs, tasks, options) {
+        self.build_with_tasks_and_waits(outputs, tasks, &[], options)
+    }
+    /// As `build_with_tasks`, with lowerer-supplied waits: each `(reader,
+    /// writer)` pair (task keys) says the reader's call reads a workspace
+    /// element the writer can write, so it runs only after the writer has
+    /// resolved on its path (returned, guard tested false, or skipped by the
+    /// path). Writers impose no order among themselves. A reached reader
+    /// reaches its writers. The wait is a prerequisite of the reader's call
+    /// node (`Node::inputs`, the writer's smallest result), not an argument.
+    pub fn build_with_tasks_and_waits(
+        &self,
+        outputs: &[Output],
+        tasks: &[crate::Task],
+        waits: &[(denotate_ir::QualifiedKey, denotate_ir::QualifiedKey)],
+        options: &Options,
+    ) -> Result<Build> {
+        match self.build_inner(outputs, tasks, waits, options) {
             Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
                 Ok(Build::Inconclusive(e))
             }
@@ -278,6 +294,7 @@ impl<'a> Planner<'a> {
         &self,
         outputs: &[Output],
         task_declarations: &[crate::Task],
+        wait_pairs: &[(denotate_ir::QualifiedKey, denotate_ir::QualifiedKey)],
         options: &Options,
     ) -> Result<Build> {
         if outputs.is_empty() {
@@ -322,6 +339,23 @@ impl<'a> Planner<'a> {
         };
         let tasks =
             crate::task::Tasks::prepare(self.corpus, self.keys, task_declarations, &mut work)?;
+        // The writers each reader waits for, by declaration index; deduplicated.
+        let index_of: BTreeMap<&denotate_ir::QualifiedKey, usize> = task_declarations
+            .iter()
+            .enumerate()
+            .map(|(n, t)| (&t.key, n))
+            .collect();
+        let mut waits = BTreeMap::<usize, BTreeSet<usize>>::new();
+        for (reader, writer) in wait_pairs {
+            work.tick(1)?;
+            let (Some(&r), Some(&w)) = (index_of.get(reader), index_of.get(writer)) else {
+                return Err(CheckError::InvalidRequest("a wait names an unknown task"));
+            };
+            if r == w {
+                return Err(CheckError::InvalidRequest("a task cannot wait for itself"));
+            }
+            waits.entry(r).or_default().insert(w);
+        }
         let opts = q::CheckOptions {
             max_worlds: options.meaning.max_worlds,
             ..Default::default()
@@ -385,6 +419,8 @@ impl<'a> Planner<'a> {
         let mut sequenced = classification_scope.clone();
         let mut call_dependencies = BTreeSet::new();
         let mut reached = vec![];
+        let mut reached_index = vec![None; task_declarations.len()];
+        let mut pending_writers = BTreeSet::new();
         for classification in [true, false] {
             if !classification {
                 sequenced.extend(output_scope.iter().cloned());
@@ -393,13 +429,30 @@ impl<'a> Planner<'a> {
                 let mut more = vec![];
                 for (n, t) in task_declarations.iter().enumerate() {
                     work.tick(1)?;
-                    if !reached.contains(&n) && t.results.iter().any(|a| sequenced.contains(a)) {
-                        reached.push(n);
-                        more.extend(t.when.iter().chain(&t.arguments).cloned());
+                    if reached_index[n].is_some()
+                        || !(pending_writers.remove(&n)
+                            || t.results.iter().any(|a| sequenced.contains(a)))
+                    {
+                        continue;
+                    }
+                    reached_index[n] = Some(reached.len());
+                    reached.push(n);
+                    more.extend(t.when.iter().chain(&t.arguments).cloned());
+                    if let Some(writers) = waits.get(&n) {
+                        work.tick(writers.len())?;
+                        pending_writers.extend(
+                            writers
+                                .iter()
+                                .copied()
+                                .filter(|&w| reached_index[w].is_none()),
+                        );
                     }
                 }
                 if more.is_empty() {
-                    break;
+                    if pending_writers.is_empty() {
+                        break;
+                    }
+                    continue;
                 }
                 let dependencies = g.dependency_cone(more.iter().cloned(), &self.limits)?.facts;
                 for atom in more.into_iter().chain(dependencies) {
@@ -533,6 +586,14 @@ impl<'a> Planner<'a> {
                             .map(key)
                             .collect::<std::result::Result<_, _>>()?,
                         sources: t.sources.iter().cloned().collect(),
+                        waits: waits
+                            .get(&n)
+                            .into_iter()
+                            .flatten()
+                            .map(|&w| {
+                                reached_index[w].expect("a reached reader reaches its writers")
+                            })
+                            .collect(),
                     })
                 })
                 .collect::<Result<_>>()?,
