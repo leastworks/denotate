@@ -340,6 +340,17 @@ descriptors, validated as for stable plans.
   an absent one (call skipped). A reader runs only after every call it depends on
   has run or been skipped. An atom that only a skipped task could have written
   computes as absent.
+- **Repeated-element arguments.** For a task consuming a whole finite set,
+  pass the element's presence atom and one membership atom for every value in
+  the element's resolved candidate set, across all its sources. The presence
+  atom also distinguishes an empty set from an absent element in languages
+  that support both. A task consuming a single membership test can take that atom
+  alone. The callback can identify each argument by its semantic key.
+  These arguments convey the modeled value. If another rule already guarantees
+  a member, the reader can receive the complete set while a writer that can
+  only add that member is still pending. A runtime that requires every writer
+  to finish or be skipped before a workspace read needs that ordering
+  dependency represented separately.
 - **Mandatory arguments.** The plan does not check that a mandatory argument has
   a source. The DSL library states that as an obligation: a violation holds
   where the task applies and the source is absent, and the relation must be
