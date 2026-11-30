@@ -327,6 +327,9 @@ descriptors, validated as for stable plans.
   the path left open sits under an `If` on that guard. Alternatives are guarded
   separately, so independent guards add terms rather than multiply them. The
   false branch is simplified with the guard false and must not read the result.
+  A premise that requires the guard (each of its live rules has the guard, or
+  such a premise, as a positive premise) is false there too, so a rule can gate
+  a read without naming the guard.
   A rule that still reads it there leaves the atom for a split. A read of a
   result whose call the path has decided skipped leaves the atom unresolved:
   the skipped call gives the plan no value to distinguish the observations.
@@ -351,7 +354,15 @@ descriptors, validated as for stable plans.
 - **Scope.** The driver also sequences each reached task's guard and arguments,
   transitively. A call made during classification can run on a message that
   will reject. For tasks reached from C(H), the driver keeps H-dependent
-  substitutions out of the rules computing their guards and arguments. A task
+  substitutions out of what such a call can still read on the path: the guard
+  and arguments of each task whose guard may hold there, through rules the
+  path's pins leave live. Where no rule can make the guard hold, the call is
+  skipped on every message of the path and reads nothing. A constant is still
+  substituted when it is the actual value on every message of the path: the
+  checker proves it without H in every interpretation of C(H), and proves that
+  every permitted message of the path has such an interpretation (no
+  classification no-meaning there). A message with none can still reach a
+  call before it rejects, and a forcing answer says nothing about it. A task
   reached only from the outputs runs after acceptance, where H holds, so its
   guard may rest on an H-decided cycle. The checker's live cones are unchanged.
 - **Unresolved.** A guard that needs its own task's pending result is reported as

@@ -1676,3 +1676,141 @@ fn a_processing_call_guarded_by_an_h_decided_cycle_does_not_block_classification
         assert_eq!(run.invoked("t"), accepted);
     }
 }
+
+#[test]
+fn a_classification_call_skipped_on_a_path_leaves_its_guard_cone_to_h() {
+    // `s` supports itself; H decides it. The call's guard `g` reads `s`, so
+    // classification keeps H-implied constants out of `s` while the call may
+    // run. Where `x` is false, `g` cannot hold: the call is skipped on every
+    // message of the path and `s` may be substituted under H. Where `x` holds,
+    // `g` rests on `s` alone, which only H decides: a call there would be
+    // speculative, so that path stays unresolved.
+    let p = loaded(
+        "input x();input r();relation s();s():-s();\
+         relation g();g():-x(),s();\
+         relation h();h():-s(),!x();h():-s(),x(),r();\
+         verification v{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    // The call also passes `s` as its argument: arguments count only where
+    // the guard may hold.
+    let result = build(&p, &["h"], &[task(&p, "t", "g", &["s"], &["r"])]);
+    let Build::Problem(problem) = &result else {
+        panic!("{result:?}")
+    };
+    let problems = match problem.as_ref() {
+        Problem::Paths { problems, .. } => problems.iter().collect(),
+        other => vec![other],
+    };
+    let x = key(&p, "x");
+    for problem in problems {
+        let Problem::Unresolved { path, .. } = problem else {
+            panic!("{problem:?}")
+        };
+        assert!(path.contains(&(x.clone(), true)), "{problem:?}");
+    }
+}
+
+#[test]
+fn a_guard_forced_in_every_interpretation_is_substituted_for_a_classification_call() {
+    // `c` holds in the only interpretation (`c` false would make `e`, hence
+    // `c`, true), with or without H, but no rule computes it in order. A
+    // constant forced without H is the actual value on rejecting messages
+    // too, so the call may test it. (H reads `c`, so both questions ask about
+    // it.)
+    let p = loaded(
+        "input r();relation c();c():-d();c():-e();relation d();d():-c();\
+         relation e();e():-!c();relation h();h():-c(),r();\
+         verification v{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let plan = ready(build(&p, &["h"], &[task(&p, "t", "c", &[], &["r"])]));
+    for r in [false, true] {
+        for order in [Order::Semantic, Order::ReverseSemantic] {
+            let run = plan
+                .execute_with_tasks(&BTreeMap::new(), order, 1000, &mut |_| {
+                    Ok(BTreeMap::from([(key(&p, "r"), r)]))
+                })
+                .unwrap();
+            assert_eq!(run.tasks.len(), 1);
+            assert!(run.tasks[0].invoked);
+            assert_eq!(matches!(run.outcome, Outcome::Accepted { .. }), r);
+        }
+    }
+}
+
+#[test]
+fn a_read_behind_a_premise_that_requires_the_guard_shares_the_continuation() {
+    // `via` holds only where the guard `on` does, so `seen` reads `r` only
+    // where the call ran, though its rule does not name the guard.
+    let p = loaded(
+        "input a();input r();relation on();on():-a();relation via();via():-on();\
+         relation seen();seen():-via(),r();\
+         verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+    );
+    let plan = ready(build(&p, &["seen"], &[task(&p, "t", "on", &[], &["r"])]));
+    assert_eq!(plan.splits(), 0, "{}", outline(&plan));
+    let control = Control {
+        p: &p,
+        entry: &["a"],
+        results: &["r"],
+        outputs: &["seen"],
+        hypothesis: None,
+        permitted: &|_| true,
+    };
+    for value in [false, true] {
+        agree(&control, &plan, &|_| {
+            Ok(BTreeMap::from([(key(&p, "r"), value)]))
+        });
+    }
+}
+
+// The guard's equations give d = !x and g = x on every message. When x is
+// false, a separate equation in the classification cone has no interpretation.
+// Every existing classification interpretation therefore has g true, although
+// the call's actual guard or argument on the rejecting message is false.
+const PARTIAL_CLASSIFICATION: &str = "\
+    input x();input r();relation g();relation d();\
+    g():-!d();d():-!x();d():-g(),!x();\
+    relation odd();odd():-!odd(),!x();relation h();h():-g(),r(),!odd();\
+    verification v{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}";
+
+#[test]
+fn a_partial_classification_never_enables_a_false_task_guard() {
+    let p = loaded(PARTIAL_CLASSIFICATION);
+    let plan = ready(build(&p, &["h"], &[task(&p, "t", "g", &[], &["r"])]));
+    for x in [false, true] {
+        let entry = BTreeMap::from([(key(&p, "x"), x)]);
+        for order in [Order::Semantic, Order::ReverseSemantic] {
+            let mut calls = 0;
+            let run = plan
+                .execute_with_tasks(&entry, order, 1000, &mut |_| {
+                    calls += 1;
+                    Ok(BTreeMap::from([(key(&p, "r"), true)]))
+                })
+                .unwrap();
+            assert_eq!(matches!(run.outcome, Outcome::Accepted { .. }), x);
+            assert_eq!(calls, usize::from(x), "guard g equals input x");
+        }
+    }
+}
+
+#[test]
+fn a_partial_classification_preserves_the_actual_task_argument() {
+    let p = loaded(PARTIAL_CLASSIFICATION);
+    let t = Task {
+        when: None,
+        ..task(&p, "t", "g", &["g"], &["r"])
+    };
+    let plan = ready(build(&p, &["h"], &[t]));
+    for x in [false, true] {
+        let entry = BTreeMap::from([(key(&p, "x"), x)]);
+        for order in [Order::Semantic, Order::ReverseSemantic] {
+            let run = plan
+                .execute_with_tasks(&entry, order, 1000, &mut |invocation| {
+                    assert_eq!(invocation.arguments, vec![(key(&p, "g"), x)]);
+                    Ok(BTreeMap::from([(key(&p, "r"), true)]))
+                })
+                .unwrap();
+            assert_eq!(matches!(run.outcome, Outcome::Accepted { .. }), x);
+        }
+    }
+}

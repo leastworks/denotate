@@ -27,6 +27,40 @@ fn atom(p: &LoadedProgram, name: &str) -> GroundAtom {
 }
 const V: &str =
     "verification v{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}";
+
+#[test]
+fn classification_totality_covers_every_message_extending_the_input_pins() {
+    let p = loaded(&format!(
+        "input raw(); relation guard(); guard():-raw(); \
+         relation odd(); odd():-!raw(),!odd(); relation h(); h():-guard(),!odd(); {V}"
+    ));
+    let e = engine(&p, Default::default());
+    let options = CheckOptions::default();
+    let raw = atom(&p, "raw");
+    let guard = atom(&p, "guard");
+    let pin = |a, v| RuntimePath::from([(a, v)]);
+    // The raw pin selects the half of the input space with a model.
+    assert!(matches!(
+        e.planning_classification_total(&pin(raw, true), &options)
+            .unwrap(),
+        Search::None
+    ));
+    // A derived decision cannot filter out the message that has no model.
+    let path = pin(guard, true);
+    assert!(matches!(
+        e.planning_classification_total(&path, &options).unwrap(),
+        Search::Exists(_)
+    ));
+    let bounded = CheckOptions {
+        max_worlds: 0,
+        ..options
+    };
+    assert!(matches!(
+        e.planning_classification_total(&path, &bounded).unwrap(),
+        Search::Inconclusive(_)
+    ));
+}
+
 #[test]
 fn hypothesis_constant_does_not_erase_runtime_rejection() {
     let p = loaded(&format!("input raw();relation h();h():-raw();{V}"));

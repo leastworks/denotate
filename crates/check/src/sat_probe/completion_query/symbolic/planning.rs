@@ -619,6 +619,34 @@ impl Engine {
             Ok(s.solve(&[encoded.gate], &pins)?.then_some(()))
         })
     }
+    /// Whether every certified W observation extending `path` has an
+    /// interpretation of the classification equations without H: `None` proves
+    /// it (no classification no-meaning on the path), `Exists` gives a world
+    /// that has none. With it, a value forced over the interpretations of C(H)
+    /// without H holds on every such observation, rejecting ones included; a
+    /// forcing answer alone covers only observations that have one. Only the
+    /// path's input pins are used: the answer covers every observation
+    /// extending them, a superset of the path when it pins derived atoms.
+    /// Requires H. One cumulative SAT allowance for this pass.
+    pub fn planning_classification_total(
+        &self,
+        path: &RuntimePath,
+        options: &CheckOptions,
+    ) -> Result<Search<Observation>> {
+        let scoped = self.scoped();
+        let this = &*scoped;
+        if this.classification.is_none() {
+            return Err(CheckError::InvalidRequest(
+                "classification totality requires a hypothesis",
+            ));
+        }
+        let inputs: RuntimePath = path
+            .iter()
+            .filter(|(a, _)| this.input_relations.contains(&a.relation))
+            .map(|(a, v)| (a.clone(), *v))
+            .collect();
+        this.symbolic_no_meaning_in(&inputs, true, true, options, 1)
+    }
     /// `planning_path_step` without forcing: whether the scope has an
     /// interpretation on `path` at all (one solve). `Forced` carries no
     /// constants.

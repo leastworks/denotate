@@ -232,8 +232,11 @@ pub(super) struct Driver<'e, 'o, 'w> {
     readers: Vec<Vec<A>>,
     tasks: Vec<DTask>,
     /// A pre-acceptance call observes real arguments, including on messages
-    /// that reject. Keep H-only substitutions out of their entire derivations.
+    /// that reject. Keep H-only substitutions out of their entire derivations
+    /// (as far as a path can still reach them: `live_call_dependencies`).
     call_dependencies: Bits,
+    /// The same atoms, in index order.
+    call_cone: Vec<A>,
     /// The task producing each atom, if any.
     produced: Vec<Option<usize>>,
     /// Every declared task result, including those of tasks outside the
@@ -411,6 +414,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 .collect(),
             tasks,
             call_dependencies: bits(&i.call_dependencies),
+            call_cone: i.call_dependencies.iter().map(|k| of_key[k]).collect(),
             produced,
             owned,
             returned,
@@ -725,6 +729,36 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         }
         Ok(())
     }
+    /// Whether `a` can hold only where `g` does: every rule of `a` live on the
+    /// path has `g`, or a premise that requires it, as a positive premise
+    /// (`depth` bounds the search; a cycle is not followed). Under completion
+    /// `a` is the disjunction of its live bodies, so with `g` false it is false.
+    fn requires(&mut self, s: &State, a: A, g: A, depth: usize) -> Result<bool> {
+        if a == g {
+            return Ok(true);
+        }
+        if depth == 0 || self.input[a] {
+            return Ok(false);
+        }
+        let rules = self.simplified(a, s)?;
+        if rules.is_empty() {
+            return Ok(false);
+        }
+        for r in rules {
+            let mut found = false;
+            for &(b, p) in &r.body {
+                self.work.tick(1)?;
+                if p && b != a && self.requires(s, b, g, depth - 1)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     /// An expression over available values: true if a live rule is
     /// unconditional; none if any live rule reads an unavailable atom. In each
     /// alternative, a read of a task result whose guard the path has not
@@ -773,13 +807,33 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     ) -> Result<Option<Conjunction>> {
         self.work.tick(body.len() + 1)?;
         // A false conjunct kills the whole alternative, even when an earlier
-        // literal would read an unset result on this arm.
+        // literal would read an unset result on this arm: a literal on an
+        // assumed guard, or a premise that requires a guard assumed false.
         if body
             .iter()
             .any(|(b, p)| assumed.iter().any(|(g, v)| b == g && p != v))
         {
             return Ok(Some(Conjunction::Constant(false)));
         }
+        let mut body = body.to_vec();
+        for (g, v) in assumed.clone() {
+            if v {
+                continue;
+            }
+            let mut kept = vec![];
+            for (b, p) in body {
+                if b != g && self.requires(s, b, g, 8)? {
+                    if p {
+                        return Ok(Some(Conjunction::Constant(false)));
+                    }
+                    // `!b` holds where the guard is false.
+                    continue;
+                }
+                kept.push((b, p));
+            }
+            body = kept;
+        }
+        let body = &body[..];
         let mut rest = vec![];
         let mut open = None;
         for &(b, p) in body {
@@ -949,19 +1003,18 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     /// Substitute every proved constant not yet computed on this path, before
     /// sequencing: no atom of the substituted set is then computed from its
     /// rules, so `planning_discharged` is asked about exactly what the plan uses.
+    /// `call_unsafe` excludes constants that a call can read before acceptance.
     fn substitute(
         &mut self,
         s: &mut State,
         constants: &BTreeMap<A, bool>,
         mut processing: Option<&mut BTreeMap<A, bool>>,
+        excluded: &Bits,
         out: &mut Out,
     ) -> Result<()> {
         for (&a, &v) in constants {
             // A task result is published only by its call.
-            if s.available.get(a)
-                || self.produced[a].is_some()
-                || (processing.is_none() && self.call_dependencies.get(a))
-            {
+            if s.available.get(a) || self.produced[a].is_some() || excluded.get(a) {
                 continue;
             }
             s.fixed[a] = Some(v);
@@ -977,6 +1030,128 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             };
         }
         Ok(())
+    }
+    /// Classification constants (proved under H) a call made during
+    /// classification may still read on this path (`live_call_dependencies`),
+    /// unless they are actual on every message of the path: forced without H
+    /// in every interpretation of C(H), and every permitted message of the path
+    /// has one (no classification no-meaning there). A call can run on a
+    /// message that rejects, including one with no interpretation, where a
+    /// forcing answer alone says nothing. Two more questions, only when some
+    /// constants are read; a cutoff or a world without an interpretation keeps
+    /// them excluded.
+    fn call_unsafe(&mut self, s: &State, constants: &BTreeMap<A, bool>) -> Result<Bits> {
+        let mut excluded = self.live_call_dependencies(s)?;
+        let read: Vec<A> = constants
+            .keys()
+            .copied()
+            .filter(|a| excluded.get(*a) && !s.available.get(*a) && self.produced[*a].is_none())
+            .collect();
+        if read.is_empty() {
+            return Ok(excluded);
+        }
+        room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
+        self.calls += 1;
+        let base = self.class_base.clone();
+        let path = self.runtime(s, &base)?;
+        // Nothing is skipped: the path's substituted constants hold under H only.
+        let unconditional = match self.engine.planning_path_step(&path, None, false)? {
+            PathStep::Forced { constants } => self.indexed(constants)?,
+            PathStep::Empty | PathStep::Inconclusive(_) => BTreeMap::new(),
+        };
+        let allowed: Vec<A> = read
+            .into_iter()
+            .filter(|a| unconditional.get(a) == constants.get(a))
+            .collect();
+        if allowed.is_empty() {
+            return Ok(excluded);
+        }
+        room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
+        self.calls += 1;
+        let options = q::CheckOptions {
+            max_worlds: self.options.meaning.max_worlds,
+            ..Default::default()
+        };
+        if !matches!(
+            self.engine.planning_classification_total(&path, &options)?,
+            q::Search::None
+        ) {
+            return Ok(excluded);
+        }
+        for a in allowed {
+            excluded.0[a / 64] &= !(1 << (a % 64));
+        }
+        Ok(excluded)
+    }
+    /// The call dependencies a classification call can still read on this
+    /// path: from the guard and arguments of every classification task whose
+    /// guard may hold here, through rules the path's pins and path-known values
+    /// leave live. A task whose guard cannot hold on the path is skipped on
+    /// every message of it, and an atom reached only through dead rules
+    /// cannot change what a call sees; H-dependent constants may be
+    /// substituted for both.
+    fn live_call_dependencies(&mut self, s: &State) -> Result<Bits> {
+        let n = self.keys.len();
+        // Atoms of the cone that may hold in some interpretation on the path:
+        // a greatest fixpoint, so self-support keeps an atom (completion). An
+        // atom true in an interpretation has a rule whose positive premises
+        // are true there, so it is never removed.
+        let cone = self.call_cone.clone();
+        let mut may = Bits::new(n);
+        for &a in &cone {
+            if Self::value(s, a) != Some(false) {
+                may.set(a);
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &a in &cone {
+                if !may.get(a) || self.input[a] || Self::value(s, a) == Some(true) {
+                    continue;
+                }
+                let possible = self.simplified_pure(a, s)?.iter().any(|r| {
+                    r.body.iter().all(|&(b, p)| {
+                        if p {
+                            !self.call_dependencies.get(b) || may.get(b)
+                        } else {
+                            Self::value(s, b) != Some(true)
+                        }
+                    })
+                });
+                if !possible {
+                    may.0[a / 64] &= !(1 << (a % 64));
+                    changed = true;
+                }
+            }
+        }
+        let mut live = Bits::new(n);
+        let mut pending: Vec<A> = vec![];
+        for t in &self.tasks {
+            let reads: Vec<A> = t.when.iter().chain(&t.arguments).copied().collect();
+            // Classification tasks only: their guard and arguments are in the cone.
+            if reads.is_empty() || !reads.iter().all(|a| self.call_dependencies.get(*a)) {
+                continue;
+            }
+            if t.when.is_some_and(|w| !may.get(w)) {
+                continue;
+            }
+            pending.extend(reads);
+        }
+        while let Some(a) = pending.pop() {
+            self.work.tick(1)?;
+            if live.get(a) || !self.call_dependencies.get(a) {
+                continue;
+            }
+            live.set(a);
+            if self.input[a] {
+                continue;
+            }
+            for r in self.simplified_pure(a, s)? {
+                pending.extend(r.body.iter().map(|(b, _)| *b));
+            }
+        }
+        Ok(live)
     }
     /// Sequence the targets (and, for classification, the bodies of the path's
     /// substituted constants, so their checks can be evaluated) by expressions.
@@ -2145,7 +2320,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             PathStep::Inconclusive(cause) => return self.inconclusive(&s, cause),
             PathStep::Forced { constants } => self.indexed(constants)?,
         };
-        self.substitute(&mut s, &constants, None, &mut out)?;
+        let excluded = self.call_unsafe(&s, &constants)?;
+        self.substitute(&mut s, &constants, None, &excluded, &mut out)?;
         let targets = self.class_targets.clone();
         let stuck = self.settle(&mut s, &targets, true, &mut out)?;
         if stuck.is_empty() {
@@ -2308,7 +2484,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 if constants.is_empty() {
                     continue;
                 }
-                self.substitute(&mut s, &constants, Some(&mut substituted), &mut out)?;
+                let none = Bits::new(self.keys.len());
+                self.substitute(&mut s, &constants, Some(&mut substituted), &none, &mut out)?;
             }
             stuck = self.settle(&mut s, &targets, false, &mut out)?;
             if !stuck.is_empty() {
