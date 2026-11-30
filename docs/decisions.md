@@ -1988,6 +1988,25 @@ reference interpreter accepts only declared callback result keys, rejects missin
 results and rejects produced inputs supplied at entry. Slots, writer safety proofs,
 classification rejection, trace-before-use and task syntax remain later increments.
 
+## Completion tasks run according to applicability
+
+We approved the following execution contract for the next completion-planner
+increment. On an accepted message, every declared task whose guard holds runs
+exactly once, including tasks whose results have no readers. Calling the task
+is observable in its own right. Its results remain optional as requested
+outputs of the plan.
+
+Tasks have no intrinsic phase. On each execution path the planner schedules
+the calls needed to decide acceptance first, including their transitive
+prerequisites. Such a call can run on a message that subsequently rejects
+and must see its actual guard and arguments there. All other applicable calls
+run after acceptance. Rejection ends the path. A wait orders two calls;
+each task's own applicability determines whether its callback runs.
+
+The current completion planner reaches tasks through requested values,
+classification and explicit waits. Scheduling the remaining applicable calls
+is the next implementation step.
+
 ## Completion plans separate runtime rejection from accepted-value proofs
 
 Completion planning has its own driver and v5 export; the stable driver keeps its

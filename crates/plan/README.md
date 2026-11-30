@@ -300,6 +300,15 @@ problem names the path. Checking verdicts remain independent.
 
 **Tasks.** `completion::Planner::build_with_tasks` takes the same `Task`
 descriptors, validated as for stable plans.
+
+**Approved next contract.** On an accepted message, every applicable
+declared task runs exactly once, including one whose outputs nobody reads.
+Tasks have no intrinsic phase. Calls the acceptance decision depends on
+run before the terminal and can run on a message that then rejects. The
+remaining calls run after acceptance. Today's implementation reaches tasks
+through result dependencies or workspace waits. Scheduling unread applicable
+tasks is the next increment. [Decision record](../../docs/decisions.md#completion-tasks-run-according-to-applicability)
+
 - **Results.** A task's results stay inputs of the relational model, so the checker
   quantifies over them, but they are not entry inputs. The plan reads a result only
   after a call publishes it on that path. This holds for expressions, split
