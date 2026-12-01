@@ -1237,7 +1237,9 @@ fn a_mandatory_task_port_needs_its_writer_wherever_the_reader_runs() {
     assert!(seen.contains(&(false, false)) && seen.contains(&(true, false)));
 
     // Unsupplied: `check` can run without `lookup`; the obligation names the
-    // port, and the run on such a message stops at the call.
+    // port. The planner decides `check`'s guard before needing its argument,
+    // finds the path where `check` applies and `lookup` is skipped, and reports
+    // it: the argument has no value there.
     let p = loaded(&task_port("other()"));
     let missing = missing_ports(&p, "ports");
     assert_eq!(missing.len(), 1, "{missing:?}");
@@ -1246,27 +1248,21 @@ fn a_mandatory_task_port_needs_its_writer_wherever_the_reader_runs() {
         missing[0].1["other"] && !missing[0].1["kind"],
         "{missing:?}"
     );
-    let plan = ready(build(&p, &["tagged"], &task_port_tasks(&p)));
-    let entry: BTreeMap<AtomKey, bool> = [
-        ("kind", false),
-        ("other", true),
-        ("code", true),
-        ("has_note", false),
-        ("note", false),
-    ]
-    .into_iter()
-    .map(|(n, v)| (key(&p, n), v))
-    .collect();
-    assert_eq!(
-        plan.execute_with_tasks(&entry, Order::Semantic, 1000, &mut |i| task_port_callback(
-            &p, i
-        ))
-        .unwrap_err(),
-        denotate_plan::ExecutionError::AbsentArgument(
-            QualifiedKey::new("", "check"),
-            key(&p, "found")
-        )
-    );
+    let result = build(&p, &["tagged"], &task_port_tasks(&p));
+    assert_unresolved(&result, &key(&p, "found"));
+    let Build::Problem(problem) = &result else {
+        unreachable!()
+    };
+    let problems = match problem.as_ref() {
+        Problem::Paths { problems, .. } => problems.iter().collect(),
+        other => vec![other],
+    };
+    for problem in problems {
+        let Problem::Unresolved { path, .. } = problem else {
+            panic!("{problem:?}")
+        };
+        assert!(path.contains(&(key(&p, "kind"), false)), "{problem:?}");
+    }
 }
 
 /// Every path of a problem build is `Unresolved` and names `atom`.
@@ -1451,17 +1447,32 @@ fn a_split_where_a_scheduled_call_skips_cannot_read_its_raw_result() {
 
 #[test]
 fn a_callback_result_can_guard_a_later_call_only_where_it_was_published() {
+    // `lookup` applies where `authorize` ran and granted permission: its guard
+    // reads the result only where it was published. A guard that is the raw
+    // result itself has no value where `authorize` is skipped, so whether
+    // `lookup` applies there cannot be decided: every applicable task must
+    // run, and that path is unresolved.
     let p = loaded(
         "input enabled();input authorized();input answer();input permission();input result();\
+         relation lookup_on();lookup_on():-enabled(),permission();\
          relation visible();visible():-enabled(),permission(),result();\
          verification v{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
     );
-    let plan = ready(build(
+    let raw = build(
         &p,
         &["visible"],
         &[
             task(&p, "authorize", "enabled", &["authorized"], &["permission"]),
             task(&p, "lookup", "permission", &["answer"], &["result"]),
+        ],
+    );
+    assert_unresolved(&raw, &key(&p, "result"));
+    let plan = ready(build(
+        &p,
+        &["visible"],
+        &[
+            task(&p, "authorize", "enabled", &["authorized"], &["permission"]),
+            task(&p, "lookup", "lookup_on", &["answer"], &["result"]),
         ],
     ));
     let c = Control {

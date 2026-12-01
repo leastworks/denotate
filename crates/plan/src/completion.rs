@@ -409,9 +409,9 @@ impl<'a> Planner<'a> {
             .dependency_cone(roots.iter().cloned(), &self.limits)?
             .facts;
         output_scope.extend(classification_scope.iter().cloned());
-        // The atoms the driver sequences: the output scope, plus the guard and
-        // arguments of every task whose result they read, transitively. The
-        // checker's scopes stay the live cones. Tasks reached from C(H) can be
+        // The driver sequences the output scope and the guards and arguments
+        // of all declared tasks. Checker scopes use the live cones.
+        // Tasks reached from C(H) can be
         // called during classification, also on messages that reject: their
         // guards' and arguments' cones are the call dependencies, which
         // classification never substitutes under H. A processing-only call runs
@@ -427,10 +427,14 @@ impl<'a> Planner<'a> {
             }
             loop {
                 let mut more = vec![];
+                // After classification every declared task is reached: an
+                // applicable task runs whether or not its results are read.
                 for (n, t) in task_declarations.iter().enumerate() {
                     work.tick(1)?;
+                    let writer = pending_writers.remove(&n);
                     if reached_index[n].is_some()
-                        || !(pending_writers.remove(&n)
+                        || !(writer
+                            || !classification
                             || t.results.iter().any(|a| sequenced.contains(a)))
                     {
                         continue;

@@ -277,6 +277,9 @@ pub(super) struct Driver<'e, 'o, 'w> {
     in_arm: bool,
     /// A confirmed ambiguity ended the build: unexplored arms are skipped.
     pub stopped: bool,
+    /// In a classification settle round: the tasks the decision needs on this
+    /// path (`certain_calls`). Only they may be called before acceptance.
+    certain: Option<BTreeSet<usize>>,
 }
 impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     pub(super) fn new(i: Inputs<'e, 'o, 'w>) -> Self {
@@ -440,6 +443,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             in_local: false,
             in_arm: false,
             stopped: false,
+            certain: None,
             keys,
         }
     }
@@ -669,6 +673,269 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 .iter()
                 .all(|b| s.available.get(*b) && !self.skipped(s, *b))
             && task.waits.iter().all(|&w| self.resolved(s, w))
+    }
+    /// The tasks the accept/reject decision needs on this path, from `roots`
+    /// (the classification targets and checked bodies, which the plan must
+    /// compute). From each root that no message of the path can settle without
+    /// task results (`call_bound`), the tasks it justifies; a root that is a
+    /// task result, its task. A needed task's guard is needed too. Its
+    /// arguments and waits are needed only where the call runs for certain
+    /// (guard settled true, or none): under an open guard the path decides the
+    /// guard first, so a skipped call never has its argument writers run
+    /// before a rejection. Derived guards and arguments are analysed like the
+    /// roots, until no new prerequisite appears. A result read behind another
+    /// undecided premise is needed only where that premise holds: the path
+    /// splits on it before calling.
+    fn certain_calls(&mut self, s: &State, roots: &[A]) -> Result<BTreeSet<usize>> {
+        let mut roots: BTreeSet<A> = roots.iter().copied().collect();
+        let mut certain = BTreeSet::new();
+        loop {
+            let justified = self.call_bound(s, &roots.iter().copied().collect::<Vec<_>>())?;
+            let mut needed: Vec<usize> = vec![];
+            for &a in &roots {
+                self.work.tick(1)?;
+                if s.available.get(a) {
+                    continue;
+                }
+                if let Some(t) = self.produced[a] {
+                    needed.push(t);
+                } else if let Some(ts) = justified.get(&a) {
+                    needed.extend(ts.iter().copied());
+                }
+            }
+            let mut more = BTreeSet::new();
+            for t in needed {
+                if !certain.insert(t) {
+                    continue;
+                }
+                let task = &self.tasks[t];
+                more.extend(task.when);
+                if task.when.is_none_or(|w| Self::settled(s, w) == Some(true)) {
+                    more.extend(task.arguments.iter().copied());
+                    let waits = task.waits.clone();
+                    more.extend(waits.into_iter().map(|w| self.representative(w)));
+                }
+            }
+            let before = roots.len();
+            roots.extend(more);
+            if roots.len() == before {
+                return Ok(certain);
+            }
+        }
+    }
+    /// The derived atoms below `roots` that no message of this path can settle
+    /// without reading a task result, each with the tasks it justifies: tasks
+    /// the atom needs wherever it is needed (and the task applies).
+    ///
+    /// In each live rule every premise is a task result, a bound atom, or
+    /// literally the guard of a task the rule reads. Any other premise (an entry
+    /// input, a value computed on the path, a derived atom that can settle
+    /// without a result, even one that implies a guard) may decide the rule
+    /// first. A rule with an empty body, or no live rule, settles the atom
+    /// without a call.
+    ///
+    /// A task is justified where nothing but its own guard could settle the
+    /// atom without its call. A literal may kill its rule without a call (a
+    /// guard, or a bound atom that can settle the falsifying way), and a rule
+    /// may hold without a call (only such literals): each bound atom carries
+    /// the guards under which it can be false or true without a call. A task
+    /// read in a rule is justified when every other literal of the rule can
+    /// kill it only through the task's own guard, and every other rule of the
+    /// atom can hold only through it. A helper keeps this across rule
+    /// boundaries and negation; independent guarded alternatives, each needing
+    /// its own result, still justify their own tasks.
+    ///
+    /// A least fixpoint over a worklist, without recursion: a cycle is never
+    /// bound.
+    fn call_bound(&mut self, s: &State, roots: &[A]) -> Result<BTreeMap<A, BTreeSet<usize>>> {
+        /// A bound atom's tasks and the guards under which it settles without
+        /// a call (none: it cannot).
+        struct Summary {
+            tasks: BTreeSet<usize>,
+            free_false: Option<BTreeSet<A>>,
+            free_true: Option<BTreeSet<A>>,
+        }
+        fn join(a: &mut Option<BTreeSet<A>>, b: &Option<BTreeSet<A>>) {
+            if let (Some(a), Some(b)) = (a.as_mut(), b) {
+                a.extend(b.iter().copied());
+            }
+        }
+        // The derived atoms below the roots, their path-simplified rules and
+        // readers.
+        let mut rules: BTreeMap<A, Vec<IRule>> = BTreeMap::new();
+        let mut readers: BTreeMap<A, Vec<A>> = BTreeMap::new();
+        let mut pending: Vec<A> = roots.to_vec();
+        while let Some(a) = pending.pop() {
+            self.work.tick(1)?;
+            if self.produced[a].is_some()
+                || self.input[a]
+                || s.available.get(a)
+                || rules.contains_key(&a)
+            {
+                continue;
+            }
+            let rs = self.simplified(a, s)?;
+            for r in &rs {
+                for &(b, _) in &r.body {
+                    readers.entry(b).or_default().push(a);
+                    pending.push(b);
+                }
+            }
+            rules.insert(a, rs);
+        }
+        let mut summaries: BTreeMap<A, Summary> = BTreeMap::new();
+        let mut queue: Vec<A> = rules.keys().copied().collect();
+        let mut queued: BTreeSet<A> = queue.iter().copied().collect();
+        while let Some(a) = queue.pop() {
+            queued.remove(&a);
+            if summaries.contains_key(&a) {
+                continue;
+            }
+            let rs = &rules[&a];
+            // Per rule, per literal: the tasks it carries, the guards under
+            // which it kills the rule without a call, and those under which it
+            // holds without one.
+            struct Literal {
+                tasks: BTreeSet<usize>,
+                kill: Option<BTreeSet<A>>,
+                hold: Option<BTreeSet<A>>,
+            }
+            let mut analysed: Vec<Vec<Literal>> = vec![];
+            let mut ok = !rs.is_empty();
+            for r in rs {
+                self.work.tick(r.body.len() + 1)?;
+                if r.body.is_empty() {
+                    ok = false;
+                    break;
+                }
+                let mut literals = vec![];
+                let mut carried = BTreeSet::new();
+                let mut rest = vec![];
+                for &(b, p) in &r.body {
+                    // A previously scheduled result can decide this rule
+                    // before a later call. Its ordinary read still has to
+                    // respect the producing call's guard.
+                    if let Some(t) = self.produced[b].filter(|_| !s.available.get(b)) {
+                        carried.insert(t);
+                        literals.push(Literal {
+                            tasks: BTreeSet::from([t]),
+                            kill: None,
+                            hold: None,
+                        });
+                    } else if let Some(m) = summaries.get(&b) {
+                        carried.extend(m.tasks.iter().copied());
+                        let (kill, hold) = if p {
+                            (m.free_false.clone(), m.free_true.clone())
+                        } else {
+                            (m.free_true.clone(), m.free_false.clone())
+                        };
+                        literals.push(Literal {
+                            tasks: m.tasks.clone(),
+                            kill,
+                            hold,
+                        });
+                    } else {
+                        rest.push((b, p));
+                        literals.push(Literal {
+                            tasks: BTreeSet::new(),
+                            kill: Some(BTreeSet::from([b])),
+                            hold: Some(BTreeSet::from([b])),
+                        });
+                    }
+                }
+                // Other premises must be the guards of tasks the rule reads.
+                if !rest
+                    .iter()
+                    .all(|&(b, p)| p && carried.iter().any(|&t| self.tasks[t].when == Some(b)))
+                    || literals
+                        .iter()
+                        .all(|l| l.tasks.is_empty() && l.hold.is_some())
+                {
+                    ok = false;
+                    break;
+                }
+                analysed.push(literals);
+            }
+            if !ok {
+                continue;
+            }
+            let within = |set: &Option<BTreeSet<A>>, guard: Option<A>| {
+                set.as_ref()
+                    .is_none_or(|gs| gs.iter().all(|g| Some(*g) == guard))
+            };
+            // A rule is killed by any of its literals, holds only by all.
+            let kill: Vec<Option<BTreeSet<A>>> = analysed
+                .iter()
+                .map(|ls| {
+                    let killing: Vec<&BTreeSet<A>> =
+                        ls.iter().filter_map(|l| l.kill.as_ref()).collect();
+                    (!killing.is_empty()).then(|| killing.into_iter().flatten().copied().collect())
+                })
+                .collect();
+            let hold: Vec<Option<BTreeSet<A>>> = analysed
+                .iter()
+                .map(|ls| {
+                    let mut h = Some(BTreeSet::new());
+                    for l in ls {
+                        if l.hold.is_none() {
+                            h = None;
+                            break;
+                        }
+                        join(&mut h, &l.hold);
+                    }
+                    h
+                })
+                .collect();
+            let mut tasks = BTreeSet::new();
+            for (n, ls) in analysed.iter().enumerate() {
+                for (i, l) in ls.iter().enumerate() {
+                    for &t in &l.tasks {
+                        let guard = self.tasks[t].when;
+                        let siblings = ls
+                            .iter()
+                            .enumerate()
+                            .all(|(j, o)| j == i || within(&o.kill, guard));
+                        let others = hold
+                            .iter()
+                            .enumerate()
+                            .all(|(m, h)| m == n || within(h, guard));
+                        if siblings && others {
+                            tasks.insert(t);
+                        }
+                    }
+                }
+            }
+            // False without a call: every rule killed; true: some rule holds.
+            let free_false = if kill.iter().all(Option::is_some) {
+                let mut all = Some(BTreeSet::new());
+                for k in &kill {
+                    join(&mut all, k);
+                }
+                all
+            } else {
+                None
+            };
+            let mut free_true: Option<BTreeSet<A>> = None;
+            for h in hold.iter().flatten() {
+                free_true
+                    .get_or_insert_with(BTreeSet::new)
+                    .extend(h.iter().copied());
+            }
+            summaries.insert(
+                a,
+                Summary {
+                    tasks,
+                    free_false,
+                    free_true,
+                },
+            );
+            for &r in readers.get(&a).into_iter().flatten() {
+                if rules.contains_key(&r) && !summaries.contains_key(&r) && queued.insert(r) {
+                    queue.push(r);
+                }
+            }
+        }
+        Ok(summaries.into_iter().map(|(a, m)| (a, m.tasks)).collect())
     }
     /// Whether writer `w` has resolved on this path: its call was emitted here
     /// or in an ancestor region (it then returns or tests its guard false
@@ -1216,6 +1483,20 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         classification: bool,
         out: &mut Out,
     ) -> Result<Vec<A>> {
+        // The call restriction belongs to this settle round: a nested settle
+        // (a local split's arms) must not change the enclosing round's.
+        let enclosing = self.certain.take();
+        let result = self.settle_rounds(s, targets, classification, out);
+        self.certain = enclosing;
+        result
+    }
+    fn settle_rounds(
+        &mut self,
+        s: &mut State,
+        targets: &[A],
+        classification: bool,
+        out: &mut Out,
+    ) -> Result<Vec<A>> {
         // Stuck atoms whose component's local split emitted nothing in this
         // pass (not retried).
         let mut tried = BTreeSet::new();
@@ -1233,6 +1514,17 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             // Incremental topological pass: rules simplified once, a count of
             // unavailable body atoms per atom, a queue of atoms with none.
             let needed = self.needed(s, &all)?;
+            let needed_before = needed.len();
+            let mut deferred_calls = false;
+            self.certain = if classification && !self.tasks.is_empty() {
+                let mut calls = self.certain_calls(s, &all)?;
+                let justified = calls.len();
+                calls.retain(|&t| self.callable(t, s));
+                deferred_calls = calls.len() < justified;
+                Some(calls)
+            } else {
+                None
+            };
             if needed.is_empty() {
                 return Ok(vec![]);
             }
@@ -1287,6 +1579,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     continue;
                 }
                 return Ok(vec![]);
+            }
+            // Reassess calls that had missing prerequisites at the start of
+            // the round. A newly published argument can already decide
+            // rejection. Independent calls can share the original round.
+            if deferred_calls && stuck.len() < needed_before {
+                continue;
             }
             // No local splits here (inside an arm, a cut test or the root's plain
             // pass): only a fold may change the rules.
@@ -1413,7 +1711,10 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 // Ready means the guard and arguments are computed; the call
                 // also needs the guard known true. Otherwise the result waits
                 // (a split on the guard, or a fold, may still decide it).
-                if self.callable(t, s) {
+                // Before acceptance, only a call the decision needs on this
+                // path (`certain_calls`); otherwise the path splits first.
+                let needed_here = self.certain.as_ref().is_none_or(|c| c.contains(&t));
+                if needed_here && self.callable(t, s) {
                     for r in self.call(s, t, out)? {
                         q.release(r, ready);
                     }
@@ -2537,7 +2838,15 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             PathStep::Inconclusive(cause) => return self.inconclusive(&s, cause),
             PathStep::Forced { constants } => self.indexed(constants)?,
         };
-        let targets = self.outputs.clone();
+        // Every applicable task runs: each task this path has not resolved
+        // (called here or before acceptance, or skipped) is a target, by its
+        // representative result. Resolution, not a value, discharges it.
+        let mut targets = self.outputs.clone();
+        for t in 0..self.tasks.len() {
+            if !self.resolved(&s, t) {
+                targets.push(self.representative(t));
+            }
+        }
         // With the proved constants first; if their substitution is not implied
         // (nothing may reject after acceptance), again without them.
         let entry = (s.clone(), self.nodes);
@@ -2555,6 +2864,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 self.substitute(&mut s, &constants, Some(&mut substituted), &none, &mut out)?;
             }
             stuck = self.settle(&mut s, &targets, false, &mut out)?;
+            // A task the path skipped has resolved: its unset results are not
+            // stuck.
+            stuck.retain(|a| self.produced[*a].is_none_or(|t| !self.resolved(&s, t)));
             if !stuck.is_empty() {
                 if substitute {
                     continue;
@@ -2580,7 +2892,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             }
             // Every returned Boolean needs a value on this path, whatever the
             // calls that wrote it (a skipped call leaves its result unset).
-            let unset: Vec<A> = targets
+            let unset: Vec<A> = self
+                .outputs
                 .iter()
                 .copied()
                 .filter(|a| !self.present(&s, *a))

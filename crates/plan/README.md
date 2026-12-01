@@ -301,13 +301,35 @@ problem names the path. Checking verdicts remain independent.
 **Tasks.** `completion::Planner::build_with_tasks` takes the same `Task`
 descriptors, validated as for stable plans.
 
-**Approved next contract.** On an accepted message, every applicable
+**Every applicable task runs.** On an accepted message, every applicable
 declared task runs exactly once, including one whose outputs nobody reads.
-Tasks have no intrinsic phase. Calls the acceptance decision depends on
-run before the terminal and can run on a message that then rejects. The
-remaining calls run after acceptance. Today's implementation reaches tasks
-through result dependencies or workspace waits. Scheduling unread applicable
-tasks is the next increment. [Decision record](../../docs/decisions.md#completion-tasks-run-according-to-applicability)
+[Decision record](../../docs/decisions.md#completion-tasks-run-according-to-applicability)
+- **Placement.** Tasks have no intrinsic phase; the planner places each call per
+  path.
+  - **Before acceptance:** a call the decision needs on the path. It can run
+    on a message that then rejects, under the safeguards below.
+  - A false premise can settle a rule, and a true alternative can settle its
+    head. The planner follows both possibilities through helpers and negation
+    when deciding which callbacks a classification target or checked body
+    needs. Once a prerequisite publishes a value, that value can decide
+    rejection before a task that would consume it runs.
+  - **Guards, arguments and waits:** a needed call's guard is needed. Its
+    arguments and waits are needed only where the call runs for certain
+    (guard settled true, or no guard). Under an open guard the path decides the
+    guard first, so a skipped call's argument writers do not run before a
+    rejection. The analysis is a worklist fixpoint without recursion; it
+    belongs to its settle round, and a local split's arms do not change it.
+  - **A result behind another undecided premise** is needed only where that
+    premise holds. The path splits on the premise before calling, so a message
+    that rejects without the task never calls it. If no split can decide the
+    premise, the path is unresolved.
+  - **After acceptance:** every task the path has not resolved is a target of
+    the accepted region. It resolves by a call (its runtime guard tested there)
+    or by a skip the path establishes. A known or unused result value never
+    resolves it. A call made before acceptance is not repeated.
+- **Undecidable applicability.** A task whose applicability the path cannot
+  decide, for example a guard that is the raw result of a skipped task, is
+  unresolved.
 
 - **Results.** A task's results stay inputs of the relational model, so the checker
   quantifies over them, but they are not entry inputs. The plan reads a result only
@@ -378,12 +400,10 @@ tasks is the next increment. [Decision record](../../docs/decisions.md#completio
   nothing included), its runtime guard tests false, or the path settles its
   guard false. A value known from W, H, a pin or folding is never evidence that
   the writer ran. Writers impose no order among themselves. A reached reader
-  reaches its writers, also when no value of theirs is needed, under the same
-  classification safeguards. A reader the path runs for certain demands its
-  writers. Under an open guard it can share a schedule with writers already
-  needed elsewhere. Otherwise the path splits so a wait by itself creates
-  demand only where its reader runs. Two active readers waiting for each other
-  are unresolved. In the plan, the wait is a prerequisite of the reader's call node:
+  reaches its writers, under the same classification safeguards. Every writer
+  runs where its own guard holds; a wait only orders the reader after it.
+  Before acceptance, a reader the decision needs takes its definite waits'
+  writers with it. Two active readers waiting for each other are unresolved. In the plan, the wait is a prerequisite of the reader's call node:
   the writer's smallest result joins `Node::inputs`, not `Call::arguments`. The
   interpreter releases the node when that result is published or recorded
   absent. Exporters and code generators must honor node inputs that are not

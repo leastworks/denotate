@@ -191,27 +191,33 @@ fn a_whole_element_reader_follows_every_active_writer_even_on_a_settled_member()
                 );
                 assert_eq!(whole, before(&log, "whole", "reader"), "{at}");
                 assert_eq!(partial, before(&log, "partial", "reader"), "{at}");
-                // Without the wait, the subset writer, which can only add the
-                // member B, is not a dependency of A's membership.
+                // Without the wait the subset writer, which can only add the
+                // member B, still runs (it applies) but is not a dependency of
+                // A's membership: it can run after the reader.
                 let (_, log) = run(&p, &free, &world, order, &check);
-                early += usize::from(partial && !log.iter().any(|n| n == "partial"));
+                assert_eq!(
+                    log.iter().filter(|n| *n == "partial").count(),
+                    usize::from(partial),
+                    "{at}"
+                );
+                early += usize::from(partial && !before(&log, "partial", "reader"));
             }
         }
     }
-    assert!(early > 0, "the free plan never left the subset writer out");
+    assert!(
+        early > 0,
+        "the free plan always ran the subset writer first"
+    );
 }
 
 #[test]
-fn a_skipped_reader_demands_no_writer_and_two_readers_share_one() {
+fn writers_run_where_they_apply_and_two_readers_share_one() {
+    // Every applicable task runs: a writer's own guard decides its call, not
+    // whether a reader runs. A reader that runs follows its active writers.
     let p = loaded(ELEMENT);
     let mut tasks = writers(&p);
-    // The guarded reader takes no argument: the waits are its writers' only
-    // demand. (An argument is computed before the guard is tested, so a
-    // writer feeding one would run where the reader is skipped.)
     tasks.push(task(&p, "reader", Some("run_reader"), &[], &["observed"]));
     tasks.push(task(&p, "second", None, &["has_a"], &["also_seen"]));
-    // A guarded reader alone demands the writers (its receipt is returned
-    // through the guarded view `seen`).
     let guarded = ready(build(
         &p,
         &["seen"],
@@ -233,46 +239,33 @@ fn a_skipped_reader_demands_no_writer_and_two_readers_share_one() {
                     ("run_whole", whole),
                     ("run_partial", partial),
                 ];
-                for order in ORDERS {
-                    let (_, log) = run(&p, &guarded, &world, order, &|i| element_answer(&p, i));
-                    let at = format!("{world:?} {order:?}: {log:?}");
-                    // No writer callback for a reader that does not run.
-                    assert_eq!(log.contains(&"whole".to_string()), reader && whole, "{at}");
-                    assert_eq!(
-                        log.contains(&"partial".to_string()),
-                        reader && partial,
-                        "{at}"
-                    );
-                    if reader {
-                        assert_eq!(whole, before(&log, "whole", "reader"), "{at}");
-                        assert_eq!(partial, before(&log, "partial", "reader"), "{at}");
-                    }
-                    let (_, log) = run(&p, &shared, &world, order, &|i| element_answer(&p, i));
-                    let at = format!("{world:?} {order:?} shared: {log:?}");
-                    assert_eq!(
-                        log.iter().filter(|n| *n == "whole").count(),
-                        usize::from(whole),
-                        "{at}"
-                    );
-                    if whole {
-                        assert!(before(&log, "whole", "second"), "{at}");
-                        if reader {
+                for plan in [&guarded, &shared] {
+                    for order in ORDERS {
+                        let (_, log) = run(&p, plan, &world, order, &|i| element_answer(&p, i));
+                        let at = format!("{world:?} {order:?}: {log:?}");
+                        let count = |t: &str| log.iter().filter(|n| *n == t).count();
+                        assert_eq!(count("whole"), usize::from(whole), "{at}");
+                        assert_eq!(count("partial"), usize::from(partial), "{at}");
+                        assert_eq!(count("reader"), usize::from(reader), "{at}");
+                        // `second` has no guard: it always runs, requested or not.
+                        assert_eq!(count("second"), 1, "{at}");
+                        if reader && whole {
                             assert!(before(&log, "whole", "reader"), "{at}");
+                        }
+                        if std::ptr::eq(plan, &guarded) && reader && partial {
+                            assert!(before(&log, "partial", "reader"), "{at}");
+                        }
+                        if std::ptr::eq(plan, &shared) && whole {
+                            assert!(before(&log, "whole", "second"), "{at}");
                         }
                     }
                 }
             }
         }
     }
-    // An unreachable reader creates no demand: with only `second` requested
-    // and no wait of its own, `reader`'s waits bring in nothing.
-    let unreachable = ready(build(
-        &p,
-        &["also_seen"],
-        &tasks,
-        &waits(&[("reader", "whole"), ("reader", "partial")]),
-    ));
-    let names: BTreeSet<String> = unreachable
+    // Every declared task is in the plan, also one whose results nothing
+    // requested reads.
+    let names: BTreeSet<String> = ready(build(&p, &["also_seen"], &tasks, &[]))
         .nodes()
         .iter()
         .filter_map(|n| match &n.operation {
@@ -280,11 +273,9 @@ fn a_skipped_reader_demands_no_writer_and_two_readers_share_one() {
             _ => None,
         })
         .collect();
-    // `whole` feeds `second`'s argument; `partial` would come only from the
-    // unreachable reader's wait.
     assert_eq!(
         names,
-        BTreeSet::from(["second".to_string(), "whole".to_string()])
+        BTreeSet::from(["partial", "reader", "second", "whole"].map(String::from))
     );
 }
 
@@ -584,4 +575,268 @@ fn waits_are_validated_deduplicated_and_exported_as_prerequisites() {
             assert_eq!(whole, before(&log, "whole", "reader"), "{log:?}");
         }
     }
+}
+
+#[test]
+fn a_stronger_derived_reader_guard_can_bypass_an_applicable_call() {
+    let p = loaded("input g(); input x(); input result(); relation eligible();
+        eligible() :- g(), x(); relation h(); h() :- eligible(), result();
+        verification v {semantics:completion; hypothesis:h; decisions:[]; assumptions:[]; obligations:[];}");
+    let t = task(&p, "lookup", Some("g"), &[], &["result"]);
+    let plan = ready(build(&p, &["h"], &[t], &[]));
+    for order in ORDERS {
+        let (execution, log) = run(&p, &plan, &[("g", true), ("x", false)], order, &|_| {
+            BTreeMap::from([(key(&p, "result"), true)])
+        });
+        assert!(matches!(execution.outcome, Outcome::Rejected));
+        assert!(log.is_empty(), "{order:?}, g=true, x=false: {log:?}");
+    }
+}
+
+#[test]
+fn a_skipped_classification_task_does_not_need_its_argument_writer() {
+    let p = loaded("input g(); input arg(); input result(); relation h(); h() :- g(), result();
+        verification v {semantics:completion; hypothesis:h; decisions:[]; assumptions:[]; obligations:[];}");
+    let ts = [
+        task(&p, "prepare", None, &[], &["arg"]),
+        task(&p, "lookup", Some("g"), &["arg"], &["result"]),
+    ];
+    let plan = ready(build(&p, &["h"], &ts, &[]));
+    for order in ORDERS {
+        let (execution, log) = run(&p, &plan, &[("g", false)], order, &|inv| {
+            let r = if inv.task.name.as_ref() == "prepare" {
+                "arg"
+            } else {
+                "result"
+            };
+            BTreeMap::from([(key(&p, r), true)])
+        });
+        assert!(matches!(execution.outcome, Outcome::Rejected));
+        assert!(log.is_empty(), "{order:?}, g=false: {log:?}");
+    }
+}
+
+#[test]
+fn a_local_split_for_an_argument_preserves_the_classification_call_set() {
+    let p = loaded("input x(); input c(); input result(); relation a(); relation b();
+        a() :- c(), !b(); b() :- !c(), !a(); relation h(); h() :- x(), result();
+        verification v {semantics:completion; hypothesis:h; decisions:[]; assumptions:[]; obligations:[];}");
+    let t = task(&p, "lookup", None, &["a"], &["result"]);
+    let plan = ready(build(&p, &["h"], &[t], &[]));
+    for order in ORDERS {
+        let (execution, log) = run(&p, &plan, &[("x", false), ("c", true)], order, &|_| {
+            BTreeMap::from([(key(&p, "result"), true)])
+        });
+        assert!(matches!(execution.outcome, Outcome::Rejected));
+        assert!(log.is_empty(), "{order:?}, x=false: {log:?}");
+    }
+}
+
+#[test]
+fn a_deep_classification_chain_is_ready_with_and_without_tasks() {
+    use std::fmt::Write;
+    let depth = 2_000;
+    let mut source = String::from("input n0();");
+    for i in 1..=depth {
+        writeln!(source, "relation n{i}(); n{i}() :- n{}();", i - 1).unwrap();
+    }
+    let output = format!("n{depth}");
+    writeln!(source, "verification v {{semantics:completion; hypothesis:{output}; decisions:[]; assumptions:[]; obligations:[];}}").unwrap();
+    let p = loaded(&source);
+    ready(build(&p, &[&output], &[], &[]));
+    // With a task, the call analysis walks the same chain without recursion.
+    let with_task = format!(
+        "{}input r();relation seen();seen():-n{depth}(),on(),r();",
+        source.replace("verification", "input on();verification")
+    );
+    let p = loaded(&with_task);
+    let t = task(&p, "lookup", Some("on"), &[], &["r"]);
+    ready(build(&p, &[&output, "seen"], &[t], &[]));
+}
+
+#[test]
+fn one_tasks_guard_does_not_authorize_another_call() {
+    let p = loaded("input g(); input ra(); input rb(); relation h();
+        h() :- g(), ra(), rb();
+        verification v {semantics:completion; hypothesis:h; decisions:[]; assumptions:[]; obligations:[];}");
+    let ts = [
+        task(&p, "a", Some("g"), &[], &["ra"]),
+        task(&p, "b", None, &[], &["rb"]),
+    ];
+    let plan = ready(build(&p, &["h"], &ts, &[]));
+    for order in ORDERS {
+        for g in [false, true] {
+            let (execution, log) = run(&p, &plan, &[("g", g)], order, &|inv| {
+                let r = if inv.task.name.as_ref() == "a" {
+                    "ra"
+                } else {
+                    "rb"
+                };
+                BTreeMap::from([(key(&p, r), true)])
+            });
+            assert_eq!(matches!(execution.outcome, Outcome::Accepted { .. }), g);
+            let mut sorted = log.clone();
+            sorted.sort();
+            let expected: &[&str] = if g { &["a", "b"] } else { &[] };
+            assert_eq!(sorted, expected, "{order:?}, g={g}: {log:?}");
+        }
+    }
+}
+
+#[test]
+fn a_derived_argument_can_receive_an_upstream_callback_value() {
+    let p = loaded("input seed(); input result(); relation arg(); arg() :- seed();
+        relation h(); h() :- result();
+        verification v {semantics:completion; hypothesis:h; decisions:[]; assumptions:[]; obligations:[];}");
+    for argument in ["seed", "arg"] {
+        let ts = [
+            task(&p, "prepare", None, &[], &["seed"]),
+            task(&p, "check", None, &[argument], &["result"]),
+        ];
+        let plan = ready(build(&p, &["h"], &ts, &[]));
+        for order in ORDERS {
+            for answer in [false, true] {
+                let (execution, log) = run(&p, &plan, &[], order, &|inv| {
+                    if inv.task.name.as_ref() == "prepare" {
+                        BTreeMap::from([(key(&p, "seed"), answer)])
+                    } else {
+                        assert_eq!(inv.arguments, [(key(&p, argument), answer)]);
+                        BTreeMap::from([(key(&p, "result"), inv.arguments[0].1)])
+                    }
+                });
+                assert_eq!(
+                    matches!(execution.outcome, Outcome::Accepted { .. }),
+                    answer
+                );
+                assert_eq!(log, ["prepare", "check"], "{order:?}, {argument}={answer}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_published_argument_can_decide_rejection_before_its_reader_runs() {
+    for guard in [None, Some("enabled")] {
+        let rule = if guard.is_some() {
+            "h() :- enabled(), gate(), result();"
+        } else {
+            "h() :- gate(), result();"
+        };
+        let p = loaded(&format!(
+            "input enabled(); input gate(); input result(); relation h(); {rule}
+             verification v {{semantics:completion; hypothesis:h; decisions:[]; assumptions:[]; obligations:[];}}"
+        ));
+        let tasks = [
+            task(&p, "read_gate", guard, &[], &["gate"]),
+            task(&p, "check", guard, &["gate"], &["result"]),
+        ];
+        let plan = ready(build(&p, &["h"], &tasks, &[]));
+        for enabled in [false, true] {
+            for gate in [false, true] {
+                let applies = guard.is_none() || enabled;
+                let expected = match (applies, gate) {
+                    (false, _) => vec![],
+                    (true, false) => vec!["read_gate"],
+                    (true, true) => vec!["read_gate", "check"],
+                };
+                for order in ORDERS {
+                    let (execution, calls) = run(&p, &plan, &[("enabled", enabled)], order, &|i| {
+                        if i.task.name.as_ref() == "read_gate" {
+                            BTreeMap::from([(key(&p, "gate"), gate)])
+                        } else {
+                            assert_eq!(i.arguments, [(key(&p, "gate"), gate)]);
+                            BTreeMap::from([(key(&p, "result"), true)])
+                        }
+                    });
+                    assert_eq!(
+                        matches!(execution.outcome, Outcome::Accepted { .. }),
+                        applies && gate
+                    );
+                    assert_eq!(
+                        calls, expected,
+                        "{guard:?}, enabled={enabled}, gate={gate}, {order:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn factoring_the_same_acceptance_test_preserves_early_callbacks() {
+    let forms = [
+        ("flat", "h() :- g(), ra(), rb();"),
+        ("helper", "p() :- g(), ra(); h() :- p(), rb();"),
+        ("alias", "p() :- g(), ra(); q() :- p(); h() :- q(), rb();"),
+        (
+            "negative reader",
+            "p() :- g(), ra(); q() :- !p(); h() :- !q(), rb();",
+        ),
+        (
+            "separate alternatives",
+            "p() :- g(), ra(); q() :- !p(); q() :- !rb(); h() :- !q();",
+        ),
+    ];
+    let mut problems = vec![];
+    for (name, rules) in forms {
+        let p = loaded(&format!("input g(); input ra(); input rb(); relation h(); relation p(); relation q();
+            {rules}
+            verification v {{semantics:completion; hypothesis:h; decisions:[]; assumptions:[]; obligations:[];}}"));
+        let ts = [
+            task(&p, "a", Some("g"), &[], &["ra"]),
+            task(&p, "b", None, &[], &["rb"]),
+        ];
+        let plan = ready(build(&p, &["h"], &ts, &[]));
+        for order in ORDERS {
+            for g in [false, true] {
+                for a in [false, true] {
+                    for b in [false, true] {
+                        let (execution, mut calls) = run(&p, &plan, &[("g", g)], order, &|inv| {
+                            let (r, v) = if inv.task.name.as_ref() == "a" {
+                                ("ra", a)
+                            } else {
+                                ("rb", b)
+                            };
+                            BTreeMap::from([(key(&p, r), v)])
+                        });
+                        let accepted = matches!(execution.outcome, Outcome::Accepted { .. });
+                        assert_eq!(accepted, g && a && b, "{name} {order:?} {g} {a} {b}");
+                        calls.sort();
+                        if accepted {
+                            assert_eq!(calls, ["a", "b"]);
+                        } else if !g && !calls.is_empty() {
+                            problems.push(format!("{name} {order:?}, g=false: {calls:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    problems.dedup();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn independent_guarded_alternatives_can_share_the_continuation() {
+    let mut src = String::from("relation h();");
+    for i in 0..6 {
+        src += &format!("input g{i}(); input r{i}(); h() :- g{i}(), r{i}();");
+    }
+    src += "verification v {semantics:completion; hypothesis:h; decisions:[]; assumptions:[]; obligations:[];}";
+    let p = loaded(&src);
+    let ts: Vec<_> = (0..6)
+        .map(|i| {
+            task(
+                &p,
+                &format!("t{i}"),
+                Some(&format!("g{i}")),
+                &[],
+                &[&format!("r{i}")],
+            )
+        })
+        .collect();
+    let plan = ready(build(&p, &["h"], &ts, &[]));
+    // Each alternative needs its own result wherever its guard holds: all six
+    // calls share one continuation.
+    assert_eq!(plan.splits(), 0, "{} nodes", plan.nodes().len());
 }

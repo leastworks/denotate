@@ -1990,8 +1990,7 @@ classification rejection, trace-before-use and task syntax remain later incremen
 
 ## Completion tasks run according to applicability
 
-We approved the following execution contract for the next completion-planner
-increment. On an accepted message, every declared task whose guard holds runs
+On an accepted message, every declared task whose guard holds runs
 exactly once, including tasks whose results have no readers. Calling the task
 is observable in its own right. Its results remain optional as requested
 outputs of the plan.
@@ -2003,9 +2002,17 @@ and must see its actual guard and arguments there. All other applicable calls
 run after acceptance. Rejection ends the path. A wait orders two calls;
 each task's own applicability determines whether its callback runs.
 
-The current completion planner reaches tasks through requested values,
-classification and explicit waits. Scheduling the remaining applicable calls
-is the next implementation step.
+The completion planner uses the following placement rules.
+
+- **Before acceptance:** the classification region calls only the tasks the
+  decision needs on the path. These are the results that classification targets
+  read through atoms that cannot be settled without them; another undecided
+  premise in front of a result makes the path split on it first.
+- **After acceptance:** each task not yet resolved on the path is a target. It
+  resolves by a call or by a skip the path establishes.
+- **Undecidable applicability:** a task whose applicability the path cannot
+  decide is a plan problem.
+- **Unchanged:** plans without tasks.
 
 ## Completion plans separate runtime rejection from accepted-value proofs
 
