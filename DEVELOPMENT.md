@@ -19,8 +19,10 @@ The repository root is one Cargo workspace (`Cargo.toml`, `Cargo.lock`, `target/
 covering every crate in `crates/`.
 
 Experimental plain Boolean execution plans: `just plan-den ROOT --verification NAME
---output RELATION`; see [the plan API](crates/plan/README.md). This exports a stable (v4) or straight-line completion (v5) plan
-under the verification's input contract; it does not run the program.
+--output RELATION`; see [the plan API](crates/plan/README.md). This exports a stable (v4) or completion (v7) plan
+under the verification's input contract; it does not run the program. A completion plan
+records the facts leading to each requested output. After acceptance, nodes also
+retain ordering dependencies from the live rules.
 `just plan-completion-example` runs the completion reference interpreter on a small example.
 
 Editor commands install the pinned npm dependencies when missing or changed; repeat

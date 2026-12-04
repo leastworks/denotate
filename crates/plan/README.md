@@ -225,7 +225,7 @@ is introduced.
 ## Completion plans
 
 `denotate_plan::completion::Planner` is the separate completion driver. It uses
-`completion_query`, preserves helper freedom, and emits JSON **v5**; the stable
+`completion_query`, preserves helper freedom, and emits JSON **v7**; the stable
 planner and v4 export keep their existing contract.
 
 ```sh
@@ -234,7 +234,7 @@ just plan-completion-example
 ```
 
 The first command exports a plan from `.den`, with no read descriptors or extra
-syntax. The second builds and executes a small Rust example in all three ready-node
+syntax. The plan records the facts leading to each requested output (below). The second builds and executes a small Rust example in all three ready-node
 orders. Message inputs are available at entry. The Rust API accepts task
 descriptors through `build_with_tasks`. The CLI currently builds plans from
 the relational program alone.
@@ -268,7 +268,9 @@ returns the unique requested values.
   including W-grouped inputs below pure atoms, chosen by a structural test: the pin
   must cut stuck rules or let stuck atoms sequence in an arm. A pin propagates W's
   input groups. A guarded cycle that one pin settles in both arms is computed in
-  place as a conditional expression (a local split), one per stuck component.
+  place as a conditional expression (a local split), one per stuck component,
+  unless its arms order its facts oppositely: then a plan split keeps each
+  arm's order (Recorded facts, below).
   Only leaf cycles are tried: a component that reads an open cycle, directly or
   through acyclic readers, stays open until that cycle settles (then a later round
   tries it) or a plan split decides it. Its local splits would mostly need the
@@ -433,10 +435,87 @@ declared task runs exactly once, including one whose outputs nobody reads.
   Reading an unset value fails with `AbsentValue`. Expressions evaluate only the
   `If` branch they take. Stable plans keep their convention: a skipped call
   publishes false.
-- **Export.** v5 lists `producedInputs` apart from `inputs`. A completion call's
+- **Export.** The export lists `producedInputs` apart from `inputs`. A completion call's
   `inactiveResults` is `"unset"`; a stable call's is `false`.
 
-The v5 header names the verification, assumptions, hypothesis and decision
+**Recorded facts.** A requested output is the endpoint of the plan; the plan
+records the named ground facts leading to it. A code generator locates a fact
+by its semantic key and decides which facts carry instructions; the program
+needs no descriptor, reserved names or separate ordering relation, and the same
+program works with every library name changed.
+[Decision record](../../docs/decisions.md#completion-plans-record-the-facts-leading-to-an-output)
+- **What is recorded.** Every derived atom of the requested outputs'
+  dependency cone that an accepted path settles has a node on that path: one the
+  path computes, and every constant it holds there (an authored fact, a fold, a
+  constant the checker proves), as a constant node. A constant decides a
+  value; the node is where the fact resolves, and code attached to it runs
+  there. An atom the path never settles (its value is not needed there, or
+  genuinely varies among interpretations) has no node: no constant justifies
+  one. An input requested by itself needs no computation. In the
+  classification region, output-cone facts get nodes too (constants
+  included). These nodes follow the reads of their executable expressions.
+  Folding can turn such an expression into a constant with no predecessors.
+- **Order.** In the accepted region a node runs after the recorded facts its
+  ground rules read, for either polarity of a premise, reaching through atoms
+  the path does not record. A rule drops out only where a premise is false by
+  the path's settled values (pins, path-known values, its constants), with
+  three-valued helper values derived from them; a head proved through another
+  rule keeps the waits of its other live rules. The waits come from the rules,
+  not from the folded expressions, so a node whose value folds keeps them; they
+  appear in `Node::inputs` next to the reads, always naming a node of the same
+  region or an ancestor, and every valid order of ready nodes honors them.
+- **Opposite orders.** Where facts wait for each other in a cycle and open
+  values decide which waits apply, the path splits on a readable input below
+  the cycle's live rules: preferably one whose pins leave no cycle in an arm,
+  remove a wait inside it, or decide an open atom on the way. When no single
+  input does (a route `x XOR y` needs both), it splits on the first one and
+  its arms search again. The cycle others wait for goes first. When the
+  cycle's values are all settled on the path, only the order is open and the
+  region splits after sequencing what it can. Otherwise the value planning
+  goes first (its ambiguity questions included). The waits are never dropped:
+  without a readable input or room for another split, the path is unresolved.
+- **Joins.** Such a split is a join when each feasible arm can finish the
+  cycle in its own order, also where the value planning would split while
+  the cycle's values are open. It is the stable planner's join node
+  (`Operation::Split`): each arm, pinned on the input, settles the cycle and
+  what it needs, and the join supplies the facts every feasible arm computes
+  (`outputs`; their values may differ). The rest of the region is the shared
+  continuation: it runs once, on the unpinned path, and its waits on a
+  supplied fact wait for the join. An arm's other values stay private; an arm
+  proved infeasible is dropped and the other's work inlined. A guarded even
+  loop whose arms order its two facts oppositely (`x :- c, !y; y :- !c, !x`)
+  is therefore a join on `c` (a local split before facts were recorded), and
+  n independent ones are n joins, not 2^n - 1 forks. Arms nest (`x XOR y`).
+  The path forks instead when an arm cannot finish the cycle without a fork,
+  meets a problem, calls a task, or records a fact the other feasible arm omits.
+  Keeping those paths separate prevents the continuation from recording that
+  fact a second time. A split of the value planning with no cycle of waits
+  also forks. In the independent-pair control a join costs two oracle calls,
+  one per arm. The continuation reuses the
+  path's answer, and an arm tries its pin alone before substituting proved
+  constants (which would need a proof that the substitution is exact). A join
+  runs its arm whole: the continuation cannot interleave with it.
+- **Waits on every message.** Members of a cycle that wait on each other
+  through waits applying on every message of the path (every other premise on
+  the way already holds) have no order to keep. With settled values they are
+  settled together: unordered within, each member after what any member waits
+  for outside, and every reader after all members. The checker can prove such
+  a program's meaning unique; a code generator that attaches code to two
+  members needs its own order.
+- **Inputs.** Every input is read where a node reads it; the plan does not
+  tell message data from a value attached code supplies. A callback result the
+  lowering reads only with its fact (`seen :- lookup, raw`) is read after that
+  fact's node, inside a conjunction its fact decides. The planner can still
+  split on such an input; reads that callbacks supply, and the facts
+  classification needs before a message rejects, are later work.
+- **Export.** v7: v5's shape and fields, with the recorded facts as nodes,
+  their waits in node `inputs`, and joins as `split` nodes in accepted regions
+  (`then` and `else` node lists, `join.outputs`; `size.joins` counts them).
+  An executor runs the arm the input selects, then passes on the listed
+  facts; a v6 consumer must reject v7. Code attached to a fact runs at its
+  computation node. The enclosing split uses one supplied key as its node ID.
+
+The header names the verification, assumptions, hypothesis and decision
 selection, with live scope counts. `plan` is the tree: a region's `nodes`, then
 `next`: a `split` (`on`, `then`, `else`) or a `leaf` with `checks`, `terminal`
 (`accept`, `reject` or `classify` on H) and its `accepted` region (`nodes`, then
@@ -446,7 +525,7 @@ does not prove that no executable order exists.
 
 Existing node, oracle-call, split, split-depth, work and deadline bounds apply.
 Repeated builds prepare fresh immutable engines: there is no planner cache or scale
-claim. Joins of compatible continuations, splits on computed expressions and SAT
-diagnosis of stuck paths follow. On the public guarded-schema
+claim. Joins for value splits without a cycle of waits, splits on computed
+expressions and SAT diagnosis of stuck paths follow. On the public guarded-schema
 controls the input-split strategy does not yet finish (it splits one element-level
 input at a time).

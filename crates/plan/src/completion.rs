@@ -129,10 +129,19 @@ impl Plan {
         }
         region(&self.root)
     }
-    /// Every computation node of the plan, for source lookups.
-    pub fn nodes(&self) -> Vec<&Node> {
-        fn region<'a>(r: &'a Region, out: &mut Vec<&'a Node>) {
-            out.extend(r.nodes.values());
+    /// Joins in accepted regions, nested ones included: splits whose arms
+    /// continue into one shared continuation.
+    pub fn joins(&self) -> usize {
+        self.joined().len()
+    }
+    fn joined(&self) -> Vec<&Node> {
+        let mut nodes = vec![];
+        collect(self.root_nodes(), &mut nodes, true);
+        nodes
+    }
+    fn root_nodes(&self) -> Vec<&BTreeMap<AtomKey, Node>> {
+        fn region<'a>(r: &'a Region, out: &mut Vec<&'a BTreeMap<AtomKey, Node>>) {
+            out.push(&r.nodes);
             match &r.next {
                 Next::Split {
                     then, otherwise, ..
@@ -147,8 +156,8 @@ impl Plan {
                 }
             }
         }
-        fn accepted_nodes<'a>(a: &'a Accepted, out: &mut Vec<&'a Node>) {
-            out.extend(a.nodes.values());
+        fn accepted_nodes<'a>(a: &'a Accepted, out: &mut Vec<&'a BTreeMap<AtomKey, Node>>) {
+            out.push(&a.nodes);
             if let AcceptedNext::Split {
                 then, otherwise, ..
             } = &a.next
@@ -160,6 +169,35 @@ impl Plan {
         let mut out = vec![];
         region(&self.root, &mut out);
         out
+    }
+    /// Every computation node of the plan, inside joins too, for source
+    /// lookups.
+    pub fn nodes(&self) -> Vec<&Node> {
+        let mut nodes = vec![];
+        collect(self.root_nodes(), &mut nodes, false);
+        nodes
+    }
+}
+/// The nodes of these node maps and of the arms of their joins: the joins
+/// themselves (`joins`), or every other node.
+fn collect<'a>(maps: Vec<&'a BTreeMap<AtomKey, Node>>, out: &mut Vec<&'a Node>, joins: bool) {
+    for nodes in maps {
+        for n in nodes.values() {
+            if let Operation::Split {
+                when_true,
+                when_false,
+                ..
+            } = &n.operation
+            {
+                if joins {
+                    out.push(n);
+                }
+                let arms = [when_true, when_false].into_iter().flatten();
+                collect(arms.map(|r| &r.nodes).collect(), out, joins);
+            } else if !joins {
+                out.push(n);
+            }
+        }
     }
 }
 /// A runtime path: input pins along the splits taken.
@@ -408,6 +446,14 @@ impl<'a> Planner<'a> {
         let mut output_scope = g
             .dependency_cone(roots.iter().cloned(), &self.limits)?
             .facts;
+        // The facts leading to the requested outputs: each one a path settles
+        // is recorded there, in its source order.
+        let input_atoms: BTreeSet<&GroundAtom> = g.input_atoms().collect();
+        let record = output_scope
+            .iter()
+            .filter(|a| !input_atoms.contains(a))
+            .map(|a| AtomKey::from_atom(self.keys, a))
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
         output_scope.extend(classification_scope.iter().cloned());
         // The driver sequences the output scope and the guards and arguments
         // of all declared tasks. Checker scopes use the live cones.
@@ -571,6 +617,7 @@ impl<'a> Planner<'a> {
             work,
             groups,
             call_dependencies,
+            record,
             owned: produced.clone(),
             tasks: reached
                 .iter()
@@ -654,6 +701,7 @@ impl<'a> Planner<'a> {
             inputs: inputs.difference(&produced).cloned().collect(),
             produced_inputs: produced,
             outputs: requested,
+
             root,
         }))
     }

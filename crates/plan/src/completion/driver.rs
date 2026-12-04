@@ -77,6 +77,8 @@ struct Emitted {
     expression: IExpr,
     sources: Vec<usize>,
     call: Option<(usize, Option<A>, Vec<A>)>,
+    /// Recorded facts this node runs after (`FactOrder`), besides its reads.
+    after: Vec<A>,
 }
 /// A task descriptor as the planner hands it over, in key terms.
 pub(super) struct TaskIn {
@@ -123,6 +125,64 @@ enum Choice {
     Refuse(Problem),
     Split(A),
     None,
+}
+/// The order of the recorded facts on an accepted path (`Driver::fact_order`).
+struct FactOrder {
+    /// The recorded facts each fact's node runs after: those its rules reach
+    /// through facts the path does not record, on rules it leaves live.
+    preds: BTreeMap<A, Vec<A>>,
+    /// An input deciding a cycle of waits between facts whose values the
+    /// path already holds, with the cycle: only the order is open, so the
+    /// path splits on it.
+    split: Option<(A, Vec<A>)>,
+    /// An input deciding a cycle of waits between facts whose values are
+    /// still open, with the cycle: the value planning goes first (its
+    /// ambiguity questions included), and this split only if that finds none.
+    fallback: Option<(A, Vec<A>)>,
+}
+/// What one pass of processing reached (`Driver::accept_pass`).
+enum Pass {
+    /// The path's plan: it returns, is unreachable, or forks.
+    Done(Accepted),
+    /// A join's arm settled its goal, with these nodes.
+    Reached(BTreeMap<AtomKey, Node>),
+    /// A join was planned: the path continues from this state after these
+    /// nodes, with the same oracle answer.
+    Joined(BTreeMap<AtomKey, Node>, State, PathStep),
+    /// No accepted message reaches a join's arm.
+    Infeasible,
+    /// A join's arm would need a full fork.
+    Fork,
+}
+/// A join's arm (`Driver::arm_to`).
+enum Arm {
+    Feasible(BTreeMap<AtomKey, Node>),
+    Infeasible,
+    Fails,
+}
+/// Whether nodes call a task, in nested joins too.
+fn calls(nodes: &BTreeMap<AtomKey, Node>) -> bool {
+    nodes.values().any(|n| match &n.operation {
+        Operation::Call { .. } => true,
+        Operation::Split {
+            when_true,
+            when_false,
+            ..
+        } => [when_true, when_false]
+            .into_iter()
+            .flatten()
+            .any(|r| calls(&r.nodes)),
+        _ => false,
+    })
+}
+/// How a cycle of waits among a path's facts is resolved.
+enum Cycle {
+    /// Its members wait on each other on every message of the path.
+    Fixed,
+    /// Open values decide which waits apply; split on this input.
+    Input(A),
+    /// Open values decide which waits apply, and no input is readable.
+    Open,
 }
 /// A strongly connected component of the stuck atoms (`Driver::stuck_components`).
 struct Component {
@@ -216,6 +276,9 @@ pub(super) struct Inputs<'e, 'o, 'w> {
     /// Every declared task result, reached or not: none is an entry input.
     pub owned: BTreeSet<AtomKey>,
     pub call_dependencies: BTreeSet<AtomKey>,
+    /// The derived atoms of the requested outputs' cone: each one the path
+    /// settles gets a node, ordered after the facts its rules read.
+    pub record: BTreeSet<AtomKey>,
 }
 pub(super) struct Driver<'e, 'o, 'w> {
     engine: &'e q::Engine,
@@ -280,6 +343,12 @@ pub(super) struct Driver<'e, 'o, 'w> {
     /// In a classification settle round: the tasks the decision needs on this
     /// path (`certain_calls`). Only they may be called before acceptance.
     certain: Option<BTreeSet<usize>>,
+    /// Derived atoms of the requested outputs' cone, also in index order.
+    record: Bits,
+    record_list: Vec<A>,
+    /// The recorded predecessors on the accepted path being sequenced
+    /// (`FactOrder::preds`); empty elsewhere.
+    order: BTreeMap<A, Vec<A>>,
 }
 impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     pub(super) fn new(i: Inputs<'e, 'o, 'w>) -> Self {
@@ -306,6 +375,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         for t in &i.tasks {
             keys.extend(t.when.iter().chain(&t.arguments).chain(&t.results).cloned());
         }
+        keys.extend(i.record.iter().cloned());
         let keys: Vec<AtomKey> = keys.into_iter().collect();
         let of_key: BTreeMap<&AtomKey, A> = keys.iter().enumerate().map(|(n, k)| (k, n)).collect();
         let ground: Vec<_> = keys.iter().map(|k| i.atoms.get(k).cloned()).collect();
@@ -403,6 +473,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 interface.set(b);
             }
         }
+        // A recorded fact keeps its node even when constant.
+        let record = bits(&i.record);
+        for k in &i.record {
+            interface.set(of_key[k]);
+        }
         Self {
             engine: i.engine,
             ground,
@@ -444,6 +519,9 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             in_arm: false,
             stopped: false,
             certain: None,
+            record_list: index(&i.record),
+            record,
+            order: BTreeMap::new(),
             keys,
         }
     }
@@ -1008,6 +1086,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 expression: IExpr::constant(true),
                 sources: self.tasks[t].sources.clone(),
                 call: Some((t, when, waits)),
+                after: vec![],
             },
         );
         for &r in &results {
@@ -1272,9 +1351,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     return (k, node);
                 }
                 let expression = self.keyed(&e.expression);
+                let mut inputs = dependencies(&expression);
+                inputs.extend(e.after.iter().map(|b| self.key(*b)));
                 let node = Node {
                     id: k.clone(),
-                    inputs: dependencies(&expression),
+                    inputs,
                     sources,
                     operation: Operation::Compute {
                         output: k.clone(),
@@ -1289,6 +1370,17 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         self.rules[a].iter().map(|r| r.source).collect()
     }
     fn emit(&mut self, out: &mut Out, a: A, expression: IExpr, sources: Vec<usize>) -> Result<()> {
+        self.emit_after(out, a, expression, sources, vec![])
+    }
+    /// Emit a node that also runs after the selected steps `after`.
+    fn emit_after(
+        &mut self,
+        out: &mut Out,
+        a: A,
+        expression: IExpr,
+        sources: Vec<usize>,
+        after: Vec<A>,
+    ) -> Result<()> {
         room(self.nodes, self.options.max_nodes, "nodes")?;
         self.nodes += 1;
         out.insert(
@@ -1297,9 +1389,19 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 expression,
                 sources,
                 call: None,
+                after,
             },
         );
         Ok(())
+    }
+    /// The recorded facts `a`'s node runs after on this accepted path.
+    fn after(&self, a: A) -> &[A] {
+        self.order.get(&a).map_or(&[], Vec::as_slice)
+    }
+    /// A recorded fact with a constant substituted after acceptance: its node
+    /// is that constant, emitted once its predecessors have run.
+    fn fixed_record(&self, s: &State, a: A) -> Option<bool> {
+        s.fixed[a].filter(|_| self.record.get(a) && !s.available.get(a))
     }
     /// Unavailable atoms the targets still need on this path.
     fn needed(&mut self, s: &State, targets: &[A]) -> Result<BTreeSet<A>> {
@@ -1314,9 +1416,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             if s.available.get(a) || !needed.insert(a) {
                 continue;
             }
-            for r in self.simplified(a, s)? {
-                pending.extend(r.body.iter().map(|(b, _)| *b));
+            if self.fixed_record(s, a).is_none() {
+                for r in self.simplified(a, s)? {
+                    pending.extend(r.body.iter().map(|(b, _)| *b));
+                }
             }
+            pending.extend(self.after(a).iter().copied());
         }
         Ok(needed)
     }
@@ -1339,11 +1444,15 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             }
             s.fixed[a] = Some(v);
             // Readers fold the constant; a node only where the interface reads
-            // it (or inside a local split's arm, whose atoms are combined).
-            if self.interface.get(a) || self.in_arm {
-                self.emit(out, a, IExpr::constant(v), self.all_sources(a))?;
+            // it (or inside a local split's arm, whose atoms are combined). A
+            // fact recorded after acceptance waits for its predecessors there
+            // (`drain`).
+            if !(self.record.get(a) && processing.is_some()) {
+                if self.interface.get(a) || self.in_arm {
+                    self.emit(out, a, IExpr::constant(v), self.all_sources(a))?;
+                }
+                s.available.set(a);
             }
-            s.available.set(a);
             match processing.as_deref_mut() {
                 Some(map) => map.insert(a, v),
                 None => s.substituted.insert(a, v),
@@ -1532,7 +1641,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             let mut missing = BTreeMap::new();
             let mut readers: BTreeMap<A, Vec<A>> = BTreeMap::new();
             for &a in &needed {
-                let rs = self.simplified(a, s)?;
+                let rs = if self.fixed_record(s, a).is_some() {
+                    vec![]
+                } else {
+                    self.simplified(a, s)?
+                };
                 let mut deps: BTreeSet<A> = rs
                     .iter()
                     .flat_map(|r| r.body.iter().map(|(b, _)| *b))
@@ -1552,6 +1665,13 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                         }
                     }
                 }
+                // Recorded facts this node runs after.
+                deps.extend(
+                    self.after(a)
+                        .iter()
+                        .copied()
+                        .filter(|b| !s.available.get(*b)),
+                );
                 for d in &deps {
                     readers.entry(*d).or_default().push(a);
                 }
@@ -1721,11 +1841,21 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 }
                 continue;
             }
+            let after = self.after(a).to_vec();
+            if after.iter().any(|b| !s.available.get(*b)) {
+                continue;
+            }
             // The rules at emission time: values the round folded since it
             // simplified them (facts, constants) drop out of the expression.
-            let rs = self.simplified(a, s)?;
-            let Some(e) = self.expression(&rs, s)? else {
-                continue;
+            let (rs, e) = match self.fixed_record(s, a) {
+                Some(v) => (vec![], IExpr::constant(v)),
+                None => {
+                    let rs = self.simplified(a, s)?;
+                    let Some(e) = self.expression(&rs, s)? else {
+                        continue;
+                    };
+                    (rs, e)
+                }
             };
             // Pure: every live rule (not only the expression the plan uses)
             // reads inputs and pure atoms, so the atom's live definition is
@@ -1744,8 +1874,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             // A constant needs no node unless the interface reads it or an arm
             // computes it (arms' atoms are combined by key).
             if constant.is_none() || self.interface.get(a) || self.in_arm {
-                let sources = rs.iter().map(|r| r.source).collect();
-                self.emit(out, a, e, sources)?;
+                let sources = if self.fixed_record(s, a).is_some() {
+                    self.all_sources(a)
+                } else {
+                    rs.iter().map(|r| r.source).collect()
+                };
+                self.emit_after(out, a, e, sources, after)?;
             }
             s.available.set(a);
             if pure {
@@ -2231,10 +2365,15 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 });
                 let root = nodes.len() - 1;
                 let e = IExpr { nodes, root };
-                if !e.reads().all(|b| s.available.get(b)) {
+                let after = self.after(a).to_vec();
+                if !e
+                    .reads()
+                    .chain(after.iter().copied())
+                    .all(|b| s.available.get(b))
+                {
                     continue;
                 }
-                self.emit(out, a, e, self.all_sources(a))?;
+                self.emit_after(out, a, e, self.all_sources(a), after)?;
                 s.available.set(a);
                 done.push(a);
                 progress = true;
@@ -2597,6 +2736,8 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         }))
     }
     pub(super) fn classify(&mut self, mut s: State) -> Step<Region> {
+        // Fact order belongs to processing; classification sequences by values.
+        self.order.clear();
         let mut out = BTreeMap::new();
         let Some(h) = self.hypothesis else {
             // No H: every permitted message is accepted.
@@ -2810,10 +2951,71 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     }
     /// Processing for an accepted leaf's path; checks from classification stay
     /// in force, and only constants with implied definitions are substituted.
+    /// A join settles part of the path in two arms; the path continues after
+    /// it.
     fn accept(&mut self, mut s: State) -> Step<Accepted> {
+        let mut before = BTreeMap::new();
+        let mut step = None;
+        loop {
+            match self.accept_pass(s, None, step.take())? {
+                Err(p) => return Ok(Err(p)),
+                Ok(Pass::Done(mut a)) => {
+                    a.nodes.extend(before);
+                    return Ok(Ok(a));
+                }
+                Ok(Pass::Joined(nodes, next, answer)) => {
+                    before.extend(nodes);
+                    (s, step) = (next, Some(answer));
+                }
+                Ok(_) => unreachable!("only a join's arm has a goal"),
+            }
+        }
+    }
+    /// A join's arm: the path pinned by the arm, settling `goal` only.
+    fn arm_to(&mut self, mut s: State, goal: &[A]) -> Result<Arm> {
+        let mut before = BTreeMap::new();
+        let mut step = None;
+        loop {
+            match self.accept_pass(s, Some(goal), step.take())? {
+                Ok(Pass::Reached(nodes)) => {
+                    before.extend(nodes);
+                    return Ok(Arm::Feasible(before));
+                }
+                Ok(Pass::Joined(nodes, next, answer)) => {
+                    before.extend(nodes);
+                    (s, step) = (next, Some(answer));
+                }
+                Ok(Pass::Infeasible) => return Ok(Arm::Infeasible),
+                Ok(Pass::Fork) => return Ok(Arm::Fails),
+                Ok(Pass::Done(_)) => unreachable!("an arm's pass has a goal"),
+                // The full fork meets the problem again and records it; a
+                // confirmed ambiguity stops the build before that.
+                Err(p) => {
+                    if self.stopped {
+                        self.record(p);
+                    }
+                    return Ok(Arm::Fails);
+                }
+            }
+        }
+    }
+    /// One pass of processing on the path `s`, toward the requested outputs
+    /// and tasks, or only `goal` for a join's arm. After a join the path is
+    /// unchanged, and so is the oracle's `answer` for it.
+    fn accept_pass(
+        &mut self,
+        mut s: State,
+        goal: Option<&[A]>,
+        answer: Option<PathStep>,
+    ) -> Step<Pass> {
         let outputs = self.output_atoms.clone();
         let hypothesis = self.hypothesis.is_some();
-        let constants = match self.oracle(&s, Some(&outputs), hypothesis)? {
+        let answer = match answer {
+            Some(answer) => answer,
+            None => self.oracle(&s, Some(&outputs), hypothesis)?,
+        };
+        let reuse = answer.clone();
+        let constants = match answer {
             PathStep::Empty => {
                 // Reachable by an accepted message at all?
                 let reach = if hypothesis {
@@ -2822,12 +3024,13 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     self.oracle(&s, Some(&BTreeSet::new()), false)?
                 };
                 return Ok(match reach {
+                    PathStep::Empty if goal.is_some() => Ok(Pass::Infeasible),
                     PathStep::Empty => {
                         self.resolved += 1;
-                        Ok(Accepted {
+                        Ok(Pass::Done(Accepted {
                             nodes: BTreeMap::new(),
                             next: AcceptedNext::Unreachable,
-                        })
+                        }))
                     }
                     PathStep::Inconclusive(cause) => return self.inconclusive(&s, cause),
                     PathStep::Forced { .. } => Err(Problem::MeaningFailure {
@@ -2841,18 +3044,37 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         // Every applicable task runs: each task this path has not resolved
         // (called here or before acceptance, or skipped) is a target, by its
         // representative result. Resolution, not a value, discharges it.
-        let mut targets = self.outputs.clone();
-        for t in 0..self.tasks.len() {
-            if !self.resolved(&s, t) {
-                targets.push(self.representative(t));
+        let base_targets = match goal {
+            Some(goal) => goal.to_vec(),
+            None => {
+                let mut targets = self.outputs.clone();
+                for t in 0..self.tasks.len() {
+                    if !self.resolved(&s, t) {
+                        targets.push(self.representative(t));
+                    }
+                }
+                targets
             }
-        }
+        };
+        // A cycle of waits between recorded facts, split on an input that
+        // decides it (after what the region can sequence anyway).
+        let mut order_split = None;
+        let mut order_fallback = None;
         // With the proved constants first; if their substitution is not implied
         // (nothing may reject after acceptance), again without them.
         let entry = (s.clone(), self.nodes);
         let mut stuck = vec![];
         let mut out = BTreeMap::new();
-        for substitute in [true, false] {
+        // An arm's pin usually settles its goal without the proved
+        // constants, and then needs no proof that substituting them is exact.
+        // The last pass never substitutes: a stuck path splits from it.
+        let passes: &[bool] = if goal.is_some() {
+            &[false, true, false]
+        } else {
+            &[true, false]
+        };
+        for (pass, &substitute) in passes.iter().enumerate() {
+            let last = pass + 1 == passes.len();
             (s, self.nodes) = entry.clone();
             out.clear();
             let mut substituted = BTreeMap::new();
@@ -2863,15 +3085,46 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 let none = Bits::new(self.keys.len());
                 self.substitute(&mut s, &constants, Some(&mut substituted), &none, &mut out)?;
             }
+            // The facts of the output cone this path settles are recorded:
+            // the computed ones, and every substituted constant.
+            let mut targets = base_targets.clone();
+            if !self.record_list.is_empty() {
+                // An arm records only what its goal needs.
+                if goal.is_none() {
+                    targets.extend(
+                        self.record_list
+                            .iter()
+                            .copied()
+                            .filter(|a| self.fixed_record(&s, *a).is_some()),
+                    );
+                }
+                self.order.clear();
+                let order = self.fact_order(&s, &targets)?;
+                self.order = order.preds;
+                // The first pass's answer stands: the constants it substituted
+                // can be what settles a cycle's values.
+                order_split = order_split.or(order.split);
+                order_fallback = order_fallback.or(order.fallback);
+            }
             stuck = self.settle(&mut s, &targets, false, &mut out)?;
             // A task the path skipped has resolved: its unset results are not
             // stuck.
             stuck.retain(|a| self.produced[*a].is_none_or(|t| !self.resolved(&s, t)));
             if !stuck.is_empty() {
-                if substitute {
+                if !last {
                     continue;
                 }
                 break;
+            }
+            if goal.is_some() {
+                if !substituted.is_empty() {
+                    match self.discharged(&s, Some(&outputs), hypothesis, &substituted)? {
+                        q::Discharge::Implied => {}
+                        q::Discharge::NotImplied => continue,
+                        q::Discharge::Inconclusive(cause) => return self.inconclusive(&s, cause),
+                    }
+                }
+                return Ok(Ok(Pass::Reached(self.nodes_of(&out))));
             }
             let scope = self.output_scope.clone();
             let odd = self.odd_remainder(&s, &scope)?;
@@ -2904,21 +3157,43 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                     .map(|()| unreachable!()));
             }
             self.resolved += 1;
-            return Ok(Ok(Accepted {
+            return Ok(Ok(Pass::Done(Accepted {
                 nodes: self.nodes_of(&out),
                 next: AcceptedNext::Return,
-            }));
+            })));
         }
-        let on = match self.choose("processing", &mut s, &stuck, Some(&outputs))? {
-            Choice::Refuse(p) => return Ok(Err(p)),
-            Choice::Split(on) => Some(on),
-            Choice::None => None,
+        // A cycle of waits joins on the input deciding it when both arms can
+        // finish the cycle, also while its values are open and the value
+        // planning would split. Otherwise the path forks: on the value
+        // planning's input, or on the cycle's.
+        let (join, fork) = match order_split {
+            Some((on, cycle)) => (Some((on, cycle)), Some(on)),
+            None => match self.choose("processing", &mut s, &stuck, Some(&outputs))? {
+                Choice::Refuse(p) => return Ok(Err(p)),
+                Choice::Split(on) => (order_fallback, Some(on)),
+                Choice::None => (order_fallback.clone(), order_fallback.map(|(on, _)| on)),
+            },
         };
-        let Some(on) = on else {
+        let Some(on) = fork else {
             return Ok(self
                 .unresolved("processing", &s, stuck)?
                 .map(|()| unreachable!()));
         };
+        if let Some((by, cycle)) = join {
+            if let Some(nodes) = self.join(&s, by, &cycle)? {
+                let mut next = s;
+                for k in nodes.values().flat_map(Node::outputs) {
+                    let a = self.keys.binary_search(&k).expect("a planned atom");
+                    next.available.set(a);
+                }
+                let mut all = self.nodes_of(&out);
+                all.extend(nodes);
+                return Ok(Ok(Pass::Joined(all, next, reuse)));
+            }
+        }
+        if goal.is_some() {
+            return Ok(Ok(Pass::Fork));
+        }
         room(self.splits, self.options.max_splits, "splits")?;
         self.splits += 1;
         let arm = |this: &mut Self, value: bool| -> Result<Accepted> {
@@ -2943,14 +3218,429 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         };
         let then = arm(self, true)?;
         let otherwise = arm(self, false)?;
-        Ok(Ok(Accepted {
+        Ok(Ok(Pass::Done(Accepted {
             nodes: self.nodes_of(&out),
             next: AcceptedNext::Split {
                 on: self.key(on),
                 then: Box::new(then),
                 otherwise: Box::new(otherwise),
             },
-        }))
+        })))
+    }
+    /// A join on `on` settling `cycle`, as the nodes the path adds: each
+    /// feasible arm settles the cycle in its own order, and the join supplies
+    /// the facts every feasible arm computes (its outputs; their values may
+    /// differ). With one arm proved infeasible, that arm's work is inlined.
+    /// None when an arm cannot finish the cycle (it needs a full fork, meets
+    /// a problem or calls a task): the path forks instead.
+    fn join(&mut self, s: &State, on: A, cycle: &[A]) -> Result<Option<BTreeMap<AtomKey, Node>>> {
+        room(self.splits, self.options.max_splits, "splits")?;
+        let restore = (self.nodes, self.splits);
+        self.splits += 1;
+        let mut arms = vec![];
+        for value in [true, false] {
+            let arm = if self.stopped {
+                Arm::Fails
+            } else {
+                let mut child = self.pin(s, on, value)?;
+                child.depth += 1;
+                self.arm_to(child, cycle)?
+            };
+            arms.push(match arm {
+                Arm::Feasible(nodes) if !calls(&nodes) => Some(nodes),
+                Arm::Infeasible => None,
+                _ => {
+                    (self.nodes, self.splits) = restore;
+                    return Ok(None);
+                }
+            });
+        }
+        let mut supplied: Option<BTreeSet<AtomKey>> = None;
+        for arm in arms.iter().flatten() {
+            let outputs: BTreeSet<AtomKey> = arm.values().flat_map(Node::outputs).collect();
+            supplied = Some(match supplied {
+                None => outputs,
+                Some(s) => {
+                    // A recorded fact can carry code. If only one arm emitted
+                    // it, forgetting it here could run that code again when
+                    // the continuation needs the fact. Keep the paths separate.
+                    if s.symmetric_difference(&outputs).any(|k| {
+                        self.record
+                            .get(self.keys.binary_search(k).expect("a planned atom"))
+                    }) {
+                        (self.nodes, self.splits) = restore;
+                        return Ok(None);
+                    }
+                    s.intersection(&outputs).cloned().collect()
+                }
+            });
+        }
+        let complete = supplied
+            .as_ref()
+            .is_some_and(|j| cycle.iter().all(|a| j.contains(&self.keys[*a])));
+        if !complete {
+            (self.nodes, self.splits) = restore;
+            return Ok(None);
+        }
+        let joined = supplied.unwrap();
+        if arms.iter().any(Option::is_none) {
+            // The surviving arm's pin is implied on this path.
+            self.splits -= 1; // Only the enclosing split disappears.
+            return Ok(arms.into_iter().flatten().next());
+        }
+        let mut inputs = BTreeSet::from([self.key(on)]);
+        let mut sources = BTreeSet::new();
+        for arm in arms.iter().flatten() {
+            inputs.extend(crate::search::external(arm, &joined));
+            sources.extend(arm.values().flat_map(|n| n.sources.iter().cloned()));
+        }
+        let region = |nodes: Option<BTreeMap<AtomKey, Node>>| {
+            nodes.map(|nodes| Box::new(crate::Region { nodes }))
+        };
+        let when_false = region(arms.pop().unwrap());
+        let when_true = region(arms.pop().unwrap());
+        let id = joined.first().unwrap().clone();
+        room(self.nodes, self.options.max_nodes, "nodes")?;
+        self.nodes += 1;
+        Ok(Some(BTreeMap::from([(
+            id.clone(),
+            Node {
+                id,
+                inputs,
+                sources,
+                operation: Operation::Split {
+                    on: self.key(on),
+                    outputs: joined,
+                    when_true,
+                    when_false,
+                },
+            },
+        )])))
+    }
+}
+impl Driver<'_, '_, '_> {
+    /// Values the path's settled values (pins, path-known values and its
+    /// constants) give the derived atoms of the processing scope,
+    /// three-valued: true with a satisfied rule, false with every rule dead,
+    /// otherwise open. A rule an open value leaves possible orders its head
+    /// after its premises; one dead on every message of the path does not.
+    fn order_values(&mut self, s: &State) -> Result<Vec<Option<bool>>> {
+        let mut v: Vec<Option<bool>> = (0..self.keys.len()).map(|a| Self::settled(s, a)).collect();
+        let mut pending: Vec<A> = self
+            .output_scope
+            .iter()
+            .copied()
+            .filter(|&a| !self.input[a])
+            .collect();
+        while let Some(a) = pending.pop() {
+            self.work.tick(1)?;
+            if v[a].is_some() || self.input[a] {
+                continue;
+            }
+            let mut value = Some(false);
+            for r in &self.rules[a] {
+                self.work.tick(r.body.len() + 1)?;
+                if r.body.iter().any(|(b, p)| v[*b].is_some_and(|x| x != *p)) {
+                    continue;
+                }
+                if r.body.iter().all(|(b, p)| v[*b] == Some(*p)) {
+                    value = Some(true);
+                    break;
+                }
+                value = None;
+            }
+            if value.is_some() {
+                v[a] = value;
+                pending.extend(self.readers[a].iter().copied().filter(|&r| !self.input[r]));
+            }
+        }
+        Ok(v)
+    }
+    /// For each fact in `facts` not yet computed on the path, the facts of
+    /// `facts` its live rules read (either polarity), reaching through derived
+    /// atoms outside `facts` (the path never computes them: their value is not
+    /// needed or not determined).
+    fn fact_preds(
+        &mut self,
+        v: &[Option<bool>],
+        facts: &Bits,
+        s: &State,
+    ) -> Result<BTreeMap<A, BTreeSet<A>>> {
+        let live = |r: &IRule| !r.body.iter().any(|(b, p)| v[*b].is_some_and(|x| x != *p));
+        // Atoms passed through, with their reach (Kosaraju over them).
+        let through: Vec<A> = self
+            .output_scope
+            .iter()
+            .copied()
+            .filter(|&a| !self.input[a] && !facts.get(a))
+            .collect();
+        let index: BTreeMap<A, usize> = through.iter().enumerate().map(|(i, a)| (*a, i)).collect();
+        let mut edges = vec![vec![]; through.len()];
+        let mut direct = vec![BTreeSet::new(); through.len()];
+        for (i, &a) in through.iter().enumerate() {
+            for r in self.rules[a].iter().filter(|r| live(r)) {
+                self.work.tick(r.body.len() + 1)?;
+                for &(b, _) in &r.body {
+                    if facts.get(b) {
+                        direct[i].insert(b);
+                    } else if let Some(&j) = index.get(&b) {
+                        edges[i].push(j);
+                    }
+                }
+            }
+        }
+        let component = components(&edges);
+        let count = component.iter().max().map_or(0, |m| m + 1);
+        let mut members = vec![vec![]; count];
+        for (i, &c) in component.iter().enumerate() {
+            members[c].push(i);
+        }
+        // Dependencies first: Kosaraju numbers them highest.
+        let mut reach: Vec<BTreeSet<A>> = vec![BTreeSet::new(); count];
+        for c in (0..count).rev() {
+            let mut set = BTreeSet::new();
+            for &i in &members[c] {
+                set.extend(direct[i].iter().copied());
+                for &j in &edges[i] {
+                    if component[j] != c {
+                        set.extend(reach[component[j]].iter().copied());
+                    }
+                }
+            }
+            self.work.tick(set.len() + 1)?;
+            reach[c] = set;
+        }
+        let mut preds = BTreeMap::new();
+        for a in 0..self.keys.len() {
+            if !facts.get(a) || s.available.get(a) {
+                continue;
+            }
+            let mut p = BTreeSet::new();
+            for r in self.rules[a].iter().filter(|r| live(r)) {
+                self.work.tick(r.body.len() + 1)?;
+                for &(b, _) in &r.body {
+                    if facts.get(b) {
+                        p.insert(b);
+                    } else if let Some(&j) = index.get(&b) {
+                        p.extend(reach[component[j]].iter().copied());
+                    }
+                }
+            }
+            p.remove(&a);
+            preds.insert(a, p);
+        }
+        Ok(preds)
+    }
+    /// Cycles of waits among the facts the path has not computed yet, those
+    /// that others wait for first: a split settles the upstream cycle before
+    /// the cycles reading it.
+    fn wait_cycles(preds: &BTreeMap<A, BTreeSet<A>>) -> Vec<Vec<A>> {
+        let open: Vec<A> = preds.keys().copied().collect();
+        let at: BTreeMap<A, usize> = open.iter().enumerate().map(|(i, a)| (*a, i)).collect();
+        let waits: Vec<Vec<usize>> = open
+            .iter()
+            .map(|a| preds[a].iter().filter_map(|b| at.get(b).copied()).collect())
+            .collect();
+        let component = components(&waits);
+        let mut groups = BTreeMap::<usize, Vec<A>>::new();
+        for (i, &c) in component.iter().enumerate() {
+            groups.entry(c).or_default().push(open[i]);
+        }
+        // Kosaraju numbers the waited-for components highest.
+        groups.into_values().rev().filter(|g| g.len() > 1).collect()
+    }
+    /// The order of the recorded facts on this path: the output cone's facts
+    /// it computes or holds as constants (`facts`), each after the facts its
+    /// live rules read. A cycle of waits that open values decide keeps its
+    /// waits, and the path splits on an input below them once sequencing
+    /// stops (unresolved without one); a cycle whose waits apply on every
+    /// message of the path is settled together, unordered within.
+    fn fact_order(&mut self, s: &State, targets: &[A]) -> Result<FactOrder> {
+        let needed = self.needed(s, targets)?;
+        let mut facts = Bits::new(self.keys.len());
+        for &a in &self.record_list {
+            if s.available.get(a) || needed.contains(&a) || Self::settled(s, a).is_some() {
+                facts.set(a);
+            }
+        }
+        let v = self.order_values(s)?;
+        let mut preds = self.fact_preds(&v, &facts, s)?;
+        let mut split = None;
+        let mut fallback = None;
+        let deep = s.depth >= self.options.max_split_depth;
+        for cycle in Self::wait_cycles(&preds) {
+            // One split at a time: other cycles are revisited in its arms.
+            if split.is_some() {
+                continue;
+            }
+            let settled = cycle.iter().all(|a| Self::settled(s, *a).is_some());
+            match self.decide_cycle(s, &v, &facts, &cycle)? {
+                // Out of splits: the waits stay, and the path is unresolved.
+                Cycle::Input(_) if deep => {}
+                Cycle::Input(c) if settled => split = Some((c, cycle.clone())),
+                Cycle::Input(c) => fallback = fallback.or(Some((c, cycle.clone()))),
+                // Open values decide which waits apply, and no input is
+                // readable here: the waits stay, and the path is unresolved
+                // unless another split settles them.
+                Cycle::Open => {}
+                // Members waiting on each other on every message of the
+                // path still read each other's open values: the waits stay.
+                Cycle::Fixed if !settled => {}
+                // With settled values: settled together, unordered within.
+                // Each member waits for what any member waits for outside,
+                // and a reader of any member waits for all of them.
+                Cycle::Fixed => {
+                    let inside: BTreeSet<A> = cycle.iter().copied().collect();
+                    let outside: BTreeSet<A> = cycle
+                        .iter()
+                        .flat_map(|a| preds[a].iter().copied())
+                        .filter(|b| !inside.contains(b))
+                        .collect();
+                    for (a, p) in preds.iter_mut() {
+                        if inside.contains(a) {
+                            *p = outside.clone();
+                        } else if p.iter().any(|b| inside.contains(b)) {
+                            p.extend(inside.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(FactOrder {
+            preds: preds
+                .into_iter()
+                .filter(|(_, p)| !p.is_empty())
+                .map(|(a, p)| (a, p.into_iter().collect()))
+                .collect(),
+            split,
+            fallback,
+        })
+    }
+    /// Which waits of `cycle` apply on this path. When its members wait on
+    /// each other in a cycle through waits that apply on every message of
+    /// the path, no order among them exists to keep (`Fixed`). Otherwise an
+    /// input decides them: among the open readable inputs below the cycle's
+    /// live rules, the one whose pins leave the cycle broken in the most
+    /// arms, then remove the most waits inside it, then decide the most open
+    /// atoms on the way; first in key order on ties. When no single input
+    /// does any of these (an open value several inputs decide together), the
+    /// first one in key order: its arms search again. With no readable
+    /// input, `Open`.
+    fn decide_cycle(
+        &mut self,
+        s: &State,
+        v: &[Option<bool>],
+        facts: &Bits,
+        cycle: &[A],
+    ) -> Result<Cycle> {
+        if self.fixed_cycle(v, facts, cycle)? {
+            return Ok(Cycle::Fixed);
+        }
+        let mut carried = vec![];
+        let mut candidates = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = cycle.to_vec();
+        while let Some(a) = pending.pop() {
+            if !seen.insert(a) {
+                continue;
+            }
+            if v[a].is_none() {
+                carried.push(a);
+            }
+            for r in &self.rules[a] {
+                self.work.tick(r.body.len() + 1)?;
+                if r.body.iter().any(|(b, p)| v[*b].is_some_and(|x| x != *p)) {
+                    continue;
+                }
+                for &(b, _) in &r.body {
+                    if self.input[b] {
+                        if v[b].is_none() && self.readable_input(s, b) {
+                            candidates.insert(b);
+                        }
+                    } else {
+                        pending.push(b);
+                    }
+                }
+            }
+        }
+        let Some(&first) = candidates.first() else {
+            return Ok(Cycle::Open);
+        };
+        let inside: BTreeSet<A> = cycle.iter().copied().collect();
+        let waits = |preds: &BTreeMap<A, BTreeSet<A>>| -> usize {
+            cycle
+                .iter()
+                .map(|a| preds.get(a).map_or(0, |p| p.intersection(&inside).count()))
+                .sum()
+        };
+        let before = {
+            let p = self.fact_preds(v, facts, s)?;
+            waits(&p)
+        };
+        let mut best: Option<((usize, usize, usize), A)> = None;
+        for c in candidates
+            .into_iter()
+            .take(self.options.max_split_candidates.max(1))
+        {
+            let mut score = (0, 0, 0);
+            for value in [true, false] {
+                let child = self.pin(s, c, value)?;
+                let cv = self.order_values(&child)?;
+                score.2 += carried.iter().filter(|a| cv[**a].is_some()).count();
+                let cp = self.fact_preds(&cv, facts, &child)?;
+                score.1 += before - waits(&cp).min(before);
+                let broken = Self::wait_cycles(&cp)
+                    .iter()
+                    .all(|g| !g.iter().any(|a| inside.contains(a)) || g.len() < 2);
+                if broken {
+                    score.0 += 1;
+                }
+            }
+            if score != (0, 0, 0) && best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, c));
+            }
+        }
+        Ok(Cycle::Input(best.map_or(first, |(_, c)| c)))
+    }
+    /// Whether the members of `cycle` wait on each other in one cycle
+    /// through waits that apply on every message of the path: a live rule
+    /// reads the fact (or reaches it through atoms the path does not record)
+    /// with every other premise on the way holding already.
+    fn fixed_cycle(&mut self, v: &[Option<bool>], facts: &Bits, cycle: &[A]) -> Result<bool> {
+        let at: BTreeMap<A, usize> = cycle.iter().enumerate().map(|(i, a)| (*a, i)).collect();
+        let mut waits = vec![vec![]; cycle.len()];
+        for (i, &a) in cycle.iter().enumerate() {
+            let mut seen = BTreeSet::new();
+            let mut pending = vec![a];
+            while let Some(c) = pending.pop() {
+                if !seen.insert(c) {
+                    continue;
+                }
+                for r in &self.rules[c] {
+                    self.work.tick(r.body.len() + 1)?;
+                    if r.body.iter().any(|(b, p)| v[*b].is_some_and(|x| x != *p)) {
+                        continue;
+                    }
+                    for (n, &(b, _)) in r.body.iter().enumerate() {
+                        let others = r
+                            .body
+                            .iter()
+                            .enumerate()
+                            .all(|(m, (d, q))| m == n || v[*d] == Some(*q));
+                        if !others || self.input[b] {
+                            continue;
+                        }
+                        if facts.get(b) {
+                            waits[i].extend(at.get(&b).copied());
+                        } else {
+                            pending.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        let component = components(&waits);
+        Ok(component.iter().all(|c| *c == component[0]))
     }
 }
 /// Strongly connected component per node (Kosaraju, iterative).

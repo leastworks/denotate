@@ -84,7 +84,7 @@ fn actual_raw_drives_rejection_and_processing_never_runs_after_reject() {
         .is_err()
     );
     let json = plan.to_json();
-    assert_eq!(json["version"], 5);
+    assert_eq!(json["version"], 7);
     assert_eq!(json["semantics"], "completion");
     // The accepted region hangs off the accepting leaf: processing follows
     // acceptance by construction.
@@ -779,10 +779,12 @@ fn a_fact_is_never_a_split_candidate() {
 }
 
 #[test]
-fn a_cycle_partly_settled_by_a_local_split_gets_another_on_its_remainder() {
+fn a_cycle_partly_settled_by_one_guard_is_joined_again_on_its_remainder() {
     // One component {x, y, z, w} (x reads z through a rule both c arms kill). The
-    // local split on c settles x and y; the remainder {z, w} needs its own local
-    // split on d, so the plan needs no plan-level split at all.
+    // arms of c settle x and y, and the remainder {z, w} the arms of d. Every
+    // recorded fact keeps its order on its path, and the arms order x and y (z
+    // and w) oppositely: a join on c, then one on d in the shared continuation,
+    // not local splits and no fork.
     let p = loaded(
         "input c();input d();relation x();relation y();relation z();relation w();\
          x():-c(),!y();x():-c(),!c(),z();y():-!c(),!x();\
@@ -793,13 +795,14 @@ fn a_cycle_partly_settled_by_a_local_split_gets_another_on_its_remainder() {
     let Build::Ready(plan) = &result else {
         panic!("{result:?}")
     };
-    assert_eq!(plan.splits(), 0, "{plan:?}");
+    assert_eq!((plan.splits(), plan.joins()), (0, 2), "{plan:?}");
 }
 
 #[test]
-fn a_guarded_even_loop_is_computed_in_place_by_a_local_split() {
-    // The arms compute x and y in opposite orders; the combined expressions must
-    // not read each other. No plan-level split, and the plan runs on every input.
+fn a_guarded_even_loop_joins_on_its_guard_to_keep_each_arms_order() {
+    // The arms compute x and y in opposite orders. Recorded facts keep their
+    // order on each path, so the plan joins on c (it was a local split before
+    // facts were recorded), and it runs on every input.
     let p = loaded(
         "input c();relation x();relation y();x():-c(),!y();y():-!c(),!x();\
          verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
@@ -808,7 +811,7 @@ fn a_guarded_even_loop_is_computed_in_place_by_a_local_split() {
     let Build::Ready(plan) = &result else {
         panic!("{result:?}")
     };
-    assert_eq!(plan.splits(), 0, "{plan:?}");
+    assert_eq!((plan.splits(), plan.joins()), (0, 1), "{plan:?}");
     for c in [false, true] {
         let observed = BTreeMap::from([(key(&p, "c"), c)]);
         let e = plan
@@ -1304,11 +1307,13 @@ fn a_reader_downstream_of_an_open_cycle_agrees_with_the_equations_on_every_input
 }
 
 #[test]
-fn a_cycle_below_another_through_a_reader_gets_its_local_split_once_that_cycle_settles() {
-    // {p, q} reads the cycle above it only through the acyclic reader r. It
-    // waits while that cycle is open, then gets its own local split on e: after
-    // the cycle's split succeeds outright, and after a partial success whose
-    // remainder {z, w} needs a second local split.
+fn a_cycle_below_another_through_a_reader_is_settled_once_that_cycle_settles() {
+    // {p, q} reads the cycle above it only through the acyclic reader r. The
+    // upstream cycle is joined first, then {p, q} on e: after the cycle's join
+    // settles it outright, and after one whose c arm needs a nested join on d
+    // for its remainder {z, w}. Each guarded even loop orders its two facts
+    // oppositely in its arms, so every one is a join on its guard (they were
+    // local splits before facts were recorded).
     let programs = [
         (
             "input c();input e();relation h();h();\
@@ -1323,12 +1328,12 @@ fn a_cycle_below_another_through_a_reader_gets_its_local_split_once_that_cycle_s
             &["c", "d", "e"][..],
         ),
     ];
-    for (upstream, inputs) in programs {
+    for ((upstream, inputs), splits) in programs.into_iter().zip([(0, 2), (0, 3)]) {
         let text =
             format!("{upstream}relation p();relation q();p():-e(),!q(),r();q():-!e(),!p();{V}");
         let p = loaded(&text);
         let plan = ready(build(&p, &["p"], &Options::default()));
-        assert_eq!(plan.splits(), 0, "{text}: {plan:?}");
+        assert_eq!((plan.splits(), plan.joins()), splits, "{text}: {plan:?}");
         for (world, accepts, outputs) in &semantic(&p, inputs, "p") {
             let observed: BTreeMap<_, _> = world.iter().map(|(n, v)| (key(&p, n), *v)).collect();
             for order in [Order::Semantic, Order::ReverseSemantic] {
@@ -1351,29 +1356,30 @@ fn a_cycle_below_another_through_a_reader_gets_its_local_split_once_that_cycle_s
 }
 
 #[test]
-fn an_accepted_split_exports_its_arms_in_place_including_an_unreachable_one() {
+fn a_join_with_an_unreachable_arm_inlines_the_other() {
     // H = x through a guarded cycle, so processing does not know x. Off accepted
-    // messages o and q form an even loop: processing splits on x, and no
-    // accepted message reaches its false arm.
+    // messages o and q form an even loop decided by x, and no accepted message
+    // reaches its false arm: the proved infeasible arm is dropped, and the
+    // other arm's work is inlined into the accepted region (no join, no fork).
     let p = loaded(
         "input x();input y();relation h();relation g();h():-x(),!g();g():-!x(),!h();\
          relation o();relation q();o():-x(),y();q():-x(),!y();o():-!x(),!q();q():-!x(),!o();\
          verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}",
     );
     let plan = ready(build(&p, &["o"], &Options::default()));
+    assert_eq!((plan.splits(), plan.joins()), (0, 0), "{plan:?}");
     let json = plan.to_json();
     let leaf = &json["plan"]["next"];
     assert_eq!(leaf["terminal"]["kind"], "classify");
-    let split = &leaf["accepted"]["next"];
-    assert_eq!(split["kind"], "split", "{json}");
-    assert_eq!(split["on"]["relation"]["named"]["name"], "x");
-    assert_eq!(split["then"]["next"]["kind"], "return");
-    assert_eq!(
-        split["then"]["nodes"][0]["id"]["relation"]["named"]["name"],
-        "o"
-    );
-    assert_eq!(split["else"]["next"]["kind"], "unreachable");
-    assert_eq!(split["else"]["nodes"], serde_json::json!([]));
+    let accepted = &leaf["accepted"];
+    assert_eq!(accepted["next"]["kind"], "return", "{json}");
+    let ids: Vec<_> = accepted["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"]["relation"]["named"]["name"].clone())
+        .collect();
+    assert!(ids.contains(&serde_json::json!("o")), "{json}");
     for (world, accepts, outputs) in &semantic(&p, &["x", "y"], "o") {
         let observed: BTreeMap<_, _> = world.iter().map(|(n, v)| (key(&p, n), *v)).collect();
         let run = plan

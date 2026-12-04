@@ -2014,6 +2014,49 @@ The completion planner uses the following placement rules.
   decide is a plan problem.
 - **Unchanged:** plans without tasks.
 
+## Completion plans record the facts leading to an output
+
+A requested output is the endpoint of a completion plan. The plan records the
+named ground facts leading to it: every derived fact of the output's cone that
+an accepted path settles has a node there, including an authored fact or one
+whose value is known when planning. In accepted processing it runs after the
+facts its live rules read. Before acceptance, ordering follows the reads left
+in the executable expressions after folding.
+A code generator locates facts by semantic key and decides which carry
+instructions, such as a synchronous call where a readiness fact is true.
+Readiness is ordinary library rules; the program carries no descriptor,
+reserved name or second description of the order, and renaming the library
+changes nothing.
+
+A fact's value and its resolution are separate: a constant the checker proves
+gives the value, the node resolves the fact. The waits come from the ground
+rules, not from the simplified expressions, and fall only with a rule that is
+dead on every message of the path. A reader whose definition folds to a
+constant would otherwise run before the writer it waits for. Where waits form a
+cycle that open values decide, the path splits on an input below them, again in
+each arm until the order is fixed. The waits are never dropped; without an input
+or room to split, the path is unresolved. Only members that wait on each other
+on every message of the path are settled together, unordered within; checking
+can prove a unique meaning where no order between them exists.
+
+Such a split is a join, the stable planner's contract: when each feasible arm
+can finish the cycle in its own order and supply the same named facts, the rest
+of the path is one shared continuation, whatever values the arms give. A guarded
+loop whose arms order its facts oppositely becomes a join rather than a local
+split, and independent loops become one join each instead of a fork that copies
+every later loop into both arms (2^n - 1 splits for n loops). The continuation
+runs on the unpinned path and may split on the same input again. The path still
+forks where an arm cannot finish the cycle, later work needs separate proofs,
+or only one feasible arm records a fact. In the last case a shared
+continuation could execute code attached to the same fact twice.
+Only a proof that an arm is infeasible drops it.
+
+Recording does not change meaning or the values returned. It does not yet say
+which inputs code supplies: an input is read where a node reads it, and the
+lowering reads a callback result only together with its fact. The facts
+classification needs before a message rejects follow the existing task
+contract and are later work.
+
 ## Completion plans separate runtime rejection from accepted-value proofs
 
 Completion planning has its own driver and v5 export; the stable driver keeps its

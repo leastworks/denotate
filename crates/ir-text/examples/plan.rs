@@ -19,7 +19,8 @@ const USAGE: &str = "just plan-den ROOT --verification NAME --output RELATION [-
   --max-split-depth N --max-splits N --max-split-candidates N --max-support-trials N\n\
   --local-split-work N --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
-Exports a conditional plan for permitted inputs, not executable code or input validation.";
+Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
+A completion plan (v7) records the facts leading to each output and preserves their rule dependencies during accepted processing.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -767,7 +768,7 @@ mod completion_tests {
             "input raw();relation h();h():-raw();relation out();out():-raw();{V}"
         ));
         assert_eq!(code, 0);
-        assert_eq!(j["version"], 5);
+        assert_eq!(j["version"], 7);
         // The leaf tests h on its actual value; its accepted region follows.
         let leaf = &j["plan"]["next"];
         assert_eq!(leaf["terminal"]["kind"], "classify");
@@ -803,5 +804,234 @@ mod completion_tests {
         assert_eq!(code, 0);
         assert!(j["hypothesis"].is_null());
         assert_eq!(j["plan"]["next"]["terminal"]["kind"], "accept");
+    }
+    /// The exported JSON alone drives this executor: it runs every order of
+    /// each region's ready nodes, joins included, and calls code at the facts
+    /// a, b and inspect, found by name, where they are true. Only the
+    /// endpoints are requested. On the forward route B reads A's write; on the
+    /// other, A reads B's.
+    #[test]
+    fn exported_fact_order_drives_an_independent_executor() {
+        let text = "input admissible();input forward();input a_out();input b_out();
+            relation accepted();accepted():-admissible();
+            relation a_first();a_first():-forward();
+            relation a();relation b();
+            relation passed_a();passed_a():-a();passed_a():-!a();
+            relation passed_b();passed_b():-b();passed_b():-!b();
+            a():-a_first();a():-!a_first(),passed_b();
+            b():-!a_first();b():-a_first(),passed_a();
+            relation got_a();got_a():-a(),a_out();relation got_b();got_b():-b(),b_out();
+            relation inspect();inspect():-passed_a(),passed_b();
+            verification checks{semantics:completion;hypothesis:accepted;decisions:[];assumptions:[];obligations:[];}";
+        let s = SourceFile::new("file:///steps.den", 1, text);
+        let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
+        let args = parse(
+            [
+                "root",
+                "--verification",
+                "checks",
+                "--output",
+                "inspect",
+                "--output",
+                "got_a",
+                "--output",
+                "got_b",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let (code, j) = export(&p, &args).unwrap();
+        assert_eq!(code, 0, "{j}");
+        assert_eq!(j["version"], 7);
+        // The route's two orders are one join, not a fork of the rest.
+        assert_eq!(j["size"]["joins"], 1, "{j}");
+        assert_eq!(j["size"]["schedulingSplits"], 0, "{j}");
+        let name = |a: &Value| a["relation"]["named"]["name"].as_str().unwrap().to_owned();
+        let names = |v: &Value| v.as_array().unwrap().iter().map(name).collect::<Vec<_>>();
+        assert!(j.get("steps").is_none());
+        assert_eq!(
+            names(&j["inputs"]),
+            ["a_out", "admissible", "b_out", "forward"]
+        );
+        type Values = std::collections::BTreeMap<String, bool>;
+        fn evaluate(e: &Value, values: &Values) -> Option<bool> {
+            let name = |a: &Value| a["relation"]["named"]["name"].as_str().unwrap().to_owned();
+            let mut parts: Vec<Option<bool>> = vec![];
+            for t in e["nodes"].as_array().unwrap() {
+                let ix = |v: &Value| v.as_u64().unwrap() as usize;
+                let group = |xs: &Value, decisive: bool, parts: &[Option<bool>]| {
+                    let xs: Vec<_> = xs
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| parts[ix(x)])
+                        .collect();
+                    if xs.contains(&Some(decisive)) {
+                        Some(decisive)
+                    } else if xs.iter().all(Option::is_some) {
+                        Some(!decisive)
+                    } else {
+                        None
+                    }
+                };
+                let v = if let Some(c) = t.get("constant") {
+                    c.as_bool()
+                } else if let Some(a) = t.get("read") {
+                    values.get(&name(a)).copied()
+                } else if let Some(i) = t.get("not") {
+                    parts[ix(i)].map(|b| !b)
+                } else if let Some(xs) = t.get("and") {
+                    group(xs, false, &parts)
+                } else if let Some(xs) = t.get("or") {
+                    group(xs, true, &parts)
+                } else {
+                    values
+                        .get(&name(&t["if"]))
+                        .and_then(|c| parts[ix(&t[if *c { "then" } else { "else" }])])
+                };
+                parts.push(v);
+            }
+            parts[e["root"].as_u64().unwrap() as usize]
+        }
+        // Every run of an accepted part: all orders of its ready nodes, then
+        // its split or return. Returns the call sequences.
+        fn accepted(
+            a: &Value,
+            values: Values,
+            calls: Vec<String>,
+            forward: bool,
+            out: &mut Vec<Vec<String>>,
+        ) {
+            let name = |a: &Value| a["relation"]["named"]["name"].as_str().unwrap().to_owned();
+            let nodes: Vec<&Value> = a["nodes"].as_array().unwrap().iter().collect();
+            for (values, calls) in run(&nodes, values, calls, forward) {
+                match a["next"]["kind"].as_str().unwrap() {
+                    "return" => out.push(calls),
+                    "split" => {
+                        let arm = if values[&name(&a["next"]["on"])] {
+                            "then"
+                        } else {
+                            "else"
+                        };
+                        accepted(&a["next"][arm], values, calls, forward, out);
+                    }
+                    other => panic!("{other}"),
+                }
+            }
+        }
+        // Every order of these nodes' ready ones. A join runs the arm its
+        // input selects (every order), then supplies only its listed facts;
+        // what the code at a fact writes (`*_out`) is the runtime's.
+        fn run(
+            nodes: &[&Value],
+            values: Values,
+            calls: Vec<String>,
+            forward: bool,
+        ) -> Vec<(Values, Vec<String>)> {
+            let name = |a: &Value| a["relation"]["named"]["name"].as_str().unwrap().to_owned();
+            if nodes.is_empty() {
+                return vec![(values, calls)];
+            }
+            let mut out = vec![];
+            for (i, n) in nodes.iter().enumerate() {
+                let ready = n["inputs"].as_array().unwrap().iter().all(|i| {
+                    let i = name(i);
+                    values.contains_key(&i) || i.ends_with("_out")
+                });
+                if !ready {
+                    continue;
+                }
+                let rest: Vec<&Value> = nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, n)| *n)
+                    .collect();
+                let op = &n["operation"];
+                let next = if op["kind"] == "split" {
+                    let arm = if values[&name(&op["on"])] {
+                        "then"
+                    } else {
+                        "else"
+                    };
+                    let arm: Vec<&Value> = op[arm].as_array().unwrap().iter().collect();
+                    run(&arm, values.clone(), calls.clone(), forward)
+                        .into_iter()
+                        .map(|(local, calls)| {
+                            let mut joined = values.clone();
+                            for (k, v) in local {
+                                let listed = op["join"]["outputs"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|o| name(o) == k);
+                                if listed || k.ends_with("_out") {
+                                    joined.insert(k, v);
+                                }
+                            }
+                            (joined, calls)
+                        })
+                        .collect()
+                } else {
+                    let (mut values, mut calls) = (values.clone(), calls.clone());
+                    let id = name(&n["id"]);
+                    let v = evaluate(&op["expression"], &values)
+                        .unwrap_or_else(|| panic!("{id} needed an unpublished input"));
+                    values.insert(id.clone(), v);
+                    if v && ["a", "b", "inspect"].contains(&id.as_str()) {
+                        match id.as_str() {
+                            // The later writer reads the earlier one's output.
+                            "a" => assert_eq!(calls.contains(&"b".to_owned()), !forward),
+                            "b" => assert_eq!(calls.contains(&"a".to_owned()), forward),
+                            _ => assert_eq!(calls.len(), 2),
+                        }
+                        if id != "inspect" {
+                            values.insert(format!("{id}_out"), true);
+                        }
+                        calls.push(id);
+                    }
+                    vec![(values, calls)]
+                };
+                for (values, calls) in next {
+                    out.extend(run(&rest, values, calls, forward));
+                }
+            }
+            assert!(!out.is_empty(), "no ready node");
+            out
+        }
+        let mut schedules = std::collections::BTreeSet::new();
+        for admissible in [false, true] {
+            for forward in [false, true] {
+                let mut values = Values::from([
+                    ("admissible".into(), admissible),
+                    ("forward".into(), forward),
+                ]);
+                let root = &j["plan"];
+                assert_eq!(root["next"]["kind"], "leaf");
+                for n in root["nodes"].as_array().unwrap() {
+                    let v = evaluate(&n["operation"]["expression"], &values).unwrap();
+                    values.insert(name(&n["id"]), v);
+                }
+                if !values["accepted"] {
+                    assert!(!admissible);
+                    continue;
+                }
+                let mut out = vec![];
+                accepted(&root["next"]["accepted"], values, vec![], forward, &mut out);
+                assert!(!out.is_empty());
+                for calls in out {
+                    assert_eq!(calls.len(), 3);
+                    schedules.insert((forward, calls));
+                }
+            }
+        }
+        let expected = |order: [&str; 3]| order.map(str::to_owned).to_vec();
+        assert_eq!(
+            schedules,
+            std::collections::BTreeSet::from([
+                (false, expected(["b", "a", "inspect"])),
+                (true, expected(["a", "b", "inspect"])),
+            ])
+        );
     }
 }

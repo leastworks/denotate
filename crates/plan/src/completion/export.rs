@@ -74,18 +74,18 @@ fn accepted(a: &Accepted) -> Value {
 }
 impl Plan {
     pub fn to_json(&self) -> Value {
-        let mut j = json!({"version":5,"state":"ready","semantics":"completion",
+        let mut j = json!({"version":7,"state":"ready","semantics":"completion",
             "verification":qualified(&self.verification.0),"hypothesis":self.hypothesis.as_ref().map(atom),
             "decisions":self.decisions.as_ref().map(|rs| rs.iter().map(|r| {
                 atom(&AtomKey { relation: r.clone(), arguments: vec![] })["relation"].clone()
             }).collect::<Vec<_>>()),
-            "contract":"caller-certified W; on every permitted observation the plan accepts exactly when a classification interpretation with H exists (unique on the decisions), rejects otherwise (genuine rejection or invalid input), and returns the unique requested values when it accepts; outside output scopes not analysed",
+            "contract":"caller-certified W; on every permitted observation the plan accepts exactly when a classification interpretation with H exists (unique on the decisions), rejects otherwise (genuine rejection or invalid input), and returns the unique requested values when it accepts; outside output scopes not analysed; every derived fact leading to a requested output that an accepted path settles has a node on that path; before acceptance nodes depend on the reads in their executable expressions; in accepted processing node inputs also retain the waits from live rules, which every valid order of ready nodes honors; a split node in an accepted region is a join: it runs the arm its input selects, then supplies the facts it lists to the rest of its region, which runs once (their values may differ by arm; the arm's other values stay private)",
             "assumptions":self.assumptions.iter().map(|a|qualified(&a.0)).collect::<Vec<_>>(),
             "inputs":self.inputs.iter().map(atom).collect::<Vec<_>>(),
             "producedInputs":self.produced_inputs.iter().map(atom).collect::<Vec<_>>(),
             "outputs":self.outputs.iter().map(|(a,p)|json!({"atom":atom(a),"priority":p})).collect::<Vec<_>>(),
             "meaningScope":{"kind":"completion-live-cones","classificationAtoms":self.classification_scope,"outputUnionAtoms":self.output_scope,"outsideAnalysed":false},
-            "size":{"computations":self.nodes().len(),"schedulingSplits":self.splits()}
+            "size":{"computations":self.nodes().len(),"schedulingSplits":self.splits(),"joins":self.joins()}
         });
         j["plan"] = region(&self.root);
         j
