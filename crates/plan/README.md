@@ -451,11 +451,11 @@ program works with every library name changed.
   value; the node is where the fact resolves, and code attached to it runs
   there. An atom the path never settles (its value is not needed there, or
   genuinely varies among interpretations) has no node: no constant justifies
-  one. An input requested by itself needs no computation. In the
-  classification region, output-cone facts get nodes too (constants
-  included). These nodes follow the reads of their executable expressions.
-  Folding can turn such an expression into a constant with no predecessors.
-- **Order.** In the accepted region a node runs after the recorded facts its
+  one. An input requested by itself needs no computation. The facts of
+  C(H) are recorded too, whatever the request: the classification region
+  gives them nodes (constants included), so a guard the acceptance decision
+  reads keeps its place when the caller requests an unrelated output.
+- **Order.** In both regions a node runs after the recorded facts its
   ground rules read, for either polarity of a premise, reaching through atoms
   the path does not record. A rule drops out only where a premise is false by
   the path's settled values (pins, path-known values, its constants), with
@@ -464,6 +464,13 @@ program works with every library name changed.
   not from the folded expressions, so a node whose value folds keeps them; they
   appear in `Node::inputs` next to the reads, always naming a node of the same
   region or an ancestor, and every valid order of ready nodes honors them.
+  Before acceptance a cycle of waits forks on its deciding input
+  (classification has no joins). Two gaps remain there: a constant the
+  checker proves for a cyclic fact under H gets its node at substitution,
+  without waits on its rule predecessors; and such a provisional true is not
+  yet kept from resolving a recorded fact on a message where the fact is
+  false (code attached there would run before the definition check
+  rejects).
 - **Opposite orders.** Where facts wait for each other in a cycle and open
   values decide which waits apply, the path splits on a readable input below
   the cycle's live rules: preferably one whose pins leave no cycle in an arm,

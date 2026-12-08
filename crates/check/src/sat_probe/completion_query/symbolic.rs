@@ -1385,6 +1385,70 @@ impl Engine {
             }
         })
     }
+    /// Classification existence with candidate literals on the interpretation
+    /// side: a world of W extending `context` with no interpretation of C(H),
+    /// without H, in which every literal holds together. No structural or
+    /// pruned shortcut (they prove plain existence only); the literals and
+    /// their upstream stay in the slice, so a cover keeps the interpretation
+    /// that satisfies them.
+    fn symbolic_compatible_in(
+        &self,
+        context: &BTreeMap<GroundAtom, bool>,
+        literals: &[(usize, bool)],
+        options: &CheckOptions,
+        shares: usize,
+    ) -> Result<Search<Observation>> {
+        let phase = "completion classification compatibility";
+        let (cone, _, h) = self
+            .classification
+            .as_ref()
+            .ok_or(CheckError::InvalidRequest(
+                "compatibility requires a hypothesis",
+            ))?;
+        let roots: Vec<usize> = literals.iter().map(|(i, _)| *i).collect();
+        self.symbolic_search_in(context, phase, shares, |s| {
+            let view = s.simplified(cone, false)?;
+            let slice = existence_slice::Slice::with_roots(&view, Some(*h), &roots, s.run.budget)?;
+            let target = s.encode_view(&slice.core, &view, false)?;
+            s.run.budget.charge(literals.len(), phase)?;
+            let required_inputs: Cube = literals
+                .iter()
+                .copied()
+                .filter(|(i, _)| view.input[*i])
+                .collect();
+            let assumed: Vec<Lit> = literals
+                .iter()
+                .map(|(i, v)| {
+                    let l = target.encoding.vars[*i];
+                    if *v { l } else { !l }
+                })
+                .collect();
+            let selector = s.gate()?;
+            loop {
+                if !s.solve(&[selector], &[])? {
+                    return Ok(None);
+                }
+                s.run
+                    .budget
+                    .room(s.stats.rounds, options.max_worlds, phase, "worlds")?;
+                s.stats.rounds += 1;
+                s.metrics();
+                let world = s.world()?;
+                let mut pins = s.pins(&world)?;
+                pins.extend(assumed.iter().copied());
+                if !s.solve(&[target.gate], &pins)? {
+                    return Ok(Some(world));
+                }
+                let values = s.existence_values(&slice, &view, &target)?;
+                let mut cube = cover(&slice.core, &values, None, s.run.budget)?;
+                // Cover preserves the derived model. An input literal can
+                // be required even when no producer reads it.
+                s.run.budget.charge(required_inputs.len(), phase)?;
+                cube.extend(&required_inputs);
+                s.exclude(selector, &cube)?;
+            }
+        })
+    }
     /// One cumulative SAT allowance for the advisory (its runs share it).
     fn symbolic_advisory(
         &self,

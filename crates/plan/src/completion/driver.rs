@@ -254,6 +254,9 @@ pub(super) struct State {
     /// path has new pins (the question reads only the pins, so the same pins
     /// would cut off again; at most log2 probes per path).
     loop_cutoff: Option<(usize, usize)>,
+    /// The path is past acceptance: its reading rules are those of the
+    /// processing scope, not only C(H)'s (`read_gate`).
+    accepting: bool,
 }
 /// What the planner hands the driver, in key terms.
 pub(super) struct Inputs<'e, 'o, 'w> {
@@ -300,6 +303,9 @@ pub(super) struct Driver<'e, 'o, 'w> {
     group_of: Vec<Vec<usize>>,
     /// Heads of rules reading each atom.
     readers: Vec<Vec<A>>,
+    /// The rules reading each atom, as (head, position in its rules), so
+    /// `read_gate` visits no sibling rule.
+    reading: Vec<Vec<(A, usize)>>,
     tasks: Vec<DTask>,
     /// A pre-acceptance call observes real arguments, including on messages
     /// that reject. Keep H-only substitutions out of their entire derivations
@@ -340,6 +346,9 @@ pub(super) struct Driver<'e, 'o, 'w> {
     in_arm: bool,
     /// A confirmed ambiguity ended the build: unexplored arms are skipped.
     pub stopped: bool,
+    /// Constants substituted before acceptance, by classification leaf path
+    /// (experimental report).
+    pub assumed: Vec<(PathFacts, PathFacts)>,
     /// In a classification settle round: the tasks the decision needs on this
     /// path (`certain_calls`). Only they may be called before acceptance.
     certain: Option<BTreeSet<usize>>,
@@ -427,10 +436,12 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             input[of_key[k]] = true;
         }
         let mut readers = vec![BTreeSet::new(); keys.len()];
+        let mut reading = vec![BTreeSet::new(); keys.len()];
         for (head, rs) in &i.rules {
-            for r in rs {
+            for (n, r) in rs.iter().enumerate() {
                 for (a, _) in &r.body {
                     readers[of_key[a]].insert(of_key[head]);
+                    reading[of_key[a]].insert((of_key[head], n));
                 }
             }
         }
@@ -498,6 +509,10 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 .into_iter()
                 .map(|r| r.into_iter().collect())
                 .collect(),
+            reading: reading
+                .into_iter()
+                .map(|r| r.into_iter().collect())
+                .collect(),
             tasks,
             call_dependencies: bits(&i.call_dependencies),
             call_cone: i.call_dependencies.iter().map(|k| of_key[k]).collect(),
@@ -518,6 +533,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             in_local: false,
             in_arm: false,
             stopped: false,
+            assumed: vec![],
             certain: None,
             record_list: index(&i.record),
             record,
@@ -547,7 +563,11 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             asked: BTreeSet::new(),
             unambiguous: false,
             loop_cutoff: None,
+            accepting: false,
         }
+    }
+    pub(super) fn calls_made(&self) -> usize {
+        self.calls
     }
     fn key(&self, a: A) -> AtomKey {
         self.keys[a].clone()
@@ -1394,7 +1414,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         );
         Ok(())
     }
-    /// The recorded facts `a`'s node runs after on this accepted path.
+    /// The recorded facts `a`'s node runs after on this path.
     fn after(&self, a: A) -> &[A] {
         self.order.get(&a).map_or(&[], Vec::as_slice)
     }
@@ -1462,15 +1482,27 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
     }
     /// Classification constants (proved under H) a call made during
     /// classification may still read on this path (`live_call_dependencies`),
-    /// unless they are actual on every message of the path: forced without H
+    /// or every one under a scoped H, unless they are actual on every message of the path: forced without H
     /// in every interpretation of C(H), and every permitted message of the path
     /// has one (no classification no-meaning there). A call can run on a
     /// message that rejects, including one with no interpretation, where a
     /// forcing answer alone says nothing. Two more questions, only when some
     /// constants are read; a cutoff or a world without an interpretation keeps
     /// them excluded.
-    fn call_unsafe(&mut self, s: &State, constants: &BTreeMap<A, bool>) -> Result<Bits> {
+    fn call_unsafe(
+        &mut self,
+        s: &State,
+        constants: &BTreeMap<A, bool>,
+        scoped: bool,
+    ) -> Result<Bits> {
         let mut excluded = self.live_call_dependencies(s)?;
+        // Scoped H: every constant starts excluded; only one actual on every
+        // message of the path is substituted outright.
+        if scoped {
+            for &a in constants.keys() {
+                excluded.set(a);
+            }
+        }
         let read: Vec<A> = constants
             .keys()
             .copied()
@@ -2024,8 +2056,39 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 self.present(s, b)
             } else {
                 // A result of a task outside the sequenced atoms never runs.
-                !self.owned.get(b)
+                !self.owned.get(b) && (!self.options.gated_splits || self.read_gate(s, b).is_some())
             }
+    }
+    /// The gate of a rule this phase of the path can still execute that reads
+    /// free variable `b`: its derived premises, every one already published
+    /// with the rule's polarity. The head belongs to the phase's scope (C(H)
+    /// before acceptance: a rule only an accepted output reads authorizes no
+    /// classification split) and is computed or still open, not folded.
+    /// Other free variables of the rule are read at the same site.
+    fn read_gate(&self, s: &State, b: A) -> Option<Vec<A>> {
+        let scope = if s.accepting {
+            &self.output_base
+        } else {
+            &self.class_base
+        };
+        self.reading[b]
+            .iter()
+            .filter(|&&(h, _)| {
+                scope.get(h) && (s.available.get(h) || Self::settled(s, h).is_none())
+            })
+            .map(|&(h, n)| &self.rules[h][n])
+            .find(|r| {
+                r.body.iter().all(|&(c, p)| {
+                    self.input[c] || (s.available.get(c) && Self::settled(s, c) == Some(p))
+                })
+            })
+            .map(|r| {
+                r.body
+                    .iter()
+                    .map(|&(c, _)| c)
+                    .filter(|&c| !self.input[c])
+                    .collect()
+            })
     }
     /// The candidate walk of `candidates`: candidates, the closure walked, and
     /// the stuck rules and pure readers for the pre-score.
@@ -2717,6 +2780,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         s.asked.clear();
         s.unambiguous = false;
         s.loop_cutoff = None;
+        s.accepting = true;
         s
     }
     fn rejected() -> Region {
@@ -2736,7 +2800,7 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
         }))
     }
     pub(super) fn classify(&mut self, mut s: State) -> Step<Region> {
-        // Fact order belongs to processing; classification sequences by values.
+        // Recorded facts keep their source order here too (`fact_order`).
         self.order.clear();
         let mut out = BTreeMap::new();
         let Some(h) = self.hypothesis else {
@@ -2769,7 +2833,10 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             // probe on a large stuck set, and the loop is only a trigger (the
             // question is the root region's either way).
             let local = std::mem::replace(&mut self.in_local, true);
-            let stuck = self.settle(&mut pre, &targets, true, &mut early);
+            let stuck = self.fact_order(&pre, &targets).and_then(|order| {
+                self.order = order.preds;
+                self.settle(&mut pre, &targets, true, &mut early)
+            });
             self.in_local = local;
             let stuck = stuck?;
             if stuck.is_empty() {
@@ -2829,60 +2896,69 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             PathStep::Inconclusive(cause) => return self.inconclusive(&s, cause),
             PathStep::Forced { constants } => self.indexed(constants)?,
         };
-        let excluded = self.call_unsafe(&s, &constants)?;
-        self.substitute(&mut s, &constants, None, &excluded, &mut out)?;
-        let targets = self.class_targets.clone();
-        let stuck = self.settle(&mut s, &targets, true, &mut out)?;
-        if stuck.is_empty() {
-            let scope = self.class_scope.clone();
-            let odd = self.odd_remainder(&s, &scope)?;
-            if !odd.is_empty() {
-                return Ok(self
-                    .unresolved("classification", &s, odd)?
-                    .map(|()| unreachable!()));
+        let scope = self.options.hypothesis_settles.clone();
+        let excluded = self.call_unsafe(&s, &constants, scope.is_some())?;
+        // Scoped H (experimental): a value proved only under H may explore a
+        // listed relation, never conclude anything else, and only once no
+        // observation separates the remaining messages (second attempt).
+        let mut provisional = Bits::new(self.keys.len());
+        if let Some(listed) = &scope {
+            for &a in constants.keys() {
+                if excluded.get(a) && listed.contains(&self.keys[a].relation) {
+                    provisional.set(a);
+                }
             }
-            // Exactly the substituted set: implied, or every definition checked.
-            let substituted = s.substituted.clone();
-            let checked = !substituted.is_empty()
-                && match self.discharged(&s, None, true, &substituted)? {
-                    q::Discharge::Implied => false,
-                    q::Discharge::NotImplied => true,
-                    q::Discharge::Inconclusive(cause) => return self.inconclusive(&s, cause),
-                };
-            let mut checks = vec![];
-            for (a, v) in substituted.into_iter().filter(|_| checked) {
-                let rs = self.simplified(a, &s)?;
-                match self.expression(&rs, &s)? {
-                    Some(definition) => checks.push(Check {
-                        atom: self.key(a),
-                        value: v,
-                        definition: self.keyed(&definition),
-                    }),
-                    None => {
-                        return Ok(self
-                            .unresolved("classification", &s, vec![a])?
-                            .map(|()| unreachable!()));
+        }
+        let entry = (s.clone(), out.clone(), self.nodes);
+        let targets = self.class_targets.clone();
+        let mut second = false;
+        let (on, stuck) = loop {
+            let mut allowed = excluded.clone();
+            if second {
+                for a in 0..self.keys.len() {
+                    if provisional.get(a) {
+                        allowed.0[a / 64] &= !(1 << (a % 64));
                     }
                 }
             }
-            let nodes = self.nodes_of(&out);
-            let accepted = match self.accept(Self::processing(s))? {
-                Ok(a) => a,
-                Err(p) => return Ok(Err(p)),
-            };
-            return Ok(Ok(Region {
-                nodes,
-                next: Next::Leaf {
-                    checks,
-                    terminal: Terminal::Test(self.key(h)),
-                    accepted: Some(Box::new(accepted)),
+            self.substitute(&mut s, &constants, None, &allowed, &mut out)?;
+            self.order.clear();
+            let order = self.fact_order(&s, &targets)?;
+            self.order = order.preds;
+            let stuck = self.settle(&mut s, &targets, true, &mut out)?;
+            if stuck.is_empty() {
+                return self.classified(s, out, h);
+            }
+            // A cycle of waits between settled facts splits on the input
+            // deciding it; one with open values only once the value planning
+            // finds none.
+            let on = match order.split {
+                Some((on, _)) => Some(on),
+                None => match self.choose("classification", &mut s, &stuck, None)? {
+                    Choice::Refuse(p) => return Ok(Err(p)),
+                    Choice::Split(on) => Some(on),
+                    Choice::None => order.fallback.map(|(on, _)| on),
                 },
-            }));
-        }
-        let on = match self.choose("classification", &mut s, &stuck, None)? {
-            Choice::Refuse(p) => return Ok(Err(p)),
-            Choice::Split(on) => Some(on),
-            Choice::None => None,
+            };
+            if on.is_none() && !second && (0..self.keys.len()).any(|a| provisional.get(a)) {
+                // No observation helps. The listed provisional values, with
+                // those the path already holds, may explore only if every
+                // message of the path has an interpretation without H in
+                // which they hold together; otherwise split on an input of
+                // an uncovered message, or keep them out.
+                match self.compatible(&s, &constants, &provisional)? {
+                    Ok(()) => {
+                        let (unambiguous, cutoff, asked) =
+                            (s.unambiguous, s.loop_cutoff, s.asked.clone());
+                        (s, out, self.nodes) = entry.clone();
+                        (s.unambiguous, s.loop_cutoff, s.asked) = (unambiguous, cutoff, asked);
+                        second = true;
+                        continue;
+                    }
+                    Err(discriminator) => break (discriminator, stuck),
+                }
+            }
+            break (on, stuck);
         };
         let Some(on) = on else {
             return Ok(self
@@ -2913,6 +2989,128 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
                 on: self.key(on),
                 then: Box::new(then),
                 otherwise: Box::new(otherwise),
+            },
+        }))
+    }
+    /// The joint viability of provisional values (first P1): every observation
+    /// that can reach this path has an interpretation of C(H), without H, in
+    /// which the path's substituted values and the `provisional` constants
+    /// hold together. `Err` when not certified: an unpinned readable input of
+    /// the uncovered observation to split on, preferring one connected to the
+    /// provisional atoms through any equation (readers included), or none.
+    fn compatible(
+        &mut self,
+        s: &State,
+        constants: &BTreeMap<A, bool>,
+        provisional: &Bits,
+    ) -> Result<std::result::Result<(), Option<A>>> {
+        let mut literals: Vec<(GroundAtom, bool)> = vec![];
+        let mut atoms = vec![];
+        let chosen = s
+            .substituted
+            .iter()
+            .chain(constants.iter().filter(|(a, _)| provisional.get(**a)));
+        for (&a, &v) in chosen {
+            self.work.tick(1)?;
+            if let Some(g) = self.ground[a].clone() {
+                literals.push((g, v));
+                atoms.push(a);
+            }
+        }
+        room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
+        self.calls += 1;
+        let base = self.class_base.clone();
+        let path = self.runtime(s, &base)?;
+        let options = q::CheckOptions {
+            max_worlds: self.options.meaning.max_worlds,
+            ..Default::default()
+        };
+        let world = match self
+            .engine
+            .planning_classification_compatible(&path, &literals, &options)?
+        {
+            q::Search::None => return Ok(Ok(())),
+            q::Search::Exists(world) if s.depth < self.options.max_split_depth => world,
+            _ => return Ok(Err(None)),
+        };
+        // Inputs connected to the provisional atoms, nearest first.
+        let mut seen = BTreeSet::new();
+        let mut order = vec![];
+        let mut queue: std::collections::VecDeque<A> = atoms.into_iter().collect();
+        while let Some(x) = queue.pop_front() {
+            self.work.tick(1)?;
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.input[x] {
+                order.push(x);
+                continue;
+            }
+            for r in &self.rules[x] {
+                queue.extend(r.body.iter().map(|(b, _)| *b));
+            }
+            queue.extend(self.readers[x].iter().copied());
+        }
+        Ok(Err(order.into_iter().find(|&a| {
+            s.pins[a].is_none()
+                && self.readable_input(s, a)
+                && self.ground[a]
+                    .as_ref()
+                    .is_some_and(|g| world.present.contains(g) || world.absent.contains(g))
+        })))
+    }
+    /// A classification leaf: every target sequenced on this path. The
+    /// substituted constants are implied, or each definition is checked;
+    /// then the leaf tests H and continues into its accepted region.
+    fn classified(&mut self, s: State, out: Out, h: A) -> Step<Region> {
+        let scope = self.class_scope.clone();
+        let odd = self.odd_remainder(&s, &scope)?;
+        if !odd.is_empty() {
+            return Ok(self
+                .unresolved("classification", &s, odd)?
+                .map(|()| unreachable!()));
+        }
+        // Exactly the substituted set: implied, or every definition checked.
+        let substituted = s.substituted.clone();
+        let path = self.path(&s);
+        let keyed: Vec<(AtomKey, bool)> = substituted
+            .iter()
+            .map(|(a, v)| (self.key(*a), *v))
+            .collect();
+        self.assumed.push((path, keyed));
+        let checked = !substituted.is_empty()
+            && match self.discharged(&s, None, true, &substituted)? {
+                q::Discharge::Implied => false,
+                q::Discharge::NotImplied => true,
+                q::Discharge::Inconclusive(cause) => return self.inconclusive(&s, cause),
+            };
+        let mut checks = vec![];
+        for (a, v) in substituted.into_iter().filter(|_| checked) {
+            let rs = self.simplified(a, &s)?;
+            match self.expression(&rs, &s)? {
+                Some(definition) => checks.push(Check {
+                    atom: self.key(a),
+                    value: v,
+                    definition: self.keyed(&definition),
+                }),
+                None => {
+                    return Ok(self
+                        .unresolved("classification", &s, vec![a])?
+                        .map(|()| unreachable!()));
+                }
+            }
+        }
+        let nodes = self.nodes_of(&out);
+        let accepted = match self.accept(Self::processing(s))? {
+            Ok(a) => a,
+            Err(p) => return Ok(Err(p)),
+        };
+        Ok(Ok(Region {
+            nodes,
+            next: Next::Leaf {
+                checks,
+                terminal: Terminal::Test(self.key(h)),
+                accepted: Some(Box::new(accepted)),
             },
         }))
     }
@@ -3289,6 +3487,15 @@ impl<'e, 'o, 'w> Driver<'e, 'o, 'w> {
             return Ok(arms.into_iter().flatten().next());
         }
         let mut inputs = BTreeSet::from([self.key(on)]);
+        // A free variable's gate precedes the join in the partial order too.
+        if self.options.gated_splits && self.input[on] && self.produced[on].is_none() {
+            inputs.extend(
+                self.read_gate(s, on)
+                    .into_iter()
+                    .flatten()
+                    .map(|c| self.key(c)),
+            );
+        }
         let mut sources = BTreeSet::new();
         for arm in arms.iter().flatten() {
             inputs.extend(crate::search::external(arm, &joined));
@@ -3473,7 +3680,9 @@ impl Driver<'_, '_, '_> {
             if split.is_some() {
                 continue;
             }
-            let settled = cycle.iter().all(|a| Self::settled(s, *a).is_some());
+            // Values the path's settled values determine: a member's node
+            // then reads no other member's result.
+            let settled = cycle.iter().all(|a| v[*a].is_some());
             match self.decide_cycle(s, &v, &facts, &cycle)? {
                 // Out of splits: the waits stay, and the path is unresolved.
                 Cycle::Input(_) if deep => {}

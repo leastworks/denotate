@@ -647,6 +647,55 @@ impl Engine {
             .collect();
         this.symbolic_no_meaning_in(&inputs, true, true, options, 1)
     }
+    /// Whether every certified W observation extending `path`'s input pins has
+    /// an interpretation of the classification equations without H in which
+    /// every literal of `literals` holds together: `None` proves it, `Exists`
+    /// gives a world that has none. The literals constrain the interpretation,
+    /// never which observations are considered. Only input pins are used, so a
+    /// proof covers the path; a world may lie off a branch a derived pin
+    /// decides. Literals must belong to the classification cone. Requires H.
+    /// One cumulative SAT allowance.
+    pub fn planning_classification_compatible(
+        &self,
+        path: &RuntimePath,
+        literals: &[(GroundAtom, bool)],
+        options: &CheckOptions,
+    ) -> Result<Search<Observation>> {
+        if literals.is_empty() {
+            return self.planning_classification_total(path, options);
+        }
+        let scoped = self.scoped();
+        let this = &*scoped;
+        let Some((cone, members, _)) = &this.classification else {
+            return Err(CheckError::InvalidRequest(
+                "classification compatibility requires a hypothesis",
+            ));
+        };
+        let inputs: RuntimePath = path
+            .iter()
+            .filter(|(a, _)| this.input_relations.contains(&a.relation))
+            .map(|(a, v)| (a.clone(), *v))
+            .collect();
+        let indexed = literals
+            .iter()
+            .map(|(a, v)| {
+                if !members.contains(a) {
+                    return Err(CheckError::InvalidRequest(
+                        "compatibility literal outside the classification cone",
+                    ));
+                }
+                // An in-scope atom omitted by sparse grounding is false.
+                let i = this
+                    .program
+                    .atom_index
+                    .get(a)
+                    .copied()
+                    .unwrap_or(cone.atoms.len() + 1);
+                Ok((i, *v))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        this.symbolic_compatible_in(&inputs, &indexed, options, 1)
+    }
     /// `planning_path_step` without forcing: whether the scope has an
     /// interpretation on `path` at all (one solve). `Forced` carries no
     /// constants.

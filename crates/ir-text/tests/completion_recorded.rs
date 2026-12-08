@@ -194,6 +194,12 @@ trait Runtime: Clone {
     fn supplied(&self) -> &BTreeSet<AtomKey>;
     /// The fact is true here: run its code once, returning what it supplies.
     fn call(&mut self, fact: &AtomKey) -> Vec<(AtomKey, bool)>;
+    /// A declared task's call node is active: run it, returning its results.
+    fn task(&mut self, task: &denotate_ir::QualifiedKey) -> Vec<(AtomKey, bool)> {
+        panic!("no task {task:?} in this runtime")
+    }
+    /// A declared task's call node was skipped: its results stay absent.
+    fn skipped(&mut self, _results: &BTreeSet<AtomKey>) {}
 }
 struct Run<R> {
     accepted: bool,
@@ -212,6 +218,19 @@ fn compute<R: Runtime>(
     rt: &mut R,
     resolved: &mut Vec<(AtomKey, bool)>,
 ) {
+    if let Operation::Call { call, inactive } = &n.operation {
+        // Runs where its guard holds; its results exist only once it ran.
+        let active = !*inactive && call.when.as_ref().is_none_or(|w| values[w]);
+        if active {
+            for (k, b) in rt.task(&call.task) {
+                values.insert(k, b);
+            }
+        } else {
+            rt.skipped(&call.results);
+        }
+        resolved.push((n.id.clone(), active));
+        return;
+    }
     let Operation::Compute { output, expression } = &n.operation else {
         panic!("{n:?}")
     };
@@ -229,53 +248,57 @@ fn compute<R: Runtime>(
         }
     }
 }
-/// Every run on `entry`: classification in one order, then each accepted
-/// region in every order of its ready nodes.
+/// Every run on `entry`: every order of each region's ready nodes, in
+/// classification and in the accepted regions. A check, split or terminal
+/// needing a value no code supplied yet fails the run.
 fn runs<R: Runtime>(plan: &Plan, entry: BTreeMap<AtomKey, bool>, rt: R) -> Vec<Run<R>> {
-    let (mut values, mut rt, mut resolved) = (entry, rt, vec![]);
-    let mut region: &Region = plan.root();
-    let a = loop {
-        let mut todo: Vec<&Node> = region.nodes.values().collect();
-        while !todo.is_empty() {
-            let i = todo
-                .iter()
-                .position(|n| ready_node(n, &values, &rt))
-                .expect("a ready classification node");
-            compute(todo.remove(i), &mut values, &mut rt, &mut resolved);
-        }
+    let mut out = vec![];
+    classify(plan.root(), (entry, rt, vec![]), &mut out);
+    out
+}
+fn classify<R: Runtime>(region: &Region, st: St<R>, out: &mut Vec<Run<R>>) {
+    let nodes: Vec<&Node> = region.nodes.values().collect();
+    for (values, rt, resolved) in states(&nodes, st) {
+        let read = |k: &AtomKey| {
+            *values
+                .get(k)
+                .unwrap_or_else(|| panic!("{k:?} read before any code supplied it"))
+        };
         match &region.next {
             Next::Split {
                 on,
                 then,
                 otherwise,
-            } => region = if values[on] { then } else { otherwise },
+            } => {
+                let arm = if read(on) { then } else { otherwise };
+                classify(arm, (values, rt, resolved), out);
+            }
             Next::Leaf {
                 checks,
                 terminal,
                 accepted,
             } => {
-                let pass = checks
-                    .iter()
-                    .all(|c| evaluate(&c.definition, &values) == Some(c.value))
-                    && match terminal {
-                        Terminal::Accept => true,
-                        Terminal::Reject => false,
-                        Terminal::Test(h) => values[h],
-                    };
-                if !pass {
-                    return vec![Run {
+                let pass = checks.iter().all(|c| {
+                    evaluate(&c.definition, &values)
+                        .unwrap_or_else(|| panic!("check {:?} needed an unsupplied value", c.atom))
+                        == c.value
+                }) && match terminal {
+                    Terminal::Accept => true,
+                    Terminal::Reject => false,
+                    Terminal::Test(h) => read(h),
+                };
+                if pass {
+                    orders(accepted.as_deref().unwrap(), values, rt, resolved, out);
+                } else {
+                    out.push(Run {
                         accepted: false,
                         runtime: rt,
                         resolved,
-                    }];
+                    });
                 }
-                break accepted.as_deref().unwrap();
             }
         }
-    };
-    let mut out = vec![];
-    orders(a, values, rt, resolved, &mut out);
-    out
+    }
 }
 fn orders<R: Runtime>(
     a: &Accepted,
@@ -1137,4 +1160,1168 @@ fn independent_guarded_pairs_join_once_each() {
         }
         eprintln!("4 pairs: {schedules} schedules");
     }
+}
+
+/// Code attached at `applies` supplies `r1`, which H reads: acceptance
+/// depends on a value only a call produces.
+const ACCEPTANCE: &str = "
+    input x(); input g(); input r1();
+    relation applies(); applies() :- g();
+    relation h(); h() :- x(), applies(), r1();
+    verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }";
+/// The call at `applies`, answering `r1`.
+#[derive(Clone)]
+struct Answer {
+    attached: BTreeSet<AtomKey>,
+    supplied: BTreeSet<AtomKey>,
+    r1: AtomKey,
+    answer: bool,
+    calls: usize,
+}
+impl Runtime for Answer {
+    fn attached(&self) -> &BTreeSet<AtomKey> {
+        &self.attached
+    }
+    fn supplied(&self) -> &BTreeSet<AtomKey> {
+        &self.supplied
+    }
+    fn call(&mut self, _: &AtomKey) -> Vec<(AtomKey, bool)> {
+        self.calls += 1;
+        vec![(self.r1.clone(), self.answer)]
+    }
+}
+
+#[test]
+fn a_call_result_decides_acceptance_after_its_call() {
+    let p = loaded(ACCEPTANCE);
+    let plan = ready(build(&p, &[ground(&p, "h", &[])]));
+    let k = |s: &str| key(&p, s, &[]);
+    let Preparation::Ready(engine) = Engine::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Limits::default(),
+        QueryLimits::default(),
+    )
+    .unwrap() else {
+        panic!("not prepared")
+    };
+    let mut seen = BTreeSet::new();
+    for bits in 0..8 {
+        let [x, g, answer] = [0, 1, 2].map(|i| bits & (1 << i) != 0);
+        // The checker sees the callback's answer as a free input.
+        let observed: RuntimePath = [("x", x), ("g", g), ("r1", answer)]
+            .into_iter()
+            .map(|(n, v)| (ground(&p, n, &[]), v))
+            .collect();
+        let accepts = engine
+            .planning_context(&observed, &CheckOptions::default())
+            .unwrap()
+            .outcome
+            == PathOutcome::Accept;
+        assert_eq!(accepts, x && g && answer);
+        // The entry message never carries the callback's answer.
+        let entry = BTreeMap::from([(k("x"), x), (k("g"), g)]);
+        let rt = Answer {
+            attached: BTreeSet::from([k("applies")]),
+            supplied: BTreeSet::from([k("r1")]),
+            r1: k("r1"),
+            answer,
+            calls: 0,
+        };
+        for run in runs(&plan, entry, rt) {
+            assert_eq!(run.accepted, accepts, "x={x} g={g} r1={answer}");
+            // The call runs where its guard holds, also on a message that
+            // then rejects; x false rejects without needing its answer.
+            assert_eq!(run.runtime.calls, usize::from(g));
+            seen.insert((x, g, answer, run.accepted));
+        }
+    }
+    // The same entry message accepts or rejects by the callback's answer.
+    assert!(seen.contains(&(true, true, true, true)) && seen.contains(&(true, true, false, false)));
+}
+
+/// A lookup whose answer decides acceptance; code attached at
+/// `lookup_ready` supplies `lookup_answer`. `READY` is how the guard holds.
+fn lookup(ready: &str) -> String {
+    format!(
+        "input eligible(); input lookup_answer(); input enabled(); input r();
+         relation base(); base();
+         relation lookup_ready(); {ready}
+         relation accepted(); accepted() :- eligible(), lookup_ready(), lookup_answer();
+         relation receipt(); receipt() :- r();
+         verification v {{ semantics: completion; hypothesis: accepted; decisions: []; assumptions: []; obligations: []; }}"
+    )
+}
+/// Every legal order on every message, against the checker: the answer is
+/// read only after the call at `lookup_ready`, which runs exactly where
+/// `lookup_ready` actually holds (`holds(enabled)`, its unique value on the
+/// message; never where only a provisional value would let it through).
+fn lookup_runs(
+    text: &str,
+    request: &str,
+    holds: impl Fn(bool) -> bool,
+) -> BTreeSet<(bool, bool, bool, usize)> {
+    let p = loaded(text);
+    let plan = ready(build(&p, &[ground(&p, request, &[])]));
+    let k = |s: &str| key(&p, s, &[]);
+    let Preparation::Ready(engine) = Engine::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Limits::default(),
+        QueryLimits::default(),
+    )
+    .unwrap() else {
+        panic!("not prepared")
+    };
+    let mut seen = BTreeSet::new();
+    for bits in 0..16 {
+        let [eligible, answer, enabled, r] = [0, 1, 2, 3].map(|i| bits & (1 << i) != 0);
+        let observed: RuntimePath = [
+            ("eligible", eligible),
+            ("lookup_answer", answer),
+            ("enabled", enabled),
+            ("r", r),
+        ]
+        .into_iter()
+        .map(|(n, v)| (ground(&p, n, &[]), v))
+        .collect();
+        let context = engine
+            .planning_context(&observed, &CheckOptions::default())
+            .unwrap()
+            .outcome;
+        let accepts = context == PathOutcome::Accept;
+        let ready_here = holds(enabled);
+        let entry: BTreeMap<AtomKey, bool> =
+            [("eligible", eligible), ("enabled", enabled), ("r", r)]
+                .into_iter()
+                .map(|(n, v)| (k(n), v))
+                .filter(|(k, _)| plan.inputs().contains(k))
+                .collect();
+        let rt = Answer {
+            attached: BTreeSet::from([k("lookup_ready")]),
+            supplied: BTreeSet::from([k("lookup_answer")]),
+            r1: k("lookup_answer"),
+            answer,
+            calls: 0,
+        };
+        let at = format!("eligible={eligible} answer={answer} enabled={enabled} r={r}");
+        for run in runs(&plan, entry, rt) {
+            assert_eq!(run.accepted, accepts, "{at}");
+            assert_eq!(run.runtime.calls, usize::from(ready_here), "{at}");
+            seen.insert((enabled, answer, run.accepted, run.runtime.calls));
+        }
+    }
+    seen
+}
+
+#[test]
+fn a_literal_guard_orders_the_answer_it_supplies_before_acceptance() {
+    for guard in ["lookup_ready();", "lookup_ready() :- base();"] {
+        for request in ["accepted", "receipt"] {
+            let text = lookup(guard);
+            let p = loaded(&text);
+            let plan = ready(build(&p, &[ground(&p, request, &[])]));
+            let k = |s: &str| key(&p, s, &[]);
+            // Recorded before acceptance even for an unrelated request, and
+            // the decision waits for it.
+            let nodes = &plan.root().nodes;
+            assert!(
+                nodes.contains_key(&k("lookup_ready")),
+                "{guard} {request}: {plan:?}"
+            );
+            assert!(
+                after(nodes, &k("accepted"), &k("lookup_ready")),
+                "{guard} {request}"
+            );
+            let seen = lookup_runs(&text, request, |_| true);
+            // The same message accepts or rejects by the answer.
+            assert!(
+                seen.iter().any(|s| s.2) && seen.iter().any(|s| !s.2),
+                "{seen:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_provisional_guard_never_calls_on_a_message_it_does_not_hold_on() {
+    // `lookup_ready` equals `enabled` on every message, though only H makes
+    // it a constant: a disabled message rejects without the call or its
+    // answer; on an enabled one the answer decides.
+    let text = lookup(
+        "lookup_ready() :- enabled(), lookup_ready(); lookup_ready() :- enabled(), !lookup_ready();",
+    );
+    let seen = lookup_runs(&text, "accepted", |enabled| enabled);
+    assert!(
+        seen.iter()
+            .all(|&(enabled, _, _, calls)| calls == usize::from(enabled)),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&(true, true, true, 1)) && seen.contains(&(true, false, false, 1)));
+    assert!(seen.contains(&(false, true, false, 0)));
+}
+
+/// k4: Funding's term reads `f`, which only Funding's own block gives
+/// (self-support); Auth is the other schema. A review task is guarded by
+/// Funding; its result feeds a processing output.
+const FUNDING: &str = "
+    input mti_200(); input f_carried(); input f_ten(); input review_result();
+    relation f_given(); relation f_readable(); relation f_is_ten();
+    f_readable() :- f_carried(), f_given();
+    f_is_ten() :- f_readable(), f_ten();
+    relation funding(); funding() :- mti_200(), f_is_ten();
+    relation auth(); auth() :- !mti_200();
+    f_given() :- funding();
+    relation leaf(); leaf() :- funding(); leaf() :- auth();
+    relation review_applies(); review_applies() :- funding();
+    relation outcome(); outcome() :- review_applies(), review_result();
+    verification v { semantics: completion; hypothesis: leaf; decisions: []; assumptions: []; obligations: []; }";
+/// Watches facts and calls only at `guard`, supplying `answer` for `result`.
+#[derive(Clone)]
+struct Tracer {
+    watched: BTreeSet<AtomKey>,
+    supplied: BTreeSet<AtomKey>,
+    guard: AtomKey,
+    result: AtomKey,
+    answer: bool,
+    calls: usize,
+}
+impl Runtime for Tracer {
+    fn attached(&self) -> &BTreeSet<AtomKey> {
+        &self.watched
+    }
+    fn supplied(&self) -> &BTreeSet<AtomKey> {
+        &self.supplied
+    }
+    fn call(&mut self, fact: &AtomKey) -> Vec<(AtomKey, bool)> {
+        if *fact != self.guard {
+            return vec![];
+        }
+        self.calls += 1;
+        vec![(self.result.clone(), self.answer)]
+    }
+    fn task(&mut self, _: &denotate_ir::QualifiedKey) -> Vec<(AtomKey, bool)> {
+        self.calls += 1;
+        vec![(self.result.clone(), self.answer)]
+    }
+    fn skipped(&mut self, results: &BTreeSet<AtomKey>) {
+        self.supplied.extend(results.iter().cloned());
+    }
+}
+fn name(k: &AtomKey) -> String {
+    denotate_plan::atom_json(k)["relation"]["named"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+fn shown(e: &Expression) -> String {
+    let reads: Vec<String> = e
+        .nodes
+        .iter()
+        .filter_map(|t| match t {
+            Term::Read(k) | Term::If { atom: k, .. } => Some(name(k)),
+            _ => None,
+        })
+        .collect();
+    match (&e.nodes[..], reads.is_empty()) {
+        ([Term::Constant(v)], _) => format!("constant {v}"),
+        _ => format!("reads {reads:?}"),
+    }
+}
+/// The plan on one message's path: the checks (constants assumed under H
+/// with their definitions) and how the call site is computed, by region.
+fn path_summary(plan: &Plan, entry: &BTreeMap<AtomKey, bool>, guard: &AtomKey) -> String {
+    let mut out = vec![];
+    let mut region = plan.root();
+    let mut taken = vec![];
+    fn site(nodes: &BTreeMap<AtomKey, Node>, guard: &AtomKey, label: &str, out: &mut Vec<String>) {
+        for n in nodes.values() {
+            match &n.operation {
+                Operation::Compute { expression, .. } if n.id == *guard => out.push(format!(
+                    "call site {} in {label}: {}",
+                    name(guard),
+                    shown(expression)
+                )),
+                Operation::Call { call, .. } => out.push(format!(
+                    "call node {} in {label}, after {:?}",
+                    call.task.name,
+                    n.inputs.iter().map(name).collect::<Vec<_>>()
+                )),
+                Operation::Split {
+                    on,
+                    when_true,
+                    when_false,
+                    ..
+                } => {
+                    for (v, arm) in [(true, when_true), (false, when_false)] {
+                        if let Some(arm) = arm {
+                            site(
+                                &arm.nodes,
+                                guard,
+                                &format!("{label}, join arm {}={v}", name(on)),
+                                out,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let accepted = loop {
+        site(&region.nodes, guard, "classification", &mut out);
+        match &region.next {
+            Next::Split {
+                on,
+                then,
+                otherwise,
+            } => {
+                let Some(&v) = entry.get(on) else {
+                    out.push(format!("splits on {}, not an entry value", name(on)));
+                    return format!("path {taken:?}; {}", out.join("; "));
+                };
+                taken.push(format!("{}={v}", name(on)));
+                region = if v { then } else { otherwise };
+            }
+            Next::Leaf {
+                checks, accepted, ..
+            } => {
+                for c in checks {
+                    out.push(format!(
+                        "assumed {} = {} (check: definition {})",
+                        name(&c.atom),
+                        c.value,
+                        shown(&c.definition)
+                    ));
+                }
+                break accepted.as_deref();
+            }
+        }
+    };
+    if let Some(a) = accepted {
+        site(&a.nodes, guard, "accepted region", &mut out);
+    }
+    format!("path {taken:?}; {}", out.join("; "))
+}
+fn trace(
+    text: &str,
+    request: &str,
+    guard: &str,
+    result: &str,
+    cases: &[(&str, &[(&str, bool)], bool)],
+) {
+    let p = loaded(text);
+    let plan = ready(build(&p, &[ground(&p, request, &[])]));
+    let k = |s: &str| key(&p, s, &[]);
+    let Preparation::Ready(engine) = Engine::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Limits::default(),
+        QueryLimits::default(),
+    )
+    .unwrap() else {
+        panic!("not prepared")
+    };
+    for (label, message, answer) in cases {
+        let observed: RuntimePath = message
+            .iter()
+            .chain([(result, *answer)].iter())
+            .map(|(n, v)| (ground(&p, n, &[]), *v))
+            .collect();
+        let checker = engine
+            .planning_context(&observed, &CheckOptions::default())
+            .unwrap()
+            .outcome;
+        let entry: BTreeMap<AtomKey, bool> = message.iter().map(|(n, v)| (k(n), *v)).collect();
+        let watched: BTreeSet<AtomKey> = plan
+            .nodes()
+            .iter()
+            .map(|n| n.id.clone())
+            .chain([k(guard)])
+            .collect();
+        let rt = Tracer {
+            watched,
+            supplied: BTreeSet::from([k(result)]),
+            guard: k(guard),
+            result: k(result),
+            answer: *answer,
+            calls: 0,
+        };
+        let runs = runs(&plan, entry.clone(), rt);
+        let calls: BTreeSet<usize> = runs.iter().map(|r| r.runtime.calls).collect();
+        let accepted: BTreeSet<bool> = runs.iter().map(|r| r.accepted).collect();
+        let first = &runs[0];
+        let order: Vec<String> = first
+            .resolved
+            .iter()
+            .map(|(f, v)| format!("{}={v}", name(f)))
+            .collect();
+        eprintln!(
+            "TRACE {label}: {}\n      resolved (first schedule) {order:?}\n      calls {calls:?} over {} schedules; accepted {accepted:?}; checker {checker:?}",
+            path_summary(&plan, &entry, &k(guard)),
+            runs.len()
+        );
+    }
+}
+
+/// Review probe: prints one trace per case (what the plan assumes, how the
+/// call site is computed, the calls over every schedule, the checker).
+/// `cargo test -p denotate-ir-text --test completion_recorded
+/// funding_and_lookup_traces -- --ignored --nocapture`
+#[test]
+#[ignore = "prints traces for review; asserts nothing"]
+fn funding_and_lookup_traces() {
+    let m = |c: bool, f10: bool| -> Vec<(&'static str, bool)> {
+        vec![("mti_200", true), ("f_carried", c), ("f_ten", f10)]
+    };
+    let (a, b) = (m(true, true), m(true, false));
+    trace(
+        FUNDING,
+        "outcome",
+        "review_applies",
+        "review_result",
+        &[
+            ("k4 200/10, review answers true", &a, true),
+            ("k4 200/10, review answers false", &a, false),
+            ("k4 200/7", &b, true),
+            (
+                "k4 mti 100",
+                &[("mti_200", false), ("f_carried", true), ("f_ten", false)],
+                true,
+            ),
+        ],
+    );
+    // The harder case: Funding classifies only with a positive review, read
+    // together with the guard whose call supplies it.
+    let needed = FUNDING.replace(
+        "leaf() :- funding();",
+        "leaf() :- funding(), review_applies(), review_result();",
+    );
+    assert_ne!(needed, FUNDING);
+    trace(
+        &needed,
+        "outcome",
+        "review_applies",
+        "review_result",
+        &[
+            ("k4b 200/10, review answers true", &a, true),
+            ("k4b 200/10, review answers false", &a, false),
+            ("k4b 200/7", &b, true),
+        ],
+    );
+    let lookup_text = lookup(
+        "lookup_ready() :- enabled(), lookup_ready(); lookup_ready() :- enabled(), !lookup_ready();",
+    );
+    let msg = |enabled: bool| -> Vec<(&'static str, bool)> {
+        vec![("eligible", true), ("enabled", enabled), ("r", false)]
+    };
+    let (on, off) = (msg(true), msg(false));
+    trace(
+        &lookup_text,
+        "accepted",
+        "lookup_ready",
+        "lookup_answer",
+        &[
+            ("lookup enabled, answer true", &on, true),
+            ("lookup enabled, answer false", &on, false),
+            ("lookup disabled", &off, true),
+            (
+                "lookup enabled, not eligible",
+                &[("eligible", false), ("enabled", true), ("r", false)],
+                true,
+            ),
+        ],
+    );
+}
+
+/// One scoped-H control: the program, the guard where code calls the task,
+/// the task's result, the relations the selected scope lists, and per message
+/// the calls expected (where the guard really holds) and the answer.
+struct Scoped {
+    name: &'static str,
+    text: String,
+    request: &'static str,
+    guard: &'static str,
+    result: &'static str,
+    listed: &'static [&'static str],
+    /// (label, inputs, callback answer, call expected)
+    cases: Vec<(&'static str, Vec<(&'static str, bool)>, bool, bool)>,
+}
+/// Every legal schedule of one case: the set of call counts and of verdicts,
+/// or the panic of an early read.
+fn scoped_case(
+    p: &LoadedProgram,
+    plan: &Plan,
+    c: &Scoped,
+    inputs: &[(&'static str, bool)],
+    answer: bool,
+) -> std::result::Result<(BTreeSet<usize>, BTreeSet<bool>, usize), String> {
+    let k = |s: &str| key(p, s, &[]);
+    let entry: BTreeMap<AtomKey, bool> = inputs.iter().map(|(n, v)| (k(n), *v)).collect();
+    let rt = Tracer {
+        watched: plan.nodes().iter().map(|n| n.id.clone()).collect(),
+        // A declared result is ready once its call ran, or absent once the
+        // call was skipped.
+        supplied: BTreeSet::new(),
+        // The call is the declared task's node, not code attached to a fact.
+        guard: k(c.result),
+        result: k(c.result),
+        answer,
+        calls: 0,
+    };
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runs(plan, entry, rt)))
+        .map_err(|e| {
+            e.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        })?;
+    Ok((
+        run.iter().map(|r| r.runtime.calls).collect(),
+        run.iter().map(|r| r.accepted).collect(),
+        run.len(),
+    ))
+}
+fn scoped_controls() -> Vec<Scoped> {
+    let k4b_direct = FUNDING.replace(
+        "leaf() :- funding();",
+        "leaf() :- funding(), review_applies(), review_result();",
+    );
+    let k4b_indirect = k4b_direct.replace(
+        "review_applies() :- funding();",
+        "review_applies() :- f_readable();",
+    );
+    // A third schema on mti 200 that does not admit f, disjoint from
+    // Funding (the DSL rejects overlapping siblings).
+    let third = k4b_direct
+        .replace(
+            "relation leaf();",
+            "input g(); relation third(); third() :- mti_200(), g(); relation leaf(); leaf() :- third();",
+        )
+        .replace("funding() :- mti_200(), f_is_ten();", "funding() :- mti_200(), !g(), f_is_ten();");
+    let m = |mti: bool, carried: bool, ten: bool| {
+        vec![("mti_200", mti), ("f_carried", carried), ("f_ten", ten)]
+    };
+    let k4_cases = |post: bool| {
+        vec![
+            ("mti 100", m(false, true, true), true, false),
+            ("200 unmatched", m(true, false, false), true, false),
+            ("200/7", m(true, true, false), true, false),
+            ("200/10 answer T", m(true, true, true), true, true),
+            ("200/10 answer F", m(true, true, true), false, true),
+        ]
+        .into_iter()
+        .map(move |(l, i, a, e)| (l, i, a, e && (post || true)))
+        .collect::<Vec<_>>()
+    };
+    let mut third_cases = k4_cases(false);
+    for (_, i, _, _) in &mut third_cases {
+        i.push(("g", false));
+    }
+    third_cases.push((
+        "200/10 third",
+        vec![
+            ("mti_200", true),
+            ("f_carried", true),
+            ("f_ten", true),
+            ("g", true),
+        ],
+        true,
+        false,
+    ));
+    third_cases.push((
+        "200 third",
+        vec![
+            ("mti_200", true),
+            ("f_carried", false),
+            ("f_ten", false),
+            ("g", true),
+        ],
+        true,
+        false,
+    ));
+    let two = "
+        input ten(); input review_result();
+        relation first(); relation second();
+        first() :- second(); second() :- first(), ten();
+        relation review_applies(); review_applies() :- first();
+        relation leaf(); leaf() :- first(), review_applies(), review_result();
+        verification v { semantics: completion; hypothesis: leaf; decisions: []; assumptions: []; obligations: []; }";
+    let negation = "
+        input x(); input y(); input z(); input review_result();
+        relation p(); p() :- p(), x(); p() :- z();
+        relation review_applies(); review_applies() :- !p(), y();
+        relation leaf(); leaf() :- !p(), review_applies(), review_result();
+        verification v { semantics: completion; hypothesis: leaf; decisions: []; assumptions: []; obligations: []; }";
+    let mut negation_cases = vec![];
+    for bits in 0..16 {
+        let [x, y, z, a] = [0, 1, 2, 3].map(|i| bits & (1 << i) != 0);
+        negation_cases.push(("x y z", vec![("x", x), ("y", y), ("z", z)], a, !z && y));
+    }
+    let lookup_text = lookup(
+        "lookup_ready() :- enabled(), lookup_ready(); lookup_ready() :- enabled(), !lookup_ready();",
+    );
+    let mut lookup_cases = vec![];
+    for (l, eligible, enabled) in [
+        ("enabled", true, true),
+        ("disabled", true, false),
+        ("enabled, not eligible", false, true),
+    ] {
+        for a in [true, false] {
+            lookup_cases.push((
+                l,
+                vec![("eligible", eligible), ("enabled", enabled), ("r", false)],
+                a,
+                // Before acceptance only where the decision needs the answer.
+                enabled && eligible,
+            ));
+        }
+    }
+    vec![
+        Scoped {
+            name: "k4 (review after acceptance)",
+            text: FUNDING.to_owned(),
+            request: "outcome",
+            guard: "review_applies",
+            result: "review_result",
+            listed: &["f_given"],
+            cases: k4_cases(true),
+        },
+        Scoped {
+            name: "k4b direct",
+            text: k4b_direct,
+            request: "outcome",
+            guard: "review_applies",
+            result: "review_result",
+            listed: &["f_given"],
+            cases: k4_cases(false),
+        },
+        Scoped {
+            name: "k4b indirect",
+            text: k4b_indirect,
+            request: "outcome",
+            guard: "review_applies",
+            result: "review_result",
+            listed: &["f_given"],
+            cases: k4_cases(false),
+        },
+        Scoped {
+            name: "third 200 schema",
+            text: third,
+            request: "outcome",
+            guard: "review_applies",
+            result: "review_result",
+            listed: &["f_given"],
+            cases: third_cases,
+        },
+        Scoped {
+            name: "two admissions",
+            text: two.to_owned(),
+            request: "leaf",
+            guard: "review_applies",
+            result: "review_result",
+            listed: &["first", "second"],
+            cases: [false, true]
+                .into_iter()
+                .flat_map(|ten| [true, false].map(move |a| ("ten", vec![("ten", ten)], a, ten)))
+                .collect(),
+        },
+        Scoped {
+            name: "provisional false under negation",
+            text: negation.to_owned(),
+            request: "leaf",
+            guard: "review_applies",
+            result: "review_result",
+            listed: &["p"],
+            cases: negation_cases,
+        },
+        Scoped {
+            name: "admission excluded by a downstream equation",
+            text: "
+                input eligible(); input review_result();
+                relation admission(); admission() :- admission();
+                relation review_applies(); review_applies() :- admission();
+                relation conflict(); conflict() :- admission(), !eligible(), !conflict();
+                relation leaf(); leaf() :- admission(), review_applies(), review_result(), !conflict();
+                verification v { semantics: completion; hypothesis: leaf; decisions: []; assumptions: []; obligations: []; }
+            ".to_owned(),
+            request: "leaf",
+            guard: "review_applies",
+            result: "review_result",
+            listed: &["admission"],
+            // With eligible=false, admission=true would require conflict = !conflict.
+            // The only reading has admission=false for either callback answer.
+            cases: [false, true]
+                .into_iter()
+                .flat_map(|eligible| {
+                    [false, true].map(move |answer| {
+                        ("eligibility", vec![("eligible", eligible)], answer, eligible)
+                    })
+                })
+                .collect(),
+        },
+        Scoped {
+            name: "lookup",
+            text: lookup_text,
+            request: "accepted",
+            guard: "lookup_ready",
+            result: "lookup_answer",
+            listed: &[],
+            cases: lookup_cases,
+        },
+    ]
+}
+
+#[test]
+fn a_scoped_hypothesis_explores_and_never_concludes() {
+    let mut failures = vec![];
+    for c in scoped_controls() {
+        let p = loaded(&c.text);
+        let k = |s: &str| key(&p, s, &[]);
+        let Preparation::Ready(engine) = Engine::prepare(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            &Limits::default(),
+            QueryLimits::default(),
+        )
+        .unwrap() else {
+            panic!("not prepared")
+        };
+        let listed: BTreeSet<_> = c.listed.iter().map(|r| k(r).relation).collect();
+        for (scope_name, scope) in [
+            ("omitted", None),
+            ("empty", Some(BTreeSet::new())),
+            ("selected", Some(listed.clone())),
+        ] {
+            let options = Options {
+                hypothesis_settles: scope,
+                ..Options::default()
+            };
+            // The task's answer is its declared result: never read or split
+            // on before its call.
+            let review = denotate_plan::Task {
+                key: denotate_ir::QualifiedKey::new("", "task"),
+                when: Some(ground(&p, c.guard, &[])),
+                arguments: vec![],
+                results: vec![ground(&p, c.result, &[])],
+                sources: BTreeSet::new(),
+            };
+            let built = Planner::prepare(
+                &p.corpus,
+                &p.domains,
+                &p.keys,
+                p.corpus.verifications().next().unwrap().id,
+                &Limits::default(),
+                Default::default(),
+            )
+            .unwrap()
+            .build_with_tasks(
+                &[Output {
+                    atom: ground(&p, c.request, &[]),
+                    priority: 0,
+                }],
+                &[review],
+                &options,
+            )
+            .unwrap();
+            let Build::Ready(plan) = built else {
+                eprintln!(
+                    "SCOPED {} [{scope_name}]: no plan: {:.3000}",
+                    c.name,
+                    format!("{built:?}")
+                );
+                if scope_name == "selected" {
+                    failures.push(format!("{} [selected]: no plan", c.name));
+                }
+                continue;
+            };
+            let assumed: Vec<String> = plan
+                .assumed_before_acceptance()
+                .iter()
+                .filter(|(_, a)| !a.is_empty())
+                .map(|(path, a)| {
+                    format!(
+                        "{:?} -> {:?}",
+                        path.iter()
+                            .map(|(k, v)| format!("{}={v}", name(k)))
+                            .collect::<Vec<_>>(),
+                        a.iter()
+                            .map(|(k, v)| format!("{}={v}", name(k)))
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .collect();
+            eprintln!(
+                "SCOPED {} [{scope_name}]: {} nodes, {} splits; assumed {assumed:?}",
+                c.name,
+                plan.nodes().len(),
+                plan.splits()
+            );
+            for (label, inputs, answer, expected) in &c.cases {
+                let observed: RuntimePath = inputs
+                    .iter()
+                    .chain([(c.result, *answer)].iter())
+                    .map(|(n, v)| (ground(&p, n, &[]), *v))
+                    .collect();
+                let accepts = engine
+                    .planning_context(&observed, &CheckOptions::default())
+                    .unwrap()
+                    .outcome
+                    == PathOutcome::Accept;
+                let entry: BTreeMap<_, _> = inputs.iter().map(|(n, v)| (k(n), *v)).collect();
+                let line = match scoped_case(&p, &plan, &c, inputs, *answer) {
+                    Ok((calls, verdicts, schedules)) => {
+                        let ok = calls == BTreeSet::from([usize::from(*expected)])
+                            && verdicts == BTreeSet::from([accepts]);
+                        if !ok && scope_name == "selected" {
+                            failures.push(format!("{} {label} {inputs:?} answer {answer}: calls {calls:?} verdicts {verdicts:?}, expected call {expected} accept {accepts}", c.name));
+                        }
+                        format!(
+                            "calls {calls:?} (expected {}), accepted {verdicts:?} (checker {accepts}), {schedules} schedules{}",
+                            usize::from(*expected),
+                            if ok { "" } else { "  <-- WRONG" }
+                        )
+                    }
+                    Err(e) => {
+                        if scope_name == "selected" {
+                            failures.push(format!("{} {label}: {e}", c.name));
+                        }
+                        format!("early read: {e}")
+                    }
+                };
+                eprintln!(
+                    "    {label} {:?} answer {answer}: {line}\n      {}",
+                    inputs
+                        .iter()
+                        .map(|(n, v)| format!("{n}={v}"))
+                        .collect::<Vec<_>>(),
+                    path_summary(&plan, &entry, &k(c.guard))
+                );
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Independent enumeration for the joint-compatibility query: every input
+/// assignment extending `pins`, and for each, whether some assignment of the
+/// derived atoms satisfies every completion equation and `literals`.
+/// Returns the input assignments with no such interpretation.
+fn uncovered(
+    engine: &Engine,
+    pins: &[(GroundAtom, bool)],
+    literals: &[(GroundAtom, bool)],
+) -> Vec<BTreeMap<GroundAtom, bool>> {
+    let g = engine.original_program();
+    let inputs: Vec<GroundAtom> = g.input_atoms().cloned().collect();
+    let derived: Vec<GroundAtom> = g.atoms().filter(|a| !inputs.contains(a)).cloned().collect();
+    let rules: Vec<_> = g.rules().collect();
+    let mut out = vec![];
+    for bits in 0..(1u32 << inputs.len()) {
+        let world: BTreeMap<GroundAtom, bool> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.clone(), bits & (1 << i) != 0))
+            .collect();
+        if pins.iter().any(|(a, v)| world[a] != *v) {
+            continue;
+        }
+        let covered = (0..(1u32 << derived.len())).any(|d| {
+            let mut v = world.clone();
+            for (i, a) in derived.iter().enumerate() {
+                v.insert(a.clone(), d & (1 << i) != 0);
+            }
+            let holds = |x: &GroundAtom| v[x];
+            derived.iter().all(|a| {
+                let body = rules.iter().filter(|r| r.head.atom == *a).any(|r| {
+                    r.body.iter().all(|l| {
+                        holds(&l.term.atom)
+                            == matches!(l.polarity, denotate_check::Polarity::Positive)
+                    })
+                });
+                body == holds(a)
+            }) && literals.iter().all(|(a, b)| v[a] == *b)
+        });
+        if !covered {
+            out.push(world);
+        }
+    }
+    out
+}
+
+#[test]
+fn joint_compatibility_agrees_with_enumeration() {
+    let program = |body: &str| {
+        format!(
+            "{body} verification v {{ semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }}"
+        )
+    };
+    let cases: Vec<(&str, String, Vec<(&str, bool)>, Vec<(&str, bool)>)> = vec![
+        // An empty conjunction is ordinary classification totality.
+        (
+            "odd loop, empty",
+            program("input bad(); relation x(); x() :- !x(), bad(); relation h(); h() :- x();"),
+            vec![],
+            vec![],
+        ),
+        // An acyclic definition queried against a value it can contradict.
+        (
+            "acyclic admission true",
+            program(
+                "input eligible(); relation admission(); admission() :- eligible(); relation h(); h() :- admission();",
+            ),
+            vec![],
+            vec![("admission", true)],
+        ),
+        (
+            "acyclic admission false",
+            program(
+                "input eligible(); relation admission(); admission() :- eligible(); relation h(); h() :- admission();",
+            ),
+            vec![],
+            vec![("admission", false)],
+        ),
+        (
+            "acyclic admission true, eligible pinned",
+            program(
+                "input eligible(); relation admission(); admission() :- eligible(); relation h(); h() :- admission();",
+            ),
+            vec![("eligible", true)],
+            vec![("admission", true)],
+        ),
+    ];
+    let two = program(
+        "input eligible(); relation a1(); a1() :- a1(); relation a2(); a2() :- a2();
+         relation c(); c() :- a1(), a2(), !eligible(), !c();
+         relation h(); h() :- a1(), a2(), !c();",
+    );
+    let negative = program(
+        "input x(); input z(); relation p(); p() :- p(), x(); p() :- z(); relation h(); h() :- !p();",
+    );
+    let mut cases = cases;
+    // H itself can be an input. Without H both of its values are permitted,
+    // and the classification equations need no producer to support either.
+    for value in [false, true] {
+        cases.push((
+            "free input literal",
+            program("input h();"),
+            vec![],
+            vec![("h", value)],
+        ));
+    }
+    // Each admission alone is possible; together they exclude eligible=false.
+    cases.push((
+        "first admission alone",
+        two.clone(),
+        vec![],
+        vec![("a1", true)],
+    ));
+    cases.push((
+        "second admission alone",
+        two.clone(),
+        vec![],
+        vec![("a2", true)],
+    ));
+    cases.push((
+        "both admissions",
+        two.clone(),
+        vec![],
+        vec![("a1", true), ("a2", true)],
+    ));
+    cases.push((
+        "negative literal",
+        negative.clone(),
+        vec![],
+        vec![("p", false)],
+    ));
+    cases.push((
+        "negative literal, z pinned false",
+        negative.clone(),
+        vec![("z", false)],
+        vec![("p", false)],
+    ));
+    let mut seen = BTreeSet::new();
+    for (label, text, pins, literals) in &cases {
+        let p = loaded(text);
+        let Preparation::Ready(engine) = Engine::prepare(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            &Limits::default(),
+            QueryLimits::default(),
+        )
+        .unwrap() else {
+            panic!("not prepared")
+        };
+        let pins: Vec<(GroundAtom, bool)> =
+            pins.iter().map(|(n, v)| (ground(&p, n, &[]), *v)).collect();
+        let literals: Vec<(GroundAtom, bool)> = literals
+            .iter()
+            .map(|(n, v)| (ground(&p, n, &[]), *v))
+            .collect();
+        let expected = uncovered(&engine, &pins, &literals);
+        let path: RuntimePath = pins.iter().cloned().collect();
+        let answer = engine
+            .planning_classification_compatible(&path, &literals, &CheckOptions::default())
+            .unwrap();
+        match answer {
+            Search::None => assert!(
+                expected.is_empty(),
+                "{label}: proved, but {expected:?} have none"
+            ),
+            Search::Exists(world) => {
+                assert!(
+                    !expected.is_empty(),
+                    "{label}: a world, but every message is covered"
+                );
+                // The world is an actual uncovered message.
+                let inputs: BTreeMap<GroundAtom, bool> = engine
+                    .original_program()
+                    .input_atoms()
+                    .map(|a| (a.clone(), world.present.contains(a)))
+                    .collect();
+                assert!(expected.contains(&inputs), "{label}: {inputs:?} is covered");
+            }
+            other => panic!("{label}: {other:?}"),
+        }
+        if literals.is_empty() {
+            // Agrees with ordinary classification totality.
+            let total = engine
+                .planning_classification_total(&path, &CheckOptions::default())
+                .unwrap();
+            assert_eq!(
+                matches!(total, Search::None),
+                expected.is_empty(),
+                "{label}"
+            );
+        }
+        seen.insert((*label, expected.is_empty()));
+    }
+    // Both outcomes occur, and both admissions together fail where each alone holds.
+    assert!(
+        seen.contains(&("first admission alone", true))
+            && seen.contains(&("both admissions", false))
+    );
+    assert!(
+        seen.contains(&("negative literal", false))
+            && seen.contains(&("negative literal, z pinned false", true))
+    );
+    // A cutoff gives no certificate.
+    let p = loaded(&two);
+    let Preparation::Ready(engine) = Engine::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Limits::default(),
+        QueryLimits::default(),
+    )
+    .unwrap() else {
+        panic!("not prepared")
+    };
+    let literals = vec![(ground(&p, "a1", &[]), true), (ground(&p, "a2", &[]), true)];
+    let cut = engine
+        .planning_classification_compatible(
+            &RuntimePath::new(),
+            &literals,
+            &CheckOptions {
+                max_worlds: 0,
+                ..CheckOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(cut, Search::Inconclusive(_)), "{cut:?}");
+}
+
+#[test]
+fn compatibility_distinguishes_out_of_scope_from_known_false() {
+    let p = loaded(
+        "relation outside(); outside(); relation h();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let Preparation::Ready(engine) = Engine::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Limits::default(),
+        QueryLimits::default(),
+    )
+    .unwrap() else {
+        panic!("not prepared")
+    };
+    for value in [false, true] {
+        let result = engine.planning_classification_compatible(
+            &RuntimePath::new(),
+            &[(ground(&p, "outside", &[]), value)],
+            &CheckOptions::default(),
+        );
+        assert!(
+            matches!(result, Err(denotate_check::CheckError::InvalidRequest(_))),
+            "{result:?}"
+        );
+    }
+    // The hypothesis itself belongs to the cone even when it has no producers.
+    for value in [false, true] {
+        let answer = engine
+            .planning_classification_compatible(
+                &RuntimePath::new(),
+                &[(ground(&p, "h", &[]), value)],
+                &CheckOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                (value, &answer),
+                (false, Search::None) | (true, Search::Exists(_))
+            ),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_compatibility_counterexample_respects_the_split_depth() {
+    let p = loaded(
+        "input eligible(); relation admission(); admission() :- admission();
+         relation conflict(); conflict() :- admission(), !eligible(), !conflict();
+         relation h(); h() :- admission(), !conflict();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let mut options = Options {
+        max_split_depth: 0,
+        hypothesis_settles: Some(BTreeSet::from([key(&p, "admission", &[]).relation])),
+        ..Options::default()
+    };
+    let output = [ground(&p, "h", &[])];
+    let capped = build_with(&p, &output, &options);
+    let Build::Problem(problem) = capped else {
+        panic!("a split is required: {capped:?}");
+    };
+    assert!(
+        matches!(
+            *problem,
+            denotate_plan::completion::Problem::Unresolved { .. }
+        ),
+        "{problem:?}"
+    );
+    options.max_split_depth = 1;
+    let allowed = ready(build_with(&p, &output, &options));
+    assert!(
+        matches!(&allowed.root().next, Next::Split { on, .. } if *on == key(&p, "eligible", &[]))
+    );
+    options.meaning.max_worlds = 0;
+    assert!(matches!(
+        build_with(&p, &output, &options),
+        Build::Problem(_)
+    ));
 }

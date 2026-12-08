@@ -2019,9 +2019,10 @@ The completion planner uses the following placement rules.
 A requested output is the endpoint of a completion plan. The plan records the
 named ground facts leading to it: every derived fact of the output's cone that
 an accepted path settles has a node there, including an authored fact or one
-whose value is known when planning. In accepted processing it runs after the
-facts its live rules read. Before acceptance, ordering follows the reads left
-in the executable expressions after folding.
+whose value is known when planning, and runs after the facts its live rules
+read, before acceptance as after it. The facts the acceptance decision reads are
+recorded whatever the request: a guard whose call supplies an answer the
+decision reads keeps its place and its order.
 A code generator locates facts by semantic key and decides which carry
 instructions, such as a synchronous call where a readiness fact is true.
 Readiness is ordinary library rules; the program carries no descriptor,

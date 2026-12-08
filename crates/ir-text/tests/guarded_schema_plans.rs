@@ -842,3 +842,154 @@ fn a_program_from_the_environment_agrees_with_the_checker() {
     );
     eprintln!("{file}: {samples} samples, {accepted} accepted");
 }
+
+/// Scoped-H prototype comparison on the rehearsal control: the baseline,
+/// nothing listed, and `accepted_field` listed. Prints size, splits and
+/// oracle calls; each ready plan must still agree with the checker.
+#[test]
+#[ignore = "scoped-H prototype report; prints sizes (about 50 s)"]
+fn the_rehearsal_control_under_a_scoped_hypothesis() {
+    let text = include_str!("fixtures/guarded-schema/rehearsal.den");
+    let p = loaded(text);
+    let outs = outputs(&p);
+    let listed =
+        std::collections::BTreeSet::from([denotate_check::AtomKey::from_atom(&p.keys, &outs[0])
+            .unwrap()
+            .relation]);
+    for (name, scope) in [
+        ("omitted", None),
+        ("empty", Some(std::collections::BTreeSet::new())),
+        ("accepted_field", Some(listed)),
+    ] {
+        let mut bounds = Bounds::defaults();
+        bounds.options.hypothesis_settles = scope;
+        match build_with(&p, &outs, &bounds) {
+            Build::Ready(plan) => {
+                let accepted = parity_with(text, 48, 4, &bounds);
+                eprintln!(
+                    "REHEARSAL [{name}]: {} computations, {} splits, {} joins, {} oracle calls; parity ok, {accepted} of 48 accepted",
+                    plan.nodes().len(),
+                    plan.splits(),
+                    plan.joins(),
+                    plan.oracle_calls()
+                );
+            }
+            other => {
+                eprintln!("REHEARSAL [{name}]: no plan: {:.300}", format!("{other:?}"));
+                // What it needs: the same build with generous allowances.
+                bounds.options.max_oracle_calls = 20_000;
+                bounds.options.max_splits = 4_096;
+                match build_with(&p, &outs, &bounds) {
+                    Build::Ready(plan) => {
+                        let accepted = parity_with(text, 48, 4, &bounds);
+                        eprintln!(
+                            "REHEARSAL [{name}, raised allowances]: {} computations, {} splits, {} joins, {} oracle calls; parity ok, {accepted} of 48 accepted",
+                            plan.nodes().len(),
+                            plan.splits(),
+                            plan.joins(),
+                            plan.oracle_calls()
+                        );
+                    }
+                    other => eprintln!(
+                        "REHEARSAL [{name}, raised allowances]: no plan: {:.300}",
+                        format!("{other:?}")
+                    ),
+                }
+            }
+        }
+    }
+}
+
+mod layer_one;
+
+/// Layer-1 sample on the rehearsal control: a fixed sample of permitted
+/// observations, each checked with the shared harness (verdict, outputs,
+/// joint traces, split structure). Prints sample size, failures and cost.
+#[test]
+#[ignore = "layer-1 report; prints cost (about a minute)"]
+fn the_rehearsal_layer_one_sample() {
+    let text = include_str!("fixtures/guarded-schema/rehearsal.den");
+    let p = loaded(text);
+    let outs = outputs(&p);
+    let engine = layer_one::prepared(&p);
+    let rules = layer_one::Rules::new(&p, &engine);
+    let inputs: Vec<GroundAtom> = engine.original_program().input_atoms().cloned().collect();
+    let groups = engine.planning_input_groups().unwrap();
+    let options = CheckOptions::default();
+    let mut rng = Lcg(0x5eed);
+    let mut sample = vec![];
+    while sample.len() < 12 {
+        let mut path: RuntimePath = inputs
+            .iter()
+            .map(|a| (a.clone(), rng.next(4) == 0))
+            .collect();
+        for (exact, members) in &groups {
+            for m in members {
+                path.insert(m.clone(), false);
+            }
+            if *exact || rng.next(4) != 0 {
+                let m = &members[rng.next(members.len() as u64) as usize];
+                path.insert(m.clone(), true);
+            }
+        }
+        if engine.planning_context(&path, &options).unwrap().outcome
+            != PathOutcome::NoPermittedInputs
+        {
+            sample.push(path);
+        }
+    }
+    let listed = BTreeSet::from([AtomKey::from_atom(&p.keys, &outs[0]).unwrap().relation]);
+    for (name, scope, gated) in [
+        ("baseline", None, false),
+        ("gated", None, true),
+        ("accepted_field+gated", Some(listed), true),
+    ] {
+        let started = std::time::Instant::now();
+        let mut bounds = Bounds::defaults();
+        bounds.options.hypothesis_settles = scope;
+        bounds.options.gated_splits = gated;
+        let built = build_with(&p, &outs, &bounds);
+        let Build::Ready(plan) = built else {
+            eprintln!(
+                "REHEARSAL L1 [{name}]: no plan at defaults ({:?}): {:.600}",
+                started.elapsed(),
+                format!("{built:?}")
+            );
+            continue;
+        };
+        let planned = started.elapsed();
+        let mut cache = BTreeMap::new();
+        let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+        let mut first = None;
+        for obs in &sample {
+            let (v, _) = layer_one::check(&p, &engine, &rules, &plan, obs, &mut cache);
+            *tally
+                .entry(
+                    if v.accepted {
+                        "accepted"
+                    } else if v.no_meaning {
+                        "no meaning"
+                    } else {
+                        "rejected"
+                    }
+                    .into(),
+                )
+                .or_default() += 1;
+            for f in &v.failures {
+                *tally
+                    .entry(f.split(':').next().unwrap_or(f).to_owned())
+                    .or_default() += 1;
+                first.get_or_insert_with(|| f.clone());
+            }
+        }
+        eprintln!(
+            "REHEARSAL L1 [{name}]: {} computations, {} splits, {} oracle calls, planned in {planned:?}; sample {} checked in {:?}; {tally:?}; first {:.300}",
+            plan.nodes().len(),
+            plan.splits(),
+            plan.oracle_calls(),
+            sample.len(),
+            started.elapsed() - planned,
+            format!("{first:?}")
+        );
+    }
+}

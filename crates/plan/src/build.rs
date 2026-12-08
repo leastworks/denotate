@@ -32,6 +32,19 @@ pub struct Options {
     /// unavailable closure (at least one), since each candidate settles that
     /// closure in its arms (provisional).
     pub local_split_work: usize,
+    /// Completion plans, experimental: the relations whose facts
+    /// classification may give a value proved only under H (provisional,
+    /// checked at the leaf), and only once no observation separates the
+    /// remaining messages. `None` keeps every such value eligible (the
+    /// baseline); a value proved without H on a total path is always eligible.
+    pub hypothesis_settles: Option<BTreeSet<denotate_ir::RelationKey>>,
+    /// Completion plans, experimental (layer 1, obligation 1): split on a
+    /// free variable only where a rule of the path's phase reads it (C(H)
+    /// before acceptance, the processing scope after) with every derived
+    /// premise (its gate) already published with that rule's polarity. A join
+    /// on a free variable takes its gate as inputs, so the gate precedes it in
+    /// the exported partial order.
+    pub gated_splits: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -47,6 +60,8 @@ impl Default for Options {
             probe_conflicts: 20_000,
             probe_propagations: 20_000_000,
             local_split_work: 1 << 16,
+            hypothesis_settles: None,
+            gated_splits: false,
         }
     }
 }

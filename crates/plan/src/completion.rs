@@ -86,6 +86,8 @@ pub struct Plan {
     produced_inputs: BTreeSet<AtomKey>,
     outputs: BTreeMap<AtomKey, u32>,
     root: Region,
+    assumed: Vec<(PathFacts, PathFacts)>,
+    oracle_calls: usize,
 }
 impl Plan {
     /// Entry inputs: available before any operation runs.
@@ -101,6 +103,15 @@ impl Plan {
     }
     pub fn root(&self) -> &Region {
         &self.root
+    }
+    /// Experimental report: the constants classification substituted on each
+    /// leaf's path (pins), before acceptance. Not exported.
+    pub fn assumed_before_acceptance(&self) -> &[(PathFacts, PathFacts)] {
+        &self.assumed
+    }
+    /// Experimental report: the checker questions construction asked.
+    pub fn oracle_calls(&self) -> usize {
+        self.oracle_calls
     }
     /// The terminal when the plan has no split (a single path).
     pub fn terminal(&self) -> Option<&Terminal> {
@@ -446,15 +457,16 @@ impl<'a> Planner<'a> {
         let mut output_scope = g
             .dependency_cone(roots.iter().cloned(), &self.limits)?
             .facts;
-        // The facts leading to the requested outputs: each one a path settles
-        // is recorded there, in its source order.
+        output_scope.extend(classification_scope.iter().cloned());
+        // The facts leading to the requested outputs and to the acceptance
+        // decision, whatever the request: each one a path settles is recorded
+        // there, in its source order.
         let input_atoms: BTreeSet<&GroundAtom> = g.input_atoms().collect();
         let record = output_scope
             .iter()
             .filter(|a| !input_atoms.contains(a))
             .map(|a| AtomKey::from_atom(self.keys, a))
             .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        output_scope.extend(classification_scope.iter().cloned());
         // The driver sequences the output scope and the guards and arguments
         // of all declared tasks. Checker scopes use the live cones.
         // Tasks reached from C(H) can be
@@ -703,6 +715,8 @@ impl<'a> Planner<'a> {
             outputs: requested,
 
             root,
+            assumed: std::mem::take(&mut driver.assumed),
+            oracle_calls: driver.calls_made(),
         }))
     }
 }
