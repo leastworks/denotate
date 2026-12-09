@@ -1,21 +1,15 @@
 #![allow(dead_code)]
-//! Shared layer-1 harness. Layer 1: a completion plan's meaning, with every free variable given.
-//! On each complete observation the plan runs once (a test-only value
-//! trace); its verdict and requested values agree with the checker, the
-//! signed values it publishes before acceptance extend to one interpretation
-//! of C(H) without H, and on accepted observations those values with the
-//! processing ones extend to one interpretation under H. A split on a free
-//! variable needs a reading rule of the split's phase (in the program cone of
-//! H before acceptance, of H and the requested outputs after) whose derived
-//! premises (its gate) are published with that rule's polarity before the
-//! split; a split on a derived fact needs its value published before the
-//! split. "Before" is the exported partial order: everything earlier regions
-//! published, and inside a region the nodes a join reaches through its inputs.
+//! Shared layer-1 harness for completion plans (plan 010). Each permitted
+//! assignment runs in both orders. The verdict agrees with the checker on H's
+//! cone, with no-meaning and ambiguity refused before export. Every proof step
+//! is checked against its pre-step context, every settled value agrees with
+//! its fact's rules where the run's values decide them, and an accepted or
+//! hypothesis-free complete run extends to a whole-program interpretation.
 use denotate_check::{AtomKey, GroundAtom, Limits, completion_query::*};
 use denotate_ir_text::*;
 use denotate_plan::{
-    Expression, Node, Operation, Options, Output, Term,
-    completion::{AcceptedNext, Build, Next, Plan, Planner, Terminal},
+    Options, Order,
+    completion::{Block, Build, End, Execution, Outcome, Plan, Planner, Step},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,28 +35,6 @@ pub fn ground(p: &LoadedProgram, relation: &str, args: &[&str]) -> GroundAtom {
 pub fn key(p: &LoadedProgram, relation: &str, args: &[&str]) -> AtomKey {
     AtomKey::from_atom(&p.keys, &ground(p, relation, args)).unwrap()
 }
-pub fn build(p: &LoadedProgram, outputs: &[GroundAtom], options: &Options) -> Build {
-    Planner::prepare(
-        &p.corpus,
-        &p.domains,
-        &p.keys,
-        p.corpus.verifications().next().unwrap().id,
-        &Limits::default(),
-        Default::default(),
-    )
-    .unwrap()
-    .build(
-        &outputs
-            .iter()
-            .map(|a| Output {
-                atom: a.clone(),
-                priority: 0,
-            })
-            .collect::<Vec<_>>(),
-        options,
-    )
-    .unwrap()
-}
 pub fn label(k: &AtomKey) -> String {
     let rel = denotate_plan::atom_json(k)["relation"]["named"]["name"]
         .as_str()
@@ -84,415 +56,6 @@ pub fn label(k: &AtomKey) -> String {
     }
 }
 
-fn evaluate(e: &Expression, values: &BTreeMap<AtomKey, bool>) -> bool {
-    let mut parts: Vec<bool> = Vec::new();
-    for t in &e.nodes {
-        let v = match t {
-            Term::Constant(v) => *v,
-            Term::Read(k) => *values
-                .get(k)
-                .unwrap_or_else(|| panic!("{} read before it was published", label(k))),
-            Term::Not(i) => !parts[*i],
-            Term::And(xs) => xs.iter().all(|i| parts[*i]),
-            Term::Or(xs) => xs.iter().any(|i| parts[*i]),
-            Term::If {
-                atom,
-                when_true,
-                when_false,
-            } => {
-                if values[atom] {
-                    parts[*when_true]
-                } else {
-                    parts[*when_false]
-                }
-            }
-        };
-        parts.push(v);
-    }
-    parts[e.root]
-}
-
-/// The program's rules in key terms, with which atoms are free variables.
-pub struct Rules {
-    rules: Vec<(AtomKey, Vec<(AtomKey, bool)>)>,
-    inputs: BTreeSet<AtomKey>,
-    of_key: BTreeMap<AtomKey, GroundAtom>,
-}
-impl Rules {
-    pub fn new(p: &LoadedProgram, engine: &Engine) -> Self {
-        let g = engine.original_program();
-        let key = |a: &GroundAtom| AtomKey::from_atom(&p.keys, a).unwrap();
-        Self {
-            rules: g
-                .rules()
-                .map(|r| {
-                    (
-                        key(&r.head.atom),
-                        r.body
-                            .iter()
-                            .map(|l| {
-                                (
-                                    key(&l.term.atom),
-                                    matches!(l.polarity, denotate_check::Polarity::Positive),
-                                )
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
-            inputs: g.input_atoms().map(key).collect(),
-            of_key: g.atoms().map(|a| (key(a), a.clone())).collect(),
-        }
-    }
-    /// The derived facts whose rules `roots` depend on, the roots included.
-    fn cone(&self, roots: impl IntoIterator<Item = AtomKey>) -> BTreeSet<AtomKey> {
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<AtomKey> = roots.into_iter().collect();
-        while let Some(a) = stack.pop() {
-            if self.inputs.contains(&a) || !seen.insert(a.clone()) {
-                continue;
-            }
-            for (head, body) in &self.rules {
-                if *head == a {
-                    stack.extend(body.iter().map(|(b, _)| b.clone()));
-                }
-            }
-        }
-        seen
-    }
-    /// Whether a split on `on` is justified by the facts published before it,
-    /// with reading rules whose heads are in `heads`.
-    fn split_ok(
-        &self,
-        on: &AtomKey,
-        before: &BTreeMap<AtomKey, bool>,
-        heads: &BTreeSet<AtomKey>,
-    ) -> bool {
-        if !self.inputs.contains(on) {
-            return before.contains_key(on);
-        }
-        self.rules.iter().any(|(head, body)| {
-            heads.contains(head)
-                && body.iter().any(|(b, _)| b == on)
-                && body
-                    .iter()
-                    .all(|(c, p)| self.inputs.contains(c) || before.get(c) == Some(p))
-        })
-    }
-}
-
-/// One run of the plan on a complete observation.
-#[derive(Debug, Default)]
-pub struct Trace {
-    pub accepted: bool,
-    pub classification: BTreeMap<AtomKey, bool>,
-    pub processing: BTreeMap<AtomKey, bool>,
-    /// Splits with no justified read: (kind, variable).
-    pub unjustified: Vec<String>,
-    pub splits: usize,
-}
-struct Runner<'a> {
-    rules: &'a Rules,
-    /// Heads of the reading rules before acceptance (the cone of H) and after
-    /// it (the cones of H and the requested outputs).
-    classifying: BTreeSet<AtomKey>,
-    accepting: BTreeSet<AtomKey>,
-}
-impl Runner<'_> {
-    /// Every node of a region, in one order its inputs allow; a join runs its
-    /// selected arm (whose facts are published too) after checking its split
-    /// against `before` (the facts published before the region started) and
-    /// the region's nodes it reaches through its inputs, whatever this order.
-    fn nodes(
-        &self,
-        nodes: &BTreeMap<AtomKey, Node>,
-        values: &mut BTreeMap<AtomKey, bool>,
-        published: &mut BTreeMap<AtomKey, bool>,
-        before: &BTreeMap<AtomKey, bool>,
-        heads: &BTreeSet<AtomKey>,
-        t: &mut Trace,
-    ) {
-        // Facts each executed node published (a join: its arm's too).
-        let mut by_node: BTreeMap<&AtomKey, BTreeMap<AtomKey, bool>> = BTreeMap::new();
-        let mut open: Vec<&Node> = nodes.values().collect();
-        while !open.is_empty() {
-            let i = open
-                .iter()
-                .position(|n| n.inputs.iter().all(|k| values.contains_key(k)))
-                .expect("a ready node");
-            let n = open.remove(i);
-            match &n.operation {
-                Operation::Compute { output, expression } => {
-                    let v = evaluate(expression, values);
-                    values.insert(output.clone(), v);
-                    published.insert(output.clone(), v);
-                    by_node.insert(&n.id, BTreeMap::from([(output.clone(), v)]));
-                }
-                Operation::Split {
-                    on,
-                    outputs,
-                    when_true,
-                    when_false,
-                } => {
-                    t.splits += 1;
-                    // The region's nodes this join reaches through its inputs.
-                    let mut preceding = before.clone();
-                    let mut stack: Vec<&AtomKey> = n.inputs.iter().collect();
-                    let mut seen = BTreeSet::new();
-                    while let Some(k) = stack.pop() {
-                        let Some(m) = nodes.values().find(|m| m.outputs().contains(k)) else {
-                            continue;
-                        };
-                        if seen.insert(&m.id) {
-                            preceding.extend(by_node.get(&m.id).cloned().unwrap_or_default());
-                            stack.extend(m.inputs.iter());
-                        }
-                    }
-                    if !self.rules.split_ok(on, &preceding, heads) {
-                        t.unjustified.push(format!("join on {}", label(on)));
-                    }
-                    let arm = if values[on] { when_true } else { when_false };
-                    let arm = arm.as_ref().expect("a feasible arm");
-                    let mut local = values.clone();
-                    let mut inner = BTreeMap::new();
-                    self.nodes(&arm.nodes, &mut local, &mut inner, &preceding, heads, t);
-                    for k in outputs {
-                        values.insert(k.clone(), local[k]);
-                    }
-                    published.extend(inner.clone());
-                    by_node.insert(&n.id, inner);
-                }
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-    }
-    fn run(&self, plan: &Plan, observation: &BTreeMap<AtomKey, bool>) -> Trace {
-        let mut t = Trace::default();
-        let mut values = observation.clone();
-        let mut published = BTreeMap::new();
-        let mut region = plan.root();
-        let accepted = loop {
-            let before = published.clone();
-            let heads = &self.classifying;
-            self.nodes(
-                &region.nodes,
-                &mut values,
-                &mut published,
-                &before,
-                heads,
-                &mut t,
-            );
-            match &region.next {
-                Next::Split {
-                    on,
-                    then,
-                    otherwise,
-                } => {
-                    t.splits += 1;
-                    if !self.rules.split_ok(on, &published, &self.classifying) {
-                        t.unjustified
-                            .push(format!("classification split on {}", label(on)));
-                    }
-                    region = if values[on] { then } else { otherwise };
-                }
-                Next::Leaf {
-                    checks,
-                    terminal,
-                    accepted,
-                } => {
-                    let pass = checks
-                        .iter()
-                        .all(|c| evaluate(&c.definition, &values) == c.value)
-                        && match terminal {
-                            Terminal::Accept => true,
-                            Terminal::Reject => false,
-                            Terminal::Test(h) => values[h],
-                        };
-                    t.classification = std::mem::take(&mut published);
-                    if !pass {
-                        return t;
-                    }
-                    break accepted.as_deref().expect("an accepted region");
-                }
-            }
-        };
-        t.accepted = true;
-        let mut part = accepted;
-        let earlier = t.classification.clone();
-        let mut processing = earlier.clone();
-        loop {
-            let before = processing.clone();
-            let heads = &self.accepting;
-            self.nodes(
-                &part.nodes,
-                &mut values,
-                &mut processing,
-                &before,
-                heads,
-                &mut t,
-            );
-            match &part.next {
-                AcceptedNext::Return => break,
-                AcceptedNext::Unreachable => {
-                    panic!("an accepted observation reached an unreachable arm")
-                }
-                AcceptedNext::Split {
-                    on,
-                    then,
-                    otherwise,
-                } => {
-                    t.splits += 1;
-                    if !self.rules.split_ok(on, &processing, &self.accepting) {
-                        t.unjustified
-                            .push(format!("accepted split on {}", label(on)));
-                    }
-                    part = if values[on] { then } else { otherwise };
-                }
-            }
-        }
-        t.processing = processing
-            .into_iter()
-            .filter(|(k, _)| !earlier.contains_key(k))
-            .collect();
-        t
-    }
-}
-
-/// The checks of one complete observation.
-#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Verdict {
-    pub no_meaning: bool,
-    pub accepted: bool,
-    pub failures: Vec<String>,
-}
-pub fn check(
-    p: &LoadedProgram,
-    engine: &Engine,
-    rules: &Rules,
-    plan: &Plan,
-    observation: &BTreeMap<GroundAtom, bool>,
-    cache: &mut BTreeMap<(Vec<(AtomKey, bool)>, Vec<(AtomKey, bool)>), bool>,
-) -> (Verdict, Trace) {
-    let key = |a: &GroundAtom| AtomKey::from_atom(&p.keys, a).unwrap();
-    let options = CheckOptions::default();
-    let obs: RuntimePath = observation.clone();
-    let by_key: BTreeMap<AtomKey, bool> = observation.iter().map(|(a, v)| (key(a), *v)).collect();
-    // The hypothesis by its exported key; without one, nothing classifies.
-    let h = plan.to_json()["hypothesis"].clone();
-    let h: Vec<AtomKey> = rules
-        .of_key
-        .keys()
-        .filter(|k| !h.is_null() && denotate_plan::atom_json(k) == h)
-        .cloned()
-        .collect();
-    let runner = Runner {
-        rules,
-        classifying: rules.cone(h.iter().cloned()),
-        accepting: rules.cone(h.iter().chain(plan.outputs().keys()).cloned()),
-    };
-    let trace = runner.run(plan, &by_key);
-    let mut v = Verdict::default();
-    for u in &trace.unjustified {
-        v.failures.push(format!("unjustified {u}"));
-    }
-    let checker = engine.planning_context(&obs, &options).unwrap().outcome;
-    let accepts = match checker {
-        PathOutcome::Accept => true,
-        PathOutcome::Reject => false,
-        other => panic!("checker {other:?}"),
-    };
-    v.accepted = accepts;
-    if trace.accepted != accepts {
-        v.failures.push(format!(
-            "verdict: plan {} checker {accepts}",
-            trace.accepted
-        ));
-    }
-    // A published fact outside the checker's ground program stays free.
-    let ground_of = |k: &AtomKey| rules.of_key.get(k).cloned();
-    // Without H every permitted message is accepted: no classification.
-    let hypothesis = !plan.to_json()["hypothesis"].is_null();
-    // A message with no classification interpretation: rejected, no trace.
-    v.no_meaning = hypothesis
-        && matches!(
-            engine.planning_nonempty(&obs, None, false).unwrap(),
-            PathStep::Empty
-        );
-    if v.no_meaning {
-        if trace.accepted {
-            v.failures
-                .push("accepted a message with no classification meaning".into());
-        }
-        return (v, trace);
-    }
-    let with = |base: &RuntimePath, facts: &BTreeMap<AtomKey, bool>| -> RuntimePath {
-        let mut path = base.clone();
-        for (k, b) in facts {
-            if let Some(g) = ground_of(k) {
-                path.insert(g, *b);
-            }
-        }
-        path
-    };
-    let obs_key: Vec<(AtomKey, bool)> = by_key.iter().map(|(k, b)| (k.clone(), *b)).collect();
-    let class_key: Vec<(AtomKey, bool)> = trace
-        .classification
-        .iter()
-        .map(|(k, b)| (k.clone(), *b))
-        .collect();
-    let class_ok = !hypothesis
-        || *cache
-            .entry((obs_key.clone(), class_key.clone()))
-            .or_insert_with(|| {
-                matches!(
-                    engine
-                        .planning_nonempty(&with(&obs, &trace.classification), None, false)
-                        .unwrap(),
-                    PathStep::Forced { .. }
-                )
-            });
-    if !class_ok {
-        v.failures.push(format!(
-            "classification trace has no interpretation without H: {:?}",
-            trace
-                .classification
-                .iter()
-                .map(|(k, b)| format!("{}={b}", label(k)))
-                .collect::<Vec<_>>()
-        ));
-    }
-    if trace.accepted && accepts {
-        let outputs: BTreeSet<GroundAtom> = plan.outputs().keys().filter_map(ground_of).collect();
-        let mut both = trace.classification.clone();
-        both.extend(trace.processing.iter().map(|(k, b)| (k.clone(), *b)));
-        let path = with(&obs, &both);
-        if !matches!(
-            engine
-                .planning_nonempty(&path, Some(&outputs), hypothesis)
-                .unwrap(),
-            PathStep::Forced { .. }
-        ) {
-            v.failures
-                .push("processing trace has no interpretation under H".into());
-        }
-        for o in &outputs {
-            let PlanningConstant::Proven { value, .. } = engine
-                .planning_constant(&obs, o, ConstantScope::Output, &options)
-                .unwrap()
-            else {
-                v.failures.push(format!("{} not proved", label(&key(o))));
-                continue;
-            };
-            if both.get(&key(o)).copied().or(by_key.get(&key(o)).copied()) != Some(value) {
-                v.failures.push(format!(
-                    "output {} differs from the checker",
-                    label(&key(o))
-                ));
-            }
-        }
-    }
-    (v, trace)
-}
 pub fn prepared(p: &LoadedProgram) -> Engine {
     let Preparation::Ready(engine) = Engine::prepare(
         &p.corpus,
@@ -520,4 +83,410 @@ pub fn observations(engine: &Engine) -> Vec<BTreeMap<GroundAtom, bool>> {
                 .collect()
         })
         .collect()
+}
+
+pub fn build(p: &LoadedProgram, options: &Options) -> Build {
+    Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Limits::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .build(options)
+    .unwrap()
+}
+pub fn ready(p: &LoadedProgram, options: &Options) -> Plan {
+    match build(p, options) {
+        Build::Ready(plan) => plan,
+        other => panic!("not ready: {other:#?}"),
+    }
+}
+
+/// The program's atoms and original rules, by key.
+pub struct Program {
+    pub atoms: BTreeMap<AtomKey, GroundAtom>,
+    pub rules: BTreeMap<AtomKey, Vec<Vec<(AtomKey, bool)>>>,
+}
+impl Program {
+    pub fn new(p: &LoadedProgram, e: &Engine) -> Self {
+        let g = e.original_program();
+        let k = |a: &GroundAtom| AtomKey::from_atom(&p.keys, a).unwrap();
+        let mut atoms = BTreeMap::new();
+        let mut rules = BTreeMap::<AtomKey, Vec<_>>::new();
+        for a in g.input_atoms() {
+            atoms.insert(k(a), a.clone());
+        }
+        let v = p.corpus.verifications().next().unwrap();
+        if let Some(h) = v.options.hypothesis {
+            let h = GroundAtom::new(h, []);
+            atoms.insert(k(&h), h);
+        }
+        for r in g.rules() {
+            atoms.insert(k(&r.head.atom), r.head.atom.clone());
+            let mut body = vec![];
+            for l in &r.body {
+                atoms.insert(k(&l.term.atom), l.term.atom.clone());
+                body.push((
+                    k(&l.term.atom),
+                    l.polarity == denotate_check::Polarity::Positive,
+                ));
+            }
+            rules.entry(k(&r.head.atom)).or_default().push(body);
+        }
+        Self { atoms, rules }
+    }
+    /// The fact's original rules on these values: `None` if an unset fact
+    /// decides them.
+    pub fn definition(&self, fact: &AtomKey, values: &BTreeMap<AtomKey, bool>) -> Option<bool> {
+        let mut undecided = false;
+        for body in self.rules.get(fact).into_iter().flatten() {
+            let mut holds = Some(true);
+            for (b, p) in body {
+                match values.get(b) {
+                    Some(v) if v != p => {
+                        holds = Some(false);
+                        break;
+                    }
+                    Some(_) => {}
+                    None => holds = None,
+                }
+            }
+            match holds {
+                Some(true) => return Some(true),
+                None => undecided = true,
+                Some(false) => {}
+            }
+        }
+        (!undecided).then_some(false)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    Rejected,
+}
+/// Runs the plan on one permitted assignment in both orders and validates
+/// the run. Returns the semantic-order run.
+pub fn validate(
+    e: &Engine,
+    program: &Program,
+    plan: &Plan,
+    observation: &BTreeMap<GroundAtom, bool>,
+) -> std::result::Result<(Verdict, Execution), String> {
+    let path = PlanPath {
+        inputs: observation.clone(),
+        ..Default::default()
+    };
+    let run = |w: &BTreeMap<GroundAtom, bool>, order| {
+        let inputs = plan
+            .inputs()
+            .iter()
+            .map(|k| (k.clone(), w[&program.atoms[k]]))
+            .collect();
+        plan.execute(&inputs, order, 1 << 20)
+            .map_err(|e| format!("{e:?}"))
+    };
+    let first = run(observation, Order::Semantic)?;
+    let second = run(observation, Order::ReverseSemantic)?;
+    if first.values != second.values || first.outcome != second.outcome {
+        return Err("the two orders disagree".into());
+    }
+    // The checker's verdict on H's cone: no meaning and ambiguity must have
+    // blocked export.
+    let expected = match plan.hypothesis() {
+        None => Verdict::Accepted,
+        Some(h) => {
+            let h = program.atoms[h].clone();
+            if !decided(
+                "classification existence",
+                e.plan_exists(&path, &[h.clone()], &[], false).unwrap(),
+            )? {
+                return Err("exported over classification no-meaning".into());
+            }
+            match e.planning_ambiguity(observation, None, None).unwrap() {
+                PathAmbiguity::None => {}
+                PathAmbiguity::Pair { differing } => {
+                    return Err(format!("exported over an ambiguity in {differing:?}"));
+                }
+                PathAmbiguity::Inconclusive(c) => {
+                    return Err(format!(
+                        "ambiguity query cut off: {} {}",
+                        c.phase, c.resource
+                    ));
+                }
+            }
+            if decided("acceptance", e.plan_exists(&path, &[h], &[], true).unwrap())? {
+                Verdict::Accepted
+            } else {
+                Verdict::Rejected
+            }
+        }
+    };
+    let verdict = match first.outcome {
+        Outcome::Accepted | Outcome::Complete => Verdict::Accepted,
+        Outcome::Rejected => Verdict::Rejected,
+    };
+    if verdict != expected {
+        return Err(format!("verdict {verdict:?}, checker {expected:?}"));
+    }
+    // Each proof step on this run, against the facts it relied on before it.
+    for proof in first
+        .proofs
+        .iter()
+        .chain(second.proofs.iter().filter(|p| !first.proofs.contains(p)))
+    {
+        let fact = program.atoms[&proof.fact].clone();
+        let context: Vec<(GroundAtom, bool)> = proof
+            .context
+            .iter()
+            .map(|(k, v)| (program.atoms[k].clone(), *v))
+            .collect();
+        let sat = |on: &PlanPath, value: Option<bool>, hypothesis: bool| {
+            let mut literals = context.clone();
+            literals.extend(value.map(|v| (fact.clone(), v)));
+            match e
+                .plan_exists(on, std::slice::from_ref(&fact), &literals, hypothesis)
+                .unwrap()
+            {
+                Search::Exists(_) => Ok(true),
+                Search::None => Ok(false),
+                other => Err(format!("inconclusive proof check: {other:?}")),
+            }
+        };
+        let label = label(&proof.fact);
+        let valid = if proof.hypothesis {
+            // An H witness on a different assignment must execute the same
+            // proof site. These exhaustive controls have small input domains.
+            let mut witnessed = sat(&path, None, true)?;
+            if !witnessed {
+                for w in observations(e) {
+                    let other = PlanPath {
+                        inputs: w,
+                        ..Default::default()
+                    };
+                    if sat(&other, None, true)?
+                        && run(&other.inputs, Order::Semantic)?.proofs.contains(proof)
+                    {
+                        witnessed = true;
+                        break;
+                    }
+                }
+            }
+            witnessed
+                && !sat(&path, Some(!proof.value), true)?
+                && sat(&path, Some(proof.value), false)?
+        } else {
+            sat(&path, None, false)? && !sat(&path, Some(!proof.value), false)?
+        };
+        if !valid {
+            return Err(format!("unjustified proof {label} = {}", proof.value));
+        }
+    }
+    for (fact, value) in &first.values {
+        if program
+            .atoms
+            .get(fact)
+            .is_some_and(|a| e.original_program().input_atoms().any(|i| i == a))
+        {
+            continue;
+        }
+        if program
+            .definition(fact, &first.values)
+            .is_some_and(|v| v != *value)
+        {
+            return Err(format!("{} = {value} contradicts its rules", label(fact)));
+        }
+    }
+    if verdict == Verdict::Accepted {
+        let missing: Vec<_> = plan
+            .facts()
+            .iter()
+            .filter(|f| !first.values.contains_key(*f))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("accepted run leaves {} facts unset", missing.len()));
+        }
+        let literals: Vec<(GroundAtom, bool)> = first
+            .values
+            .iter()
+            .filter(|(k, _)| plan.facts().contains(*k))
+            .map(|(k, v)| (program.atoms[k].clone(), *v))
+            .collect();
+        let scope: Vec<GroundAtom> = literals.iter().map(|(a, _)| a.clone()).collect();
+        if !decided(
+            "whole-program interpretation",
+            e.plan_exists(&path, &scope, &literals, false).unwrap(),
+        )? {
+            return Err("the run's values have no whole-program interpretation".into());
+        }
+    }
+    Ok((verdict, first))
+}
+/// A checker answer that must be decided: a cutoff fails the test with the
+/// query and its reason.
+pub fn decided<T>(query: &str, answer: Search<T>) -> std::result::Result<bool, String> {
+    match answer {
+        Search::Exists(_) => Ok(true),
+        Search::None => Ok(false),
+        Search::Inconclusive(c) => Err(format!("{query} cut off: {} {}", c.phase, c.resource)),
+        Search::NotAnalysed => Err(format!("{query} not analysed")),
+    }
+}
+/// A decided answer in a test assertion: a cutoff panics with its reason
+/// instead of reading as "none".
+pub trait Decided {
+    fn decided(&self) -> bool;
+}
+impl<T> Decided for Search<T> {
+    fn decided(&self) -> bool {
+        match self {
+            Search::Exists(_) => true,
+            Search::None => false,
+            Search::Inconclusive(c) => panic!("checker cut off: {} {}", c.phase, c.resource),
+            Search::NotAnalysed => panic!("checker question not analysed"),
+        }
+    }
+}
+/// Every permitted assignment of a small program.
+pub fn permitted(e: &Engine) -> Vec<BTreeMap<GroundAtom, bool>> {
+    observations(e)
+        .into_iter()
+        .filter(|o| {
+            let path = PlanPath {
+                inputs: o.clone(),
+                ..Default::default()
+            };
+            decided("reachability", e.plan_reachable(&path).unwrap())
+                .unwrap_or_else(|m| panic!("{m} at {o:?}"))
+        })
+        .collect()
+}
+pub fn validate_all(p: &LoadedProgram, plan: &Plan) -> usize {
+    let e = prepared(p);
+    let program = Program::new(p, &e);
+    let worlds = permitted(&e);
+    for w in &worlds {
+        if let Err(m) = validate(&e, &program, plan, w) {
+            panic!("{m} on {w:?}\n{}", outline(plan.root()));
+        }
+    }
+    worlds.len()
+}
+/// The plan's tree, one step per line, for failure messages.
+pub fn outline(b: &Block) -> String {
+    fn steps(s: &[Step], depth: usize, out: &mut String) {
+        let pad = "  ".repeat(depth);
+        for s in s {
+            match s {
+                Step::Compute { fact, .. } => {
+                    out.push_str(&format!("{pad}compute {}\n", label(fact)))
+                }
+                Step::Settle {
+                    fact,
+                    value,
+                    hypothesis,
+                    ..
+                } => out.push_str(&format!(
+                    "{pad}settle {} = {value}{}\n",
+                    label(fact),
+                    if *hypothesis { " under H" } else { "" }
+                )),
+                Step::Join {
+                    on,
+                    when_true,
+                    when_false,
+                    ..
+                } => {
+                    out.push_str(&format!("{pad}join on {}\n", label(on)));
+                    for (n, a) in [("then", when_true), ("else", when_false)] {
+                        out.push_str(&format!("{pad}  {n}:\n"));
+                        steps(a.as_deref().unwrap_or_default(), depth + 2, out);
+                    }
+                }
+            }
+        }
+    }
+    fn block(b: &Block, depth: usize, out: &mut String) {
+        steps(&b.steps, depth, out);
+        let pad = "  ".repeat(depth);
+        match &b.end {
+            End::Complete => out.push_str(&format!("{pad}complete\n")),
+            End::Rejected => out.push_str(&format!("{pad}rejected\n")),
+            End::Branch {
+                on,
+                when_true,
+                when_false,
+            } => {
+                out.push_str(&format!("{pad}branch on {}\n", label(on)));
+                for (n, a) in [("then", when_true), ("else", when_false)] {
+                    out.push_str(&format!("{pad}{n}:\n"));
+                    if let Some(a) = a {
+                        block(a, depth + 1, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    block(b, 0, &mut out);
+    out
+}
+pub fn steps_of(b: &Block) -> Vec<&Step> {
+    fn walk<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>) {
+        for s in steps {
+            out.push(s);
+            if let Step::Join {
+                when_true,
+                when_false,
+                ..
+            } = s
+            {
+                for a in [when_true, when_false].into_iter().flatten() {
+                    walk(a, out);
+                }
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(&b.steps, &mut out);
+    if let End::Branch {
+        when_true,
+        when_false,
+        ..
+    } = &b.end
+    {
+        for a in [when_true, when_false].into_iter().flatten() {
+            out.extend(steps_of(a));
+        }
+    }
+    out
+}
+
+/// Branch and join facts are derived and settled before they are tested.
+pub fn branches_on_derived(plan: &Plan) {
+    fn block(b: &Block, inputs: &BTreeSet<AtomKey>) {
+        for s in steps_of(b) {
+            if let Step::Join {
+                on, prerequisites, ..
+            } = s
+            {
+                assert!(!inputs.contains(on) && prerequisites.contains(on));
+            }
+        }
+        if let End::Branch {
+            on,
+            when_true,
+            when_false,
+        } = &b.end
+        {
+            assert!(!inputs.contains(on));
+            for a in [when_true, when_false].into_iter().flatten() {
+                block(a, inputs);
+            }
+        }
+    }
+    block(plan.root(), plan.inputs());
 }

@@ -9,7 +9,7 @@ use denotate_plan::{Build, Options, Planner, Problem};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
 
-const USAGE: &str = "just plan-den ROOT --verification NAME --output RELATION [--output RELATION ...]\n\
+const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...]\n\
   --engine sat (optional; planning always uses SAT)\n\
   --max-atoms N --max-rules N --max-dependencies N --max-work N --timeout-ms N\n\
   --sat-max-solves N --sat-max-refinements N --sat-max-polls N\n\
@@ -17,15 +17,17 @@ const USAGE: &str = "just plan-den ROOT --verification NAME --output RELATION [-
   --completion-size-lfp (extra diagnostic pass, off by default)\n\
   --max-nodes N --max-oracle-calls N --max-available N\n\
   --max-split-depth N --max-splits N --max-split-candidates N --max-support-trials N\n\
-  --local-split-work N --compact (one-line JSON)\n\
+  --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A completion plan (v7) records the facts leading to each output and preserves their rule dependencies during accepted processing.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
     verification: String,
     outputs: Vec<String>,
+    /// Completion: relations whose facts may be settled under H.
+    settles: Vec<String>,
     limits: Limits,
     options: Options,
     queries: QueryLimits,
@@ -39,6 +41,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         root,
         verification: String::new(),
         outputs: vec![],
+        settles: vec![],
         limits: Limits::default(),
         options: Options::default(),
         queries: QueryLimits::default(),
@@ -68,6 +71,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 result.verification = value;
             }
             "--output" => result.outputs.push(value),
+            "--hypothesis-settles" => result.settles.push(value),
             "--max-atoms" => result.limits.max_atoms = number(&value)?,
             "--max-rules" => result.limits.max_rules = number(&value)?,
             "--max-dependencies" => result.limits.max_dependencies = number(&value)?,
@@ -92,14 +96,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--max-oracle-calls" => result.options.max_oracle_calls = number(&value)?,
             "--max-split-depth" => result.options.max_split_depth = number(&value)?,
             "--max-splits" => result.options.max_splits = number(&value)?,
-            "--local-split-work" => result.options.local_split_work = number(&value)?,
             "--max-split-candidates" => result.options.max_split_candidates = number(&value)?,
             "--max-support-trials" => result.options.max_support_trials = number(&value)?,
             "--max-available" => result.options.oracle.max_available = number(&value)?,
             _ => return Err(format!("Unknown option {arg}\n{USAGE}")),
         }
     }
-    if result.verification.is_empty() || result.outputs.is_empty() {
+    if result.verification.is_empty() {
         return Err(USAGE.into());
     }
     sat_policy::apply(&mut result.limits, &mut result.queries, &explicit);
@@ -157,6 +160,38 @@ fn export_inner(p: &LoadedProgram, args: &Args) -> Result<(u8, Value), String> {
     let [v] = vs.as_slice() else {
         return Err("Unknown or ambiguous verification; use its qualified name".into());
     };
+    let relation = |raw: &str| -> Result<denotate_ir::RelationId, String> {
+        let wanted = index::parse_name(raw)?;
+        let rs: Vec<_> = p
+            .corpus
+            .relations()
+            .filter(|r| matches(p, r.id, &r.name, &wanted))
+            .collect();
+        match rs.as_slice() {
+            [r] => Ok(r.id),
+            _ => Err(format!(
+                "Unknown or ambiguous relation {raw}; use its qualified name"
+            )),
+        }
+    };
+    if v.options.semantics == denotate_ir::Semantics::Completion {
+        if !args.outputs.is_empty() {
+            return Err("A completion plan covers the whole program; omit --output".into());
+        }
+        let mut args = args.clone();
+        if !args.settles.is_empty() {
+            let mut settles = std::collections::BTreeSet::new();
+            for raw in &args.settles {
+                let r = relation(raw)?;
+                settles.insert(p.keys.relation(r).map_err(|e| e.to_string())?.clone());
+            }
+            args.options.hypothesis_settles = Some(settles);
+        }
+        return completion::export(p, &args, v.id);
+    }
+    if !args.settles.is_empty() {
+        return Err("--hypothesis-settles applies to completion verifications".into());
+    }
     let mut outputs = Vec::new();
     for raw in &args.outputs {
         let wanted = index::parse_name(raw)?;
@@ -178,8 +213,8 @@ fn export_inner(p: &LoadedProgram, args: &Args) -> Result<(u8, Value), String> {
             return Err("Output expansion exceeds max-atoms".into());
         }
     }
-    if v.options.semantics == denotate_ir::Semantics::Completion {
-        return completion::export(p, args, v.id, &outputs);
+    if outputs.is_empty() {
+        return Err("A stable plan needs at least one --output".into());
     }
     let mut planner = Planner::prepare(
         &p.corpus,
@@ -223,34 +258,7 @@ fn attach_origins(
 ) -> Result<(), String> {
     let mut metadata = Vec::new();
     for node in nodes.values() {
-        let mut origins = std::collections::BTreeSet::new();
-        for key in &node.sources {
-            let id = p
-                .keys
-                .bindings()
-                .resolve(&denotate_ir::OccurrenceKey::Rule(key.clone()))
-                .map_err(|e| e.to_string())?;
-            for origin in p.provenance.origins(id) {
-                origins.insert(source_index.descriptor(origin).map_err(|e| e.to_string())?);
-            }
-            if let Some(upstream) = p
-                .embedded
-                .associations
-                .get(&denotate_ir_text::origins::OriginTarget::Occurrence(id))
-            {
-                origins.extend(upstream.iter().cloned());
-            }
-        }
-        metadata.push(json!(
-            origins
-                .into_iter()
-                .map(|o| json!({
-                    "uri": o.source.uri, "view": o.source.view, "hash": o.source.hash,
-                    "start": {"line": o.start.line, "column": o.start.column},
-                    "end": {"line": o.end.line, "column": o.end.column}
-                }))
-                .collect::<Vec<_>>()
-        ));
+        metadata.push(origins_json(p, source_index, &node.sources)?);
     }
     for (node, origins) in json_nodes.as_array_mut().unwrap().iter_mut().zip(metadata) {
         node["origins"] = origins;
@@ -271,6 +279,41 @@ fn attach_origins(
         }
     }
     Ok(())
+}
+/// The source locations of these rules, embedded upstream ones included.
+fn origins_json(
+    p: &LoadedProgram,
+    source_index: &mut denotate_ir_text::origins::SourceIndex<'_>,
+    rules: &std::collections::BTreeSet<denotate_ir::RuleKey>,
+) -> Result<Value, String> {
+    let mut origins = std::collections::BTreeSet::new();
+    for key in rules {
+        let id = p
+            .keys
+            .bindings()
+            .resolve(&denotate_ir::OccurrenceKey::Rule(key.clone()))
+            .map_err(|e| e.to_string())?;
+        for origin in p.provenance.origins(id) {
+            origins.insert(source_index.descriptor(origin).map_err(|e| e.to_string())?);
+        }
+        if let Some(upstream) = p
+            .embedded
+            .associations
+            .get(&denotate_ir_text::origins::OriginTarget::Occurrence(id))
+        {
+            origins.extend(upstream.iter().cloned());
+        }
+    }
+    Ok(json!(
+        origins
+            .into_iter()
+            .map(|o| json!({
+                "uri": o.source.uri, "view": o.source.view, "hash": o.source.hash,
+                "start": {"line": o.start.line, "column": o.start.column},
+                "end": {"line": o.end.line, "column": o.end.column}
+            }))
+            .collect::<Vec<_>>()
+    ))
 }
 // The .den loader owns this encoding. Generic API callers' opaque constant keys
 // must not be guessed/decoded by denotate-plan.
@@ -756,106 +799,170 @@ mod completion_tests {
         let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
         export(
             &p,
-            &parse(["root", "--verification", "checks", "--output", "out"].map(str::to_owned))
-                .unwrap(),
+            &parse(["root", "--verification", "checks"].map(str::to_owned)).unwrap(),
         )
         .unwrap()
     }
     const V: &str = "verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}";
+    fn name(a: &Value) -> String {
+        a["relation"]["named"]["name"].as_str().unwrap().to_owned()
+    }
     #[test]
-    fn completion_exports_real_reject_control_and_both_regions_origins() {
+    fn completion_exports_one_tree_with_step_origins() {
         let (code, j) = run(&format!(
             "input raw();relation h();h():-raw();relation out();out():-raw();{V}"
         ));
-        assert_eq!(code, 0);
-        assert_eq!(j["version"], 7);
-        // The leaf tests h on its actual value; its accepted region follows.
-        let leaf = &j["plan"]["next"];
-        assert_eq!(leaf["terminal"]["kind"], "classify");
-        for nodes in [&j["plan"]["nodes"], &leaf["accepted"]["nodes"]] {
-            assert_eq!(nodes[0]["origins"][0]["uri"], "file:///completion.den");
+        assert_eq!(code, 0, "{j}");
+        assert_eq!(j["version"], 8);
+        assert_eq!(j["plan"]["end"]["kind"], "complete");
+        let steps = j["plan"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        for s in steps {
+            assert_eq!(s["kind"], "compute");
+            assert_eq!(s["origins"][0]["uri"], "file:///completion.den");
         }
     }
     #[test]
-    fn reject_only_is_success_and_unresolved_or_invalid_meaning_is_not() {
+    fn a_proven_rejection_is_success_and_no_meaning_or_ambiguity_is_not() {
+        // H has no producer: every run rejects, and the open loop stays open.
         let (code, j) = run(&format!("relation h();relation out();out():-!out();{V}"));
-        assert_eq!(code, 0);
-        assert_eq!(j["plan"]["next"]["terminal"]["kind"], "reject");
-        // No classification interpretation at all: invalid input, rejected (024.38).
+        assert_eq!(code, 0, "{j}");
+        assert_eq!(j["plan"]["end"]["kind"], "rejected");
+        // No classification interpretation at all blocks export.
         let (code, j) = run(&format!("relation h();h():-!h();relation out();out();{V}"));
-        assert_eq!(code, 0);
-        assert_eq!(j["plan"]["next"]["terminal"]["kind"], "reject");
-        // A decision that varies under H with nothing to split on: refused as
-        // ambiguous, naming the decision.
+        assert_eq!(code, 2);
+        assert_eq!(j["problems"][0]["code"], "plan-meaning-failure", "{j}");
+        assert_eq!(j["problems"][0]["phase"], "classification");
+        assert!(j.get("plan").is_none());
+        // A decision that varies under H is refused, naming the decision.
         let (code, j) = run(
             "relation p();p():-p();relation q();q():-q();relation h();h():-p();h():-q();relation out();out();verification checks{semantics:completion;hypothesis:h;decisions:[p];assumptions:[];obligations:[];}",
         );
         assert_eq!(code, 2);
-        assert_eq!(j["code"], "plan-multiple-meanings");
-        assert_eq!(j["phase"], "classification");
-        assert_eq!(j["differing"][0]["relation"]["named"]["name"], "p", "{j}");
-        assert!(j.get("plan").is_none());
+        assert_eq!(j["problems"][0]["code"], "plan-multiple-meanings", "{j}");
+        assert_eq!(name(&j["problems"][0]["differing"][0]), "p", "{j}");
     }
     #[test]
-    fn no_hypothesis_completion_runs_without_descriptors() {
+    fn a_blocked_path_names_its_facts_rules_and_reason() {
+        let (code, j) = run(
+            "input x();relation gate();gate():-x();relation p();p():-!gate();p():-gate(),p();
+             verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+        );
+        assert_eq!(code, 2);
+        let blocked = &j["problems"][0];
+        assert_eq!(blocked["code"], "plan-value-unresolved", "{j}");
+        assert_eq!(blocked["reason"], "no-split");
+        assert_eq!(name(&blocked["path"][0]["atom"]), "gate");
+        assert_eq!(blocked["path"][0]["value"], true);
+        assert_eq!(name(&blocked["facts"][0]), "p");
+        assert_eq!(blocked["rules"].as_array().unwrap().len(), 1, "{j}");
+        assert_eq!(
+            blocked["rules"][0]["origins"][0]["uri"],
+            "file:///completion.den"
+        );
+        assert_eq!(blocked["unsettled"][0]["reason"], "both-values", "{j}");
+    }
+    #[test]
+    fn no_hypothesis_completion_settles_every_fact() {
         let (code, j) = run(
             "input raw();relation out();out():-raw();verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
         );
         assert_eq!(code, 0);
         assert!(j["hypothesis"].is_null());
-        assert_eq!(j["plan"]["next"]["terminal"]["kind"], "accept");
+        assert_eq!(j["plan"]["end"]["kind"], "complete");
     }
-    /// The exported JSON alone drives this executor: it runs every order of
-    /// each region's ready nodes, joins included, and calls code at the facts
-    /// a, b and inspect, found by name, where they are true. Only the
-    /// endpoints are requested. On the forward route B reads A's write; on the
-    /// other, A reads B's.
     #[test]
-    fn exported_fact_order_drives_an_independent_executor() {
-        let text = "input admissible();input forward();input a_out();input b_out();
-            relation accepted();accepted():-admissible();
-            relation a_first();a_first():-forward();
-            relation a();relation b();
-            relation passed_a();passed_a():-a();passed_a():-!a();
-            relation passed_b();passed_b():-b();passed_b():-!b();
-            a():-a_first();a():-!a_first(),passed_b();
-            b():-!a_first();b():-a_first(),passed_a();
-            relation got_a();got_a():-a(),a_out();relation got_b();got_b():-b(),b_out();
-            relation inspect();inspect():-passed_a(),passed_b();
-            verification checks{semantics:completion;hypothesis:accepted;decisions:[];assumptions:[];obligations:[];}";
-        let s = SourceFile::new("file:///steps.den", 1, text);
+    fn hypothesis_settles_names_designated_relations_for_completion_only() {
+        let text = format!("relation p();p():-p();relation h();h():-p();{V}");
+        let s = SourceFile::new("file:///completion.den", 1, text.as_str());
         let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
+        let with = |extra: &[&str]| {
+            let mut a = vec!["root", "--verification", "checks"];
+            a.extend(extra);
+            export(&p, &parse(a.into_iter().map(str::to_owned)).unwrap())
+        };
+        let (code, j) = with(&[]).unwrap();
+        assert_eq!(
+            (code, j["problems"][0]["reason"].as_str()),
+            (2, Some("no-split")),
+            "{j}"
+        );
+        let (code, j) = with(&["--hypothesis-settles", "p"]).unwrap();
+        assert_eq!(code, 0, "{j}");
+        assert_eq!(j["plan"]["steps"][0]["under"], "hypothesis", "{j}");
+        assert!(with(&["--hypothesis-settles", "missing"]).is_err());
+        let s = SourceFile::new(
+            "file:///stable.den",
+            1,
+            "input raw();relation out();out():-raw();verification checks{decisions:[];assumptions:[];obligations:[];}",
+        );
+        let stable = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
         let args = parse(
             [
                 "root",
                 "--verification",
                 "checks",
                 "--output",
-                "inspect",
-                "--output",
-                "got_a",
-                "--output",
-                "got_b",
+                "out",
+                "--hypothesis-settles",
+                "out",
             ]
             .map(str::to_owned),
         )
         .unwrap();
+        assert!(export(&stable, &args).unwrap_err().contains("completion"));
+    }
+    #[test]
+    fn completion_refuses_an_output_whose_relation_has_no_tuples() {
+        let s = SourceFile::new(
+            "file:///completion.den",
+            1,
+            "sort S;relation out(x:S);verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+        );
+        let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
+        let args =
+            parse(["root", "--verification", "checks", "--output", "out"].map(str::to_owned))
+                .unwrap();
+        assert!(export(&p, &args).unwrap_err().contains("omit --output"));
+    }
+    #[test]
+    fn completion_takes_no_outputs_and_stable_requires_them() {
+        let s = SourceFile::new(
+            "file:///completion.den",
+            1,
+            "input raw();relation out();out():-raw();verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+        );
+        let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
+        let args =
+            parse(["root", "--verification", "checks", "--output", "out"].map(str::to_owned))
+                .unwrap();
+        assert!(export(&p, &args).unwrap_err().contains("omit --output"));
+    }
+    /// The exported JSON alone drives this executor: it runs every order of
+    /// ready steps (a step is ready once its prerequisites are set and sees
+    /// only those and the inputs), joins and branches included, and records the
+    /// order in which a, b and inspect are settled. On the forward route b
+    /// reads a's result; on the other, a reads b's.
+    #[test]
+    fn exported_prerequisites_drive_an_independent_executor() {
+        let text = "input admissible();input forward();input a_ok();input b_ok();
+            relation accepted();accepted():-admissible();
+            relation a_first();a_first():-forward();
+            relation a();relation b();
+            relation a_done();a_done():-a(),a_ok();
+            relation b_done();b_done():-b(),b_ok();
+            a():-a_first();a():-!a_first(),b_done();
+            b():-!a_first();b():-a_first(),a_done();
+            relation inspect();inspect():-a_done(),b_done();
+            verification checks{semantics:completion;hypothesis:accepted;decisions:[];assumptions:[];obligations:[];}";
+        let s = SourceFile::new("file:///steps.den", 1, text);
+        let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
+        let args = parse(["root", "--verification", "checks"].map(str::to_owned)).unwrap();
         let (code, j) = export(&p, &args).unwrap();
         assert_eq!(code, 0, "{j}");
-        assert_eq!(j["version"], 7);
-        // The route's two orders are one join, not a fork of the rest.
-        assert_eq!(j["size"]["joins"], 1, "{j}");
-        assert_eq!(j["size"]["schedulingSplits"], 0, "{j}");
-        let name = |a: &Value| a["relation"]["named"]["name"].as_str().unwrap().to_owned();
-        let names = |v: &Value| v.as_array().unwrap().iter().map(name).collect::<Vec<_>>();
-        assert!(j.get("steps").is_none());
-        assert_eq!(
-            names(&j["inputs"]),
-            ["a_out", "admissible", "b_out", "forward"]
-        );
+        assert_eq!(j["version"], 8);
         type Values = std::collections::BTreeMap<String, bool>;
         fn evaluate(e: &Value, values: &Values) -> Option<bool> {
-            let name = |a: &Value| a["relation"]["named"]["name"].as_str().unwrap().to_owned();
             let mut parts: Vec<Option<bool>> = vec![];
             for t in e["nodes"].as_array().unwrap() {
                 let ix = |v: &Value| v.as_u64().unwrap() as usize;
@@ -893,135 +1000,120 @@ mod completion_tests {
             }
             parts[e["root"].as_u64().unwrap() as usize]
         }
-        // Every run of an accepted part: all orders of its ready nodes, then
-        // its split or return. Returns the call sequences.
-        fn accepted(
-            a: &Value,
+        // Every order of these steps' ready ones. A step sees only the inputs
+        // and its prerequisites. A join runs its arm (every order), then
+        // supplies only its listed facts.
+        fn run(
+            steps: &[&Value],
             values: Values,
-            calls: Vec<String>,
-            forward: bool,
-            out: &mut Vec<Vec<String>>,
-        ) {
-            let name = |a: &Value| a["relation"]["named"]["name"].as_str().unwrap().to_owned();
-            let nodes: Vec<&Value> = a["nodes"].as_array().unwrap().iter().collect();
-            for (values, calls) in run(&nodes, values, calls, forward) {
-                match a["next"]["kind"].as_str().unwrap() {
-                    "return" => out.push(calls),
-                    "split" => {
-                        let arm = if values[&name(&a["next"]["on"])] {
+            inputs: &Values,
+            seen: Vec<String>,
+        ) -> Vec<(Values, Vec<String>)> {
+            if steps.is_empty() {
+                return vec![(values, seen)];
+            }
+            let mut out = vec![];
+            for (i, s) in steps.iter().enumerate() {
+                let pre: Vec<String> = s["prerequisites"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(name)
+                    .collect();
+                if !pre.iter().all(|k| values.contains_key(k)) {
+                    continue;
+                }
+                let rest: Vec<&Value> = steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, s)| *s)
+                    .collect();
+                let next = match s["kind"].as_str().unwrap() {
+                    "join" => {
+                        let arm = if values[&name(&s["on"])] {
                             "then"
                         } else {
                             "else"
                         };
-                        accepted(&a["next"][arm], values, calls, forward, out);
-                    }
-                    other => panic!("{other}"),
-                }
-            }
-        }
-        // Every order of these nodes' ready ones. A join runs the arm its
-        // input selects (every order), then supplies only its listed facts;
-        // what the code at a fact writes (`*_out`) is the runtime's.
-        fn run(
-            nodes: &[&Value],
-            values: Values,
-            calls: Vec<String>,
-            forward: bool,
-        ) -> Vec<(Values, Vec<String>)> {
-            let name = |a: &Value| a["relation"]["named"]["name"].as_str().unwrap().to_owned();
-            if nodes.is_empty() {
-                return vec![(values, calls)];
-            }
-            let mut out = vec![];
-            for (i, n) in nodes.iter().enumerate() {
-                let ready = n["inputs"].as_array().unwrap().iter().all(|i| {
-                    let i = name(i);
-                    values.contains_key(&i) || i.ends_with("_out")
-                });
-                if !ready {
-                    continue;
-                }
-                let rest: Vec<&Value> = nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != i)
-                    .map(|(_, n)| *n)
-                    .collect();
-                let op = &n["operation"];
-                let next = if op["kind"] == "split" {
-                    let arm = if values[&name(&op["on"])] {
-                        "then"
-                    } else {
-                        "else"
-                    };
-                    let arm: Vec<&Value> = op[arm].as_array().unwrap().iter().collect();
-                    run(&arm, values.clone(), calls.clone(), forward)
-                        .into_iter()
-                        .map(|(local, calls)| {
-                            let mut joined = values.clone();
-                            for (k, v) in local {
-                                let listed = op["join"]["outputs"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|o| name(o) == k);
-                                if listed || k.ends_with("_out") {
-                                    joined.insert(k, v);
+                        let arm: Vec<&Value> = s[arm].as_array().unwrap().iter().collect();
+                        run(&arm, values.clone(), inputs, seen.clone())
+                            .into_iter()
+                            .map(|(local, seen)| {
+                                let mut joined = values.clone();
+                                for k in s["supplies"].as_array().unwrap().iter().map(name) {
+                                    joined.insert(k.clone(), local[&k]);
                                 }
-                            }
-                            (joined, calls)
-                        })
-                        .collect()
-                } else {
-                    let (mut values, mut calls) = (values.clone(), calls.clone());
-                    let id = name(&n["id"]);
-                    let v = evaluate(&op["expression"], &values)
-                        .unwrap_or_else(|| panic!("{id} needed an unpublished input"));
-                    values.insert(id.clone(), v);
-                    if v && ["a", "b", "inspect"].contains(&id.as_str()) {
-                        match id.as_str() {
-                            // The later writer reads the earlier one's output.
-                            "a" => assert_eq!(calls.contains(&"b".to_owned()), !forward),
-                            "b" => assert_eq!(calls.contains(&"a".to_owned()), forward),
-                            _ => assert_eq!(calls.len(), 2),
-                        }
-                        if id != "inspect" {
-                            values.insert(format!("{id}_out"), true);
-                        }
-                        calls.push(id);
+                                (joined, seen)
+                            })
+                            .collect()
                     }
-                    vec![(values, calls)]
+                    kind => {
+                        let fact = name(&s["fact"]);
+                        let v = if kind == "settle" {
+                            s["value"].as_bool().unwrap()
+                        } else {
+                            let mut visible = inputs.clone();
+                            for k in &pre {
+                                visible.insert(k.clone(), values[k]);
+                            }
+                            evaluate(&s["expression"], &visible).unwrap_or_else(|| {
+                                panic!("{fact} read a value it does not wait for")
+                            })
+                        };
+                        let (mut values, mut seen) = (values.clone(), seen.clone());
+                        values.insert(fact.clone(), v);
+                        if ["a", "b", "inspect"].contains(&fact.as_str()) {
+                            seen.push(fact);
+                        }
+                        vec![(values, seen)]
+                    }
                 };
-                for (values, calls) in next {
-                    out.extend(run(&rest, values, calls, forward));
+                for (values, seen) in next {
+                    out.extend(run(&rest, values, inputs, seen));
                 }
             }
-            assert!(!out.is_empty(), "no ready node");
+            assert!(!out.is_empty(), "no ready step");
             out
         }
+        fn block(
+            b: &Value,
+            values: Values,
+            inputs: &Values,
+            seen: Vec<String>,
+            out: &mut Vec<(Values, Vec<String>)>,
+        ) {
+            let steps: Vec<&Value> = b["steps"].as_array().unwrap().iter().collect();
+            for (values, seen) in run(&steps, values, inputs, seen) {
+                match b["end"]["kind"].as_str().unwrap() {
+                    "branch" => {
+                        let arm = if values[&name(&b["end"]["on"])] {
+                            "then"
+                        } else {
+                            "else"
+                        };
+                        block(&b["end"][arm], values, inputs, seen, out);
+                    }
+                    _ => out.push((values, seen)),
+                }
+            }
+        }
         let mut schedules = std::collections::BTreeSet::new();
-        for admissible in [false, true] {
-            for forward in [false, true] {
-                let mut values = Values::from([
+        for bits in 0..16 {
+            let [admissible, forward, a_ok, b_ok] = [1, 2, 4, 8].map(|b| bits & b != 0);
+            {
+                let inputs = Values::from([
                     ("admissible".into(), admissible),
                     ("forward".into(), forward),
+                    ("a_ok".into(), a_ok),
+                    ("b_ok".into(), b_ok),
                 ]);
-                let root = &j["plan"];
-                assert_eq!(root["next"]["kind"], "leaf");
-                for n in root["nodes"].as_array().unwrap() {
-                    let v = evaluate(&n["operation"]["expression"], &values).unwrap();
-                    values.insert(name(&n["id"]), v);
-                }
-                if !values["accepted"] {
-                    assert!(!admissible);
-                    continue;
-                }
                 let mut out = vec![];
-                accepted(&root["next"]["accepted"], values, vec![], forward, &mut out);
+                block(&j["plan"], inputs.clone(), &inputs, vec![], &mut out);
                 assert!(!out.is_empty());
-                for calls in out {
-                    assert_eq!(calls.len(), 3);
-                    schedules.insert((forward, calls));
+                for (values, seen) in out {
+                    assert_eq!(values["accepted"], admissible);
+                    schedules.insert((forward, seen));
                 }
             }
         }

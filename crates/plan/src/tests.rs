@@ -1079,9 +1079,10 @@ mod tasks;
 /// derived a, b, h (H), rules written as indices into [i, j, a, b, h] with a
 /// negation flag: every complete plan must, on every input and in every ready
 /// order, accept exactly when C(H) has an interpretation with h (unique on the
-/// decisions), then output the unique value of a over the output and
-/// classification scopes. Refusals are allowed; a meaning failure must be real.
-/// Returns (ready, split, rejecting worlds).
+/// decisions); an accepted run settles every fact, with the unique value of a
+/// over a's scope and C(H), and its values form one interpretation of the whole
+/// program. Refusals are allowed; a no-meaning, ambiguity or whole-program
+/// failure must be real. Returns (ready, split, rejecting worlds).
 fn completion_outcome_invariant(
     rules: &[(usize, Vec<(usize, bool)>)],
     decide_h: bool,
@@ -1090,6 +1091,7 @@ fn completion_outcome_invariant(
     use crate::completion::{
         Build as CBuild, Outcome as COutcome, Planner as CPlanner, Problem as CProblem,
     };
+    use std::collections::BTreeMap;
     let mut c = Corpus::new();
     let i = rel(&mut c, "i", true);
     let j = rel(&mut c, "j", true);
@@ -1154,13 +1156,7 @@ fn completion_outcome_invariant(
         Default::default(),
     )
     .unwrap()
-    .build(
-        &[Output {
-            atom: atom(a),
-            priority: 0,
-        }],
-        &Options::default(),
-    )
+    .build(&Options::default())
     .unwrap();
     // The oracle: live scopes and equations (as in the checker's frozen live
     // cones, a rule with a positive body atom that can never hold is dead;
@@ -1203,9 +1199,14 @@ fn completion_outcome_invariant(
     let class = closure(h);
     let mut full = closure(a);
     full.extend(class.iter().copied());
+    let whole: BTreeSet<RelationId> = [a, b, h].into_iter().collect();
     let mut worlds = vec![];
+    let mut no_meaning = false;
+    let mut no_whole = false;
     for w in 0..4usize {
         let mut models = vec![];
+        let mut meaning = false;
+        let mut whole_with_h = false;
         for d in 0..8usize {
             let value = |r: RelationId| match all.iter().position(|x| *x == r).unwrap() {
                 0 => w & 1 != 0,
@@ -1225,6 +1226,8 @@ fn completion_outcome_invariant(
                     .filter(|r| scope.contains(r))
                     .all(|r| holds(*r))
             };
+            meaning |= scoped(&class);
+            whole_with_h |= value(h) && scoped(&whole);
             if value(h) && scoped(&class) {
                 models.push((
                     // Decision values: only atoms of C(H) count.
@@ -1234,6 +1237,8 @@ fn completion_outcome_invariant(
             }
         }
         let accepts = !models.is_empty();
+        no_meaning |= !meaning;
+        no_whole |= accepts && !whole_with_h;
         let unique = decisions.is_some() || models.windows(2).all(|m| m[0].0 == m[1].0);
         let outputs: BTreeSet<bool> = models.iter().filter_map(|m| m.1).collect();
         worlds.push((w, accepts, unique, outputs));
@@ -1247,35 +1252,70 @@ fn completion_outcome_invariant(
                     (AtomKey::from_atom(&k, &atom(i)).unwrap(), w & 1 != 0),
                     (AtomKey::from_atom(&k, &atom(j)).unwrap(), w & 2 != 0),
                 ]);
-                for order in [
-                    Order::Semantic,
-                    Order::ReverseSemantic,
-                    Order::OutputPriority,
-                ] {
-                    let run = plan.execute_permitted(&observed, order, 100_000).unwrap();
+                for order in [Order::Semantic, Order::ReverseSemantic] {
+                    let run = plan.execute(&observed, order, 100_000).unwrap();
                     let context = format!("{label}, world {w}, {order:?}, rules {rules:?}");
-                    assert_eq!(
-                        matches!(run.outcome, COutcome::Accepted { .. }),
-                        *accepts,
-                        "{context}"
-                    );
-                    if let COutcome::Accepted { outputs: actual } = run.outcome {
+                    assert_eq!(run.outcome == COutcome::Accepted, *accepts, "{context}");
+                    if run.outcome == COutcome::Accepted {
                         assert!(*unique, "accepted without unique decisions: {context}");
-                        let value = actual[&AtomKey::from_atom(&k, &atom(a)).unwrap()];
+                        // A relation no rule mentions is no fact of the program: false.
+                        let value_of = |r: RelationId| {
+                            let key = AtomKey::from_atom(&k, &atom(r)).unwrap();
+                            assert_eq!(
+                                run.values.contains_key(&key),
+                                plan.facts().contains(&key),
+                                "{context}"
+                            );
+                            run.values.get(&key).copied().unwrap_or(false)
+                        };
+                        let value = value_of(a);
                         assert_eq!(*outputs, BTreeSet::from([value]), "{context}");
+                        let values: BTreeMap<RelationId, bool> =
+                            [a, b, h].into_iter().map(|r| (r, value_of(r))).collect();
+                        let interpretation = [a, b, h].into_iter().all(|r| {
+                            values[&r]
+                                == rules
+                                    .iter()
+                                    .filter(|(head, body)| *head == r && live(body))
+                                    .any(|(_, body)| {
+                                        body.iter().all(|(x, negative)| {
+                                            let v = match all.iter().position(|y| y == x).unwrap() {
+                                                0 => w & 1 != 0,
+                                                1 => w & 2 != 0,
+                                                _ => values[x],
+                                            };
+                                            v != *negative
+                                        })
+                                    })
+                        });
+                        assert!(
+                            interpretation,
+                            "not a whole-program interpretation: {context}"
+                        );
                     }
                 }
             }
             (true, plan.splits() > 0, rejecting)
         }
-        CBuild::Problem(p) => {
-            if let CProblem::MeaningFailure { .. } = *p {
-                assert!(
-                    worlds
-                        .iter()
-                        .any(|(_, accepts, _, outputs)| *accepts && outputs.is_empty()),
-                    "{label}: false meaning failure, rules {rules:?}"
-                );
+        CBuild::Problems(problems) => {
+            for p in problems {
+                match p {
+                    CProblem::NoMeaning(_) => {
+                        assert!(no_meaning, "{label}: false no-meaning, rules {rules:?}")
+                    }
+                    CProblem::Ambiguous { .. } => assert!(
+                        worlds.iter().any(|(_, _, unique, _)| !unique),
+                        "{label}: false ambiguity, rules {rules:?}"
+                    ),
+                    CProblem::NoWholeMeaning { .. } => {
+                        assert!(
+                            no_whole,
+                            "{label}: false whole-program failure, rules {rules:?}"
+                        )
+                    }
+                    CProblem::Blocked { .. } => {}
+                    other => panic!("{label}: {other:?}"),
+                }
             }
             (false, false, 0)
         }

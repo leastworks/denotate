@@ -77,7 +77,7 @@ Consumers explicitly refuse completion declarations until their preparation and
 checking paths implement that meaning; they never silently fall back to stable
 checking. The experimental Rust completion API and SAT CLI support this meaning;
 the BDD CLI, editor and scorecard still refuse it. The separate completion planner
-now exports straight-line v5 plans; the stable planner retains its existing semantics.
+exports whole-program v8 plans. The stable planner exports v4 output-cone plans.
 
 `no_rejections(H)` is a selectable obligation, with the same hypothesis as its
 completion verification. It is not an assumption: restricting inputs to the ones
@@ -1988,7 +1988,25 @@ reference interpreter accepts only declared callback result keys, rejects missin
 results and rejects produced inputs supplied at entry. Slots, writer safety proofs,
 classification rejection, trace-before-use and task syntax remain later increments.
 
-## Completion tasks run according to applicability
+## Completion v8 schedules one whole-program dataflow
+
+One verification selects the input assumptions and optional hypothesis H. On
+each path, the planner settles every derived fact unless rejection is proved.
+A rule reads free inputs as values and records its derived prerequisites.
+Branches test settled derived facts. Arms may rejoin and share the remaining
+steps.
+
+A designated fact may be settled under H when H is possible on the path and
+all H interpretations agree on its value. For every permitted assignment
+reaching that path, an interpretation with H unconstrained must also allow
+the branch outcomes and all designated choices together. On a complete
+accepted run, or any run without H, the computed values must satisfy the
+whole program. The reference interpreter executes fact steps. The embedding
+owns any code attached to them.
+
+The next three decisions record the completion interfaces superseded by v8.
+
+## Completion tasks run according to applicability (historical)
 
 On an accepted message, every declared task whose guard holds runs
 exactly once, including tasks whose results have no readers. Calling the task
@@ -2014,7 +2032,7 @@ The completion planner uses the following placement rules.
   decide is a plan problem.
 - **Unchanged:** plans without tasks.
 
-## Completion plans record the facts leading to an output
+## Completion plans record the facts leading to an output (historical)
 
 A requested output is the endpoint of a completion plan. The plan records the
 named ground facts leading to it: every derived fact of the output's cone that
@@ -2058,7 +2076,7 @@ lowering reads a callback result only together with its fact. The facts
 classification needs before a message rejects follow the existing task
 contract and are later work.
 
-## Completion plans separate runtime rejection from accepted-value proofs
+## Completion plans separate runtime rejection from accepted-value proofs (historical)
 
 Completion planning has its own driver and v5 export; the stable driver keeps its
 meaning and v4 contract. Message inputs are entry-available. An accepted-value proof

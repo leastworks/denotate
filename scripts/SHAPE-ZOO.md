@@ -521,8 +521,13 @@ add self-supported ones and replace others: a seeded `lz` makes its linked prede
 `lz` true); under H every `lz` is false, so every ring body is, and the H-models are
 unchanged.
 
+`expected: 1` adds `accepted_field(E) :- block_expected(_,E), accepted_field(E), !recognized();`:
+a declared field stays expected on a message whose own value fails its format, so it can
+still be inspected there. It changes no H-model.
+
 Named presets (`presets` in `guarded-schema.mjs`): `valid-small`, `existence-small`,
-`ambiguous-small` and `rehearsal-small` are the completion plan fixtures in
+`ambiguous-small`, `rehearsal-small` and the expected-field presets
+(`expected-field-tiny-off`, `expected-field-tiny`, `expected-field-small`) are the completion plan fixtures in
 `crates/ir-text/tests/fixtures/guarded-schema/` (a zoo test keeps them current; their
 plans are checked against the checker on sampled observations).
 `rehearsal-medium` (32 formats) and `rehearsal` (275 formats) are the large-program

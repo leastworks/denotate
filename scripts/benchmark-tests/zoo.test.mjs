@@ -317,13 +317,17 @@ test('guarded schema is reproducible, scales facts independently and fixes block
   assert.match(latches,/blocked\(\) :- lz\(L\);/);
   assert.match(latches,/lz\(L\) :- seed_z\(L\);/);
   assert.doesNotMatch(guardedSchema(base).source,/one_guard|blocked/);
-  for(const cfg of [{wide:2},{depth:0},{self:101},{blocks:2,depth:3},{impossible:2},{valid:2}])assert.throws(()=>guardedSchema(cfg));
+  for(const cfg of [{wide:2},{depth:0},{self:101},{blocks:2,depth:3},{impossible:2},{valid:2},{expected:2}])assert.throws(()=>guardedSchema(cfg));
+  // The escape is emitted only for the expected-field variant.
+  const escape=/accepted_field\(E\) :- block_expected\(_,E\),accepted_field\(E\),!recognized\(\);/;
+  assert.doesNotMatch(guardedSchema(base).source,escape);
+  assert.match(guardedSchema({...base,expected:1}).source,escape);
 });
 
 test('guarded schema plan fixtures match their presets',async()=>{
   const {guardedSchema,presets}=await import('../guarded-schema.mjs');
   const fixtures='crates/ir-text/tests/fixtures/guarded-schema';
-  for(const [name,file] of [['valid-small','valid'],['existence-small','existence'],['ambiguous-small','ambiguous'],['rehearsal-small','rehearsal'],['rehearsal-staged-small','rehearsal-staged'],['rehearsal-tasks-small','rehearsal-tasks']]) {
+  for(const [name,file] of [['valid-small','valid'],['existence-small','existence'],['ambiguous-small','ambiguous'],['rehearsal-small','rehearsal'],['rehearsal-staged-small','rehearsal-staged'],['rehearsal-tasks-small','rehearsal-tasks'],['expected-field-tiny-off','expected-field-tiny-off'],['expected-field-tiny','expected-field-tiny'],['expected-field-small','expected-field-small']]) {
     const fixture=fs.readFileSync(path.join(fixtures,`${file}.den`),'utf8');
     assert.equal(guardedSchema(presets[name]).source,fixture,`${file}.den is stale: regenerate from presets['${name}']`);
   }

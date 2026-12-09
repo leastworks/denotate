@@ -1,12 +1,11 @@
 use super::*;
 use denotate_check::completion_query as q;
-use denotate_plan::completion::{Accepted, AcceptedNext, Build, Next, Planner, Problem, Region};
+use denotate_plan::completion::{Block, Blocked, Build, End, Planner, Problem, Step, Unsettled};
 
 pub(super) fn export(
     p: &LoadedProgram,
     args: &Args,
     v: denotate_ir::VerificationId,
-    outputs: &[denotate_plan::Output],
 ) -> Result<(u8, Value), String> {
     let planner = Planner::prepare(
         &p.corpus,
@@ -22,14 +21,11 @@ pub(super) fn export(
         },
     )
     .map_err(|e| e.to_string())?;
-    let (code, mut json) = match planner
-        .build(outputs, &args.options)
-        .map_err(|e| e.to_string())?
-    {
+    let (code, mut json) = match planner.build(&args.options).map_err(|e| e.to_string())? {
         Build::Ready(plan) => {
             let mut j = plan.to_json();
             let mut sources = denotate_ir_text::origins::SourceIndex::new(&p.sources);
-            region_origins(p, &mut sources, plan.root(), &mut j["plan"])?;
+            block_origins(p, &mut sources, plan.root(), &mut j["plan"])?;
             (0, j)
         }
         Build::NoPermittedWorlds => (2, json!({"state":"no-permitted-worlds"})),
@@ -38,7 +34,18 @@ pub(super) fn export(
             2,
             json!({"state":"inconclusive","phase":e.phase,"resource":e.resource}),
         ),
-        Build::Problem(problem) => (2, problem_json(p, *problem)?),
+        Build::Problems(problems) => {
+            let rows = problems
+                .into_iter()
+                .map(|q| problem_json(p, q))
+                .collect::<Result<Vec<_>, _>>()?;
+            let state = if rows.iter().all(|r| r["state"] == "inconclusive") {
+                "inconclusive"
+            } else {
+                "unresolved"
+            };
+            (2, json!({"state":state,"problems":rows}))
+        }
     };
     json["semantics"] = json!("completion");
     qualify_constants(p, &mut json);
@@ -59,6 +66,11 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
         Ok(
             json!({"observation":observation(&m.observation())?,"values":m.interpretation().map(|(a,v)|Ok(json!({"atom":atom(a)?,"value":v}))).collect::<Result<Vec<_>,String>>()?}),
         )
+    };
+    let atoms = |keys: &[denotate_check::AtomKey]| {
+        keys.iter()
+            .map(denotate_plan::atom_json)
+            .collect::<Vec<_>>()
     };
     Ok(match problem {
         Problem::InputDomains(issues) => {
@@ -94,11 +106,8 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
             json!({"state":if unknown {"inconclusive"}else{"unresolved"},"code":"plan-meaning-failure","reason":"input-domains","issues":rows})
         }
         Problem::Context(c) => {
-            let mut j = json!({"state":if c.outcome==q::PathOutcome::Inconclusive {"inconclusive"}else{"unresolved"},"code":"plan-meaning-failure","phase":"classification","outcome":format!("{:?}",c.outcome)});
+            let mut j = json!({"state":if c.outcome==q::PathOutcome::Inconclusive {"inconclusive"}else{"unresolved"},"code":"plan-meaning-failure","phase":"assumptions","outcome":format!("{:?}",c.outcome)});
             let mut cutoffs = Vec::new();
-            if let Some(cause) = &c.inconclusive {
-                cutoffs.push(json!({"phase":cause.phase,"resource":cause.resource}));
-            }
             let mut assumptions = Vec::new();
             for a in &c.assumptions {
                 let key = p.keys.assumption(a.assumption).map_err(|e| e.to_string())?;
@@ -121,60 +130,60 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
                 assumptions.push(item);
             }
             j["assumptions"] = json!(assumptions);
-            if let Some(c) = c.classification {
-                for cause in [
-                    cause(&c.accepted),
-                    cause(&c.rejected),
-                    cause(&c.no_meaning),
-                    cause(&c.ambiguous),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    cutoffs.push(cause);
-                }
-
-                if let q::Search::Exists(w) = c.no_meaning {
-                    j["reason"] = json!("no-meaning");
-                    j["world"] = observation(&w)?;
-                }
-                if let q::Search::Exists(pair) = c.ambiguous {
-                    j["reason"] = json!("multiple-meanings");
-                    j["first"] = model(&pair.first)?;
-                    j["second"] = model(&pair.second)?;
-                }
-            }
             j["inconclusive"] = json!(cutoffs);
             j
         }
-        Problem::Paths {
-            problems,
-            omitted,
-            resolved,
-        } => {
-            json!({"state":"unresolved","code":"plan-paths-unresolved","resolved":resolved,"omitted":omitted,
-                "problems":problems.into_iter().map(|q| problem_json(p, q)).collect::<Result<Vec<_>, _>>()?})
+        Problem::NoMeaning(w) => {
+            json!({"state":"unresolved","code":"plan-meaning-failure","phase":"classification","reason":"no-meaning","world":observation(&w)?})
         }
-        Problem::MeaningFailure { path } => {
-            json!({"state":"unresolved","code":"plan-meaning-failure","phase":"outputs","reason":"no-meaning","path":path_json(&path)})
+        Problem::Ambiguous { differing } => {
+            json!({"state":"unresolved","code":"plan-multiple-meanings","phase":"classification","reason":"multiple-meanings","differing":atoms(&differing)})
         }
-        Problem::Ambiguous {
-            phase,
+        Problem::NoWholeMeaning {
             path,
-            differing,
+            observation: w,
         } => {
-            json!({"state":"unresolved","code":"plan-multiple-meanings","phase":phase,"reason":"multiple-meanings","path":path_json(&path),"differing":differing.iter().map(denotate_plan::atom_json).collect::<Vec<_>>()})
+            json!({"state":"unresolved","code":"plan-meaning-failure","phase":"whole-program","reason":"no-meaning","path":path_json(&path),"world":observation(&w)?})
         }
-        Problem::PathInconclusive { path, cause } => {
+        Problem::Inconclusive { path, cause } => {
             json!({"state":"inconclusive","phase":cause.phase,"resource":cause.resource,"path":path_json(&path)})
         }
-        Problem::Unresolved {
-            phase,
+        Problem::Blocked {
             path,
-            atoms,
-            dependencies,
+            facts,
+            rules,
+            reason,
+            unsettled,
         } => {
-            json!({"state":"unresolved","code":"plan-value-unresolved","phase":phase,"reason":"path-driver-unresolved","path":path_json(&path),"atoms":atoms.iter().map(denotate_plan::atom_json).collect::<Vec<_>>(),"dependencies":dependencies.iter().map(|(a,b,p)|json!({"consumer":denotate_plan::atom_json(a),"provider":denotate_plan::atom_json(b),"positive":p})).collect::<Vec<_>>()})
+            let mut sources = denotate_ir_text::origins::SourceIndex::new(&p.sources);
+            let rules = rules
+                .into_iter()
+                .map(|(fact, rule)| {
+                    Ok(json!({"fact":denotate_plan::atom_json(&fact),
+                        "origins":origins_json(p, &mut sources, &std::collections::BTreeSet::from([rule]))?}))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let unsettled = unsettled
+                .into_iter()
+                .map(|(facts, why)| {
+                    let mut row = json!({"facts":atoms(&facts)});
+                    match why {
+                        Unsettled::NoInterpretation(w) => {
+                            row["reason"] = json!("no-interpretation");
+                            row["world"] = observation(&w)?;
+                        }
+                        Unsettled::BothValues => row["reason"] = json!("both-values"),
+                        Unsettled::HypothesisChecks => row["reason"] = json!("hypothesis-checks"),
+                    }
+                    Ok(row)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            json!({"state":"unresolved","code":"plan-value-unresolved","reason":match reason {
+                    Blocked::NoSplit => "no-split",
+                    Blocked::SplitDepth => "split-depth",
+                    Blocked::Splits => "splits",
+                },
+                "path":path_json(&path),"facts":atoms(&facts),"rules":rules,"unsettled":unsettled})
         }
     })
 }
@@ -193,39 +202,50 @@ fn path_json(path: &[(denotate_check::AtomKey, bool)]) -> Value {
             .collect::<Vec<_>>()
     )
 }
-fn region_origins(
+fn steps_origins(
     p: &LoadedProgram,
     sources: &mut denotate_ir_text::origins::SourceIndex<'_>,
-    r: &Region,
+    steps: &[Step],
     j: &mut Value,
 ) -> Result<(), String> {
-    attach_origins(p, sources, &r.nodes, &mut j["nodes"])?;
-    match &r.next {
-        Next::Split {
-            then, otherwise, ..
-        } => {
-            region_origins(p, sources, then, &mut j["next"]["then"])?;
-            region_origins(p, sources, otherwise, &mut j["next"]["else"])
+    for (step, j) in steps.iter().zip(j.as_array_mut().unwrap()) {
+        match step {
+            Step::Compute { sources: rules, .. } | Step::Settle { sources: rules, .. } => {
+                j["origins"] = origins_json(p, sources, rules)?;
+            }
+            Step::Join {
+                when_true,
+                when_false,
+                ..
+            } => {
+                for (arm, name) in [(when_true, "then"), (when_false, "else")] {
+                    if let Some(arm) = arm {
+                        steps_origins(p, sources, arm, &mut j[name])?;
+                    }
+                }
+            }
         }
-        Next::Leaf {
-            accepted: Some(a), ..
-        } => accepted_origins(p, sources, a, &mut j["next"]["accepted"]),
-        Next::Leaf { .. } => Ok(()),
     }
+    Ok(())
 }
-fn accepted_origins(
+fn block_origins(
     p: &LoadedProgram,
     sources: &mut denotate_ir_text::origins::SourceIndex<'_>,
-    a: &Accepted,
+    b: &Block,
     j: &mut Value,
 ) -> Result<(), String> {
-    attach_origins(p, sources, &a.nodes, &mut j["nodes"])?;
-    if let AcceptedNext::Split {
-        then, otherwise, ..
-    } = &a.next
+    steps_origins(p, sources, &b.steps, &mut j["steps"])?;
+    if let End::Branch {
+        when_true,
+        when_false,
+        ..
+    } = &b.end
     {
-        accepted_origins(p, sources, then, &mut j["next"]["then"])?;
-        accepted_origins(p, sources, otherwise, &mut j["next"]["else"])?;
+        for (arm, name) in [(when_true, "then"), (when_false, "else")] {
+            if let Some(arm) = arm {
+                block_origins(p, sources, arm, &mut j["end"][name])?;
+            }
+        }
     }
     Ok(())
 }

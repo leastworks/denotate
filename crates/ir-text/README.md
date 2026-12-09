@@ -666,14 +666,14 @@ unsupported.
 
 ### Completion plan export
 
-`just plan-den ROOT --verification NAME --output RELATION` also supports authored
-completion verifications, with no read descriptors. It emits v5 with separate
-classification and accepted-processing regions, an explicit accept/reject terminal,
-live scope counts and source origins. Try
-`just plan-den fixtures/execution-plan-completion --verification checks --output result`.
-A reject-only plan exits 0; unresolved/invalid/inconclusive construction exits 2.
-This is export, not runtime execution or input validation. Stable plans remain v4.
-The current completion slice is straight-line; splits, joins and tasks follow.
+`just plan-den ROOT --verification NAME` also supports authored completion
+verifications, with no `--output`: the plan covers the whole program. It emits v8, one
+tree of compute, settle and join steps ending in complete, rejected or branch, with
+source origins on the steps. Try
+`just plan-den fixtures/execution-plan-completion --verification checks`.
+A plan exits 0; a blocked, invalid or inconclusive construction exits 2 and lists
+its problems. This is export, not runtime execution or input validation. Stable plans
+remain v4.
 See [the planning API](../plan/README.md#completion-plans) for its guarantee and limits.
 
 Completion diagnostic output is bounded by default. Models are shared in the

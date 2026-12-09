@@ -23,27 +23,17 @@ pub struct Options {
     pub max_support_trials: usize,
     pub oracle: OracleLimits,
     pub meaning: CheckOptions,
-    /// Completion plans: deterministic SAT caps of the ambiguity probe asked
-    /// when a stuck path may close a positive loop (provisional).
+    /// Legacy v7 ambiguity probe caps. The v8 planner ignores these fields.
     pub probe_conflicts: u64,
     pub probe_propagations: u64,
-    /// Completion plans: a local split's candidates on a stuck component are
-    /// capped at this many atom units divided by the size of the component's
-    /// unavailable closure (at least one), since each candidate settles that
-    /// closure in its arms (provisional).
+    /// Legacy v7 local split work allowance. The v8 planner ignores it.
     pub local_split_work: usize,
-    /// Completion plans, experimental: the relations whose facts
-    /// classification may give a value proved only under H (provisional,
-    /// checked at the leaf), and only once no observation separates the
-    /// remaining messages. `None` keeps every such value eligible (the
-    /// baseline); a value proved without H on a total path is always eligible.
+    /// Completion relations eligible for direct settlement under H.
+    /// `None` designates no relations. Every choice must be compatible with
+    /// the earlier choices on every permitted assignment reaching the path.
     pub hypothesis_settles: Option<BTreeSet<denotate_ir::RelationKey>>,
-    /// Completion plans, experimental (layer 1, obligation 1): split on a
-    /// free variable only where a rule of the path's phase reads it (C(H)
-    /// before acceptance, the processing scope after) with every derived
-    /// premise (its gate) already published with that rule's polarity. A join
-    /// on a free variable takes its gate as inputs, so the gate precedes it in
-    /// the exported partial order.
+    /// Legacy v7 free-input split switch. The v8 planner branches only on
+    /// settled derived facts, for either value of this switch.
     pub gated_splits: bool,
 }
 impl Default for Options {

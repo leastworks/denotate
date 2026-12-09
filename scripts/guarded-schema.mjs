@@ -9,8 +9,17 @@
 // its own results and returns scheduling descriptors (`tasks`). The staged
 // field-keyed twin is the complete-observation reference.
 const small = {sets:2,depth:2,fanout:2,stmts:2,fieldcut:1};
+// The expected-field pair: one format, one nested block, H settling
+// `accepted_field` and `format_recognized`; with `expected` a declared field
+// stays expected on a message whose own value fails its format, so it can
+// still be inspected. No task outputs: a block task writing the field its own
+// format's term reads would close a second loop through recognition.
+const tiny = {sets:1,depth:1,fanout:1,stmts:1,fieldcut:1,valid:1,outs:0};
 export const presets = {
   'valid-small': {...small,valid:1},
+  'expected-field-tiny-off': {...tiny},
+  'expected-field-tiny': {...tiny,expected:1},
+  'expected-field-small': {...small,valid:1,expected:1},
   'existence-small': {...small,valid:1,existence:3},
   'ambiguous-small': {...small},
   'rehearsal-small': {...small,payload:1,existence:3,couple:1},
@@ -22,11 +31,11 @@ export const presets = {
 };
 export function guardedSchema(options = {}) {
   const cfg = {sets: 8, depth: 2, fanout: 5, stmts: 3, triggers: 1, values: 2, reads: 1,
-    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, existence: 0, payload: 0, couple: 0, staged: 0, callbacks: 0, ...options};
+    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, expected: 0, existence: 0, payload: 0, couple: 0, staged: 0, callbacks: 0, ...options};
   for (const [key, value] of Object.entries(cfg)) {
     if (!Number.isSafeInteger(value) || value < 0) throw Error(`invalid guarded-schema ${key}`);
   }
-  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || cfg.payload > 1 || cfg.couple > 1 || cfg.callbacks > 1 || cfg.staged > 1 || (cfg.staged && !(cfg.typecut || cfg.fieldcut)) || (cfg.staged && !(cfg.payload || cfg.valid)) || (cfg.callbacks && !cfg.outs) || (cfg.couple && !cfg.existence) || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
+  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || cfg.expected > 1 || cfg.payload > 1 || cfg.couple > 1 || cfg.callbacks > 1 || cfg.staged > 1 || (cfg.staged && !(cfg.typecut || cfg.fieldcut)) || (cfg.staged && !(cfg.payload || cfg.valid)) || (cfg.callbacks && !cfg.outs) || (cfg.couple && !cfg.existence) || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
   const widths = cfg.blocks === undefined
     ? Array.from({length:cfg.depth},(_,d)=>cfg.fanout ** (d+1))
     : Array.from({length:cfg.depth},(_,d)=>Math.floor(cfg.blocks/cfg.depth)+(d<cfg.blocks%cfg.depth?1:0));
@@ -94,7 +103,7 @@ task_candidate(T,E,V) :- task_output(T,O,E),compared(E,V);
 input task_result(t:Task,e:Element,v:Value) within task_candidate;` : "input result_value(e:Element,v:Value) within result_candidate;"}
 relation accepted_field(e:Element);
 accepted_field(type_field);
-accepted_field(E) :- block_expected(B,E),block_active(B);
+accepted_field(E) :- block_expected(B,E),block_active(B);${cfg.expected ? "\naccepted_field(E) :- block_expected(_,E),accepted_field(E),!recognized();" : ""}
 relation element_value(e:Element,v:Value);
 element_value(E,V) :- observed_value(E,V),accepted_field(E);
 element_value(E,V) :- written_value(E,V);

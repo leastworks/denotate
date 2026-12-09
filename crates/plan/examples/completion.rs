@@ -2,7 +2,7 @@
 use denotate_check::{AtomKey, Domains, GroundAtom, Limits};
 use denotate_ir::*;
 use denotate_plan::{
-    Options, Order, Output,
+    Options, Order,
     completion::{Build, Planner},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,16 +89,7 @@ fn main() {
         Default::default(),
     )
     .unwrap();
-    let Build::Ready(plan) = planner
-        .build(
-            &[Output {
-                atom: GroundAtom::new(result, []),
-                priority: 0,
-            }],
-            &Options::default(),
-        )
-        .unwrap()
-    else {
+    let Build::Ready(plan) = planner.build(&Options::default()).unwrap() else {
         panic!("expected a complete plan")
     };
     println!("{}", serde_json::to_string_pretty(&plan.to_json()).unwrap());
@@ -107,13 +98,12 @@ fn main() {
             AtomKey::from_atom(&keys, &GroundAtom::new(raw, [])).unwrap(),
             value,
         )]);
-        for order in [
-            Order::Semantic,
-            Order::ReverseSemantic,
-            Order::OutputPriority,
-        ] {
-            let run = plan.execute_permitted(&input, order, 1000).unwrap();
-            println!("ready={value}, {order:?}: {:?}", run.outcome);
+        for order in [Order::Semantic, Order::ReverseSemantic] {
+            let run = plan.execute(&input, order, 1000).unwrap();
+            println!(
+                "ready={value}, {order:?}: {:?} {:?}",
+                run.outcome, run.values
+            );
         }
     }
 }

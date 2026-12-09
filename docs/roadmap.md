@@ -66,10 +66,9 @@ direction for such programs separates meaning from schedule:
   mechanism to completion without implicit allowance subdivision, then simpler budgets
   (no phase-local deadlines for linear passes, deterministic limits enforced in the
   solver, one owner per allowance) and one encoding per scope with pins as assumptions.
-  No throughput claim is made. Straight-line completion plans
-  now have explicit rejection paths, a reference interpreter and v5 export. Available
-  value splits, joins and conditional tasks follow; definition islands inside otherwise
-  stable programs remain later work.
+  Whole-program completion plans have derived-fact branches, joins, rejection
+  terminals, a level-1 reference interpreter and v8 export. Definition islands
+  inside otherwise stable programs remain later work.
 - **Staged execution plans.** A generic driver builds what a DSL compiler's dataflow
   phase builds: a DAG of branches on facts settled earlier, nodes that compute values
   (readiness is value determination), joins, and a case partition whose branches make
@@ -77,7 +76,7 @@ direction for such programs separates meaning from schedule:
   per-branch meaning (stratified residual programs) and per-branch checking. Loops are
   handled by propagation, expression extraction, local fixpoints and, last, splits
   ranked from the dependency structure. Code generation consumes the plan later.
-  The [plain Boolean driver](../crates/plan/README.md) now constructs, exports and
+  The [stable plan driver](../crates/plan/README.md) now constructs, exports and
   interprets plans with explicit outputs, bounded expression extraction, positive
   fixpoint kernels, nested scheduling branches and sibling joins. Original output-cone
   meaning remains a prerequisite. Rust task descriptors additionally schedule pure
@@ -191,7 +190,15 @@ reading unsupported or inconclusive results.
 
 ## Schedules from admitted programs
 
-The [experimental plan driver](../crates/plan/README.md) now exports and interprets
+The completion planner schedules the whole relational program by
+forward propagation. A rule's derived premises supply its ordering dependencies.
+Free inputs supply observations when the rule is evaluated. Local branches on
+already computed derived facts can resolve syntactic cycles, and arms can rejoin
+when the remaining work has the same dependencies. A proved rejection may end a
+path with facts still open. Every other path must settle all derived facts.
+The checker retains its completion semantics and proof scopes.
+
+The [stable plan driver](../crates/plan/README.md) now exports and interprets
 plain Boolean output plans under one verification. It requires existence and
 uniqueness of the original output cone, with outside rules explicitly unanalysed.
 The same scoped engine supports expressions, positive fixpoint kernels, bounded

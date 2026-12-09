@@ -122,6 +122,101 @@ impl Engine {
                 .transpose()?)
         })
     }
+    /// An assignment of W(P), accepted by the plan's own computation of H
+    /// when `accepted`, on which the computed values of `path.computed`
+    /// violate an equation of a computed fact. `None` proves that every such
+    /// run's values satisfy the whole program's equations. Every derived fact
+    /// a computed fact's rules read must itself be computed.
+    pub fn plan_violation(&self, path: &PlanPath, accepted: bool) -> Result<Search<Observation>> {
+        self.scoped().plan_violation_in(path, accepted)
+    }
+
+    fn plan_violation_in(&self, path: &PlanPath, accepted: bool) -> Result<Search<Observation>> {
+        let h = match &self.classification {
+            // H omitted by sparse grounding is false: no run is accepted.
+            Some((c, _, h)) if accepted => match c.atoms.get(*h) {
+                Some(h) => Some(h.clone()),
+                None => return Ok(Search::None),
+            },
+            None if accepted => {
+                return Err(CheckError::InvalidRequest(
+                    "an accepted run requires a hypothesis",
+                ));
+            }
+            _ => None,
+        };
+        let cone = self.cone.clone();
+        self.symbolic_search_in(&path.inputs, "completion plan whole program", 1, |s| {
+            let mut pins = path_pins(s, path)?;
+            let mut defined = BTreeMap::<&GroundAtom, Lit>::new();
+            for (atom, formula) in &path.computed {
+                let l = formula_lit(s, formula, &defined)?;
+                defined.insert(atom, l);
+            }
+            if let Some(h) = &h {
+                // H is computed, or a free input of the assignment.
+                pins.push(if self.input_relations.contains(&h.relation) {
+                    s.run.input(h)?
+                } else {
+                    *defined.get(h).ok_or(CheckError::InvalidRequest(
+                        "an accepted run computes the hypothesis",
+                    ))?
+                });
+            }
+            let mut rules = BTreeMap::<usize, Vec<usize>>::new();
+            for (n, r) in cone.rules.iter().enumerate() {
+                s.run.budget.tick("completion plan whole program")?;
+                rules.entry(r.head).or_default().push(n);
+            }
+            let mut mismatches = vec![];
+            for (atom, value) in &defined {
+                let Some(&i) = self.program.atom_index.get(*atom) else {
+                    continue;
+                };
+                let definition = if let Some(v) = cone.fixed[i] {
+                    if v { s.run.truth } else { !s.run.truth }
+                } else {
+                    let mut bodies = vec![];
+                    for n in rules.get(&i).into_iter().flatten() {
+                        let mut body = vec![];
+                        for (b, p) in &cone.rules[*n].body {
+                            s.run.budget.tick("completion plan whole program")?;
+                            let atom = &cone.atoms[*b];
+                            let l = if cone.input[*b] {
+                                s.run.input(atom)?
+                            } else if let Some(v) = cone.fixed[*b] {
+                                if v { s.run.truth } else { !s.run.truth }
+                            } else {
+                                *defined.get(atom).ok_or(CheckError::InvalidRequest(
+                                    "a computed fact reads a fact the path does not compute",
+                                ))?
+                            };
+                            body.push(if *p { l } else { !l });
+                        }
+                        bodies.push(if body.is_empty() {
+                            s.run.truth
+                        } else {
+                            s.run.cnf.and(&body, s.run.budget)?
+                        });
+                    }
+                    if bodies.is_empty() {
+                        !s.run.truth
+                    } else {
+                        s.run.cnf.or(&bodies, s.run.budget)?
+                    }
+                };
+                let high = s.run.cnf.and(&[*value, !definition], s.run.budget)?;
+                let low = s.run.cnf.and(&[!*value, definition], s.run.budget)?;
+                mismatches.extend([high, low]);
+            }
+            if mismatches.is_empty() {
+                return Ok(None);
+            }
+            let any = s.run.cnf.or(&mismatches, s.run.budget)?;
+            pins.push(any);
+            Ok(s.solve(&[], &pins)?.then(|| s.world()).transpose()?)
+        })
+    }
     fn plan_reachable_in(&self, path: &PlanPath) -> Result<Search<Observation>> {
         self.symbolic_search_in(&path.inputs, "completion plan path", 1, |s| {
             let pins = path_pins(s, path)?;

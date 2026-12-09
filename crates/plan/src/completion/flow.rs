@@ -160,6 +160,14 @@ pub enum Problem {
         facts: Vec<AtomKey>,
         rules: Vec<(AtomKey, RuleKey)>,
         reason: Blocked,
+        /// Why proofs could not settle groups of these facts on the path.
+        unsettled: Vec<(Vec<AtomKey>, Unsettled)>,
+    },
+    /// A run on this complete path whose computed values contradict the
+    /// whole program's equations (accepted, or without a hypothesis).
+    NoWholeMeaning {
+        path: PathFacts,
+        observation: denotate_check::Observation,
     },
     Inconclusive {
         path: PathFacts,
@@ -173,6 +181,16 @@ pub enum Problem {
     Ambiguous {
         differing: Vec<AtomKey>,
     },
+}
+/// Why a proof left a group of facts open on a path.
+#[derive(Debug, Clone)]
+pub enum Unsettled {
+    /// A run of the path has no interpretation of the group's scope.
+    NoInterpretation(denotate_check::Observation),
+    /// Both values occur on the path.
+    BothValues,
+    /// The designated facts failed check 1 or check 2 under H.
+    HypothesisChecks,
 }
 #[derive(Debug)]
 pub enum Build {
@@ -218,8 +236,8 @@ struct State {
     /// Literals settled directly under H on this path.
     assumed: Vec<(A, bool)>,
     open: usize,
-    /// Proof scopes that failed on this path's outcomes and choices.
-    failed: BTreeSet<Vec<A>>,
+    /// Proof scopes that failed on this path's outcomes and choices, and why.
+    failed: BTreeMap<Vec<A>, Unsettled>,
     /// Whether the path's acceptance was asked; the answer depends only on
     /// the outcomes.
     acceptance_asked: bool,
@@ -247,18 +265,18 @@ struct Flow<'e> {
 }
 
 impl Planner<'_> {
-    /// Plan 010: one whole-program plan for this verification. Scheduling
-    /// starts from the program; no output list is needed. Facts of the
-    /// relations in `options.hypothesis_settles` may be settled under H.
-    pub fn build_flow(&self, options: &Options) -> Result<Build> {
-        match self.build_flow_inner(options) {
+    /// One whole-program plan for this verification. Scheduling starts from
+    /// the program; no output list is needed. Facts of the relations in
+    /// `options.hypothesis_settles` may be settled under H.
+    pub fn build(&self, options: &Options) -> Result<Build> {
+        match self.build_inner(options) {
             Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
                 Ok(Build::Inconclusive(e))
             }
             other => other,
         }
     }
-    fn build_flow_inner(&self, options: &Options) -> Result<Build> {
+    fn build_inner(&self, options: &Options) -> Result<Build> {
         let engine = match q::Engine::prepare_for_planning(
             self.corpus,
             &self.domains,
@@ -396,6 +414,16 @@ impl Planner<'_> {
             return Ok(Build::Problems(flow.problems));
         }
         let root = root.expect("no problem recorded, so the root block exists");
+        // Every step of the tree, arm steps and branch ends included.
+        let nodes = size(&root);
+        if nodes > options.max_nodes {
+            return Err(CheckError::limit(
+                "plan construction",
+                "plan nodes",
+                options.max_nodes,
+                Some(nodes),
+            ));
+        }
         Ok(Build::Ready(Plan {
             verification: self.keys.verification(self.verification)?.clone(),
             assumptions: v
@@ -432,7 +460,7 @@ impl Flow<'_> {
             outcomes: vec![],
             assumed: vec![],
             open: 0,
-            failed: BTreeSet::new(),
+            failed: BTreeMap::new(),
             acceptance_asked: false,
             rejected: false,
         };
@@ -456,7 +484,14 @@ impl Flow<'_> {
                 });
                 return Ok(None);
             }
-            if s.open == 0 {
+            if s.open == 0 && !self.rejected(&s) {
+                if let Err(cause) = self.whole_program(&s)? {
+                    self.record(Problem::Inconclusive {
+                        path: self.path_facts(&s),
+                        cause,
+                    });
+                    return Ok(None);
+                }
                 return Ok(Some(Block {
                     steps,
                     end: End::Complete,
@@ -542,17 +577,45 @@ impl Flow<'_> {
     fn rejected(&self, s: &State) -> bool {
         s.rejected
     }
-    /// Classification no-meaning and ambiguity block export: asked once, over
-    /// every permitted assignment.
-    fn classification(&mut self) -> Result<std::result::Result<(), Inconclusive>> {
-        let Some(h) = self.hypothesis else {
-            return Ok(Ok(()));
-        };
-        let h = self.facts[h].ground.clone();
+    /// On a complete path, every run the plan accepts (every run without a
+    /// hypothesis) must satisfy the whole program's equations with the values
+    /// it computes.
+    fn whole_program(&mut self, s: &State) -> Result<std::result::Result<(), Inconclusive>> {
+        let mut path = self.path(s)?;
+        let mut computed = vec![];
+        for &a in &s.order {
+            self.work.tick(1)?;
+            computed.push((
+                self.facts[a].ground.clone(),
+                self.path_formula(s.formula[a].as_ref().unwrap()),
+            ));
+        }
+        path.computed = computed;
         self.call()?;
         match self
             .engine
-            .plan_total(&PlanPath::default(), &[h], &[], &self.check_options())?
+            .plan_violation(&path, self.hypothesis.is_some())?
+        {
+            Search::None => {}
+            Search::Exists(observation) => self.record(Problem::NoWholeMeaning {
+                path: self.path_facts(s),
+                observation,
+            }),
+            Search::Inconclusive(c) => return Ok(Err(c)),
+            Search::NotAnalysed => unreachable!(),
+        }
+        Ok(Ok(()))
+    }
+    /// Classification no-meaning and ambiguity block export: asked once, over
+    /// every permitted assignment.
+    fn classification(&mut self) -> Result<std::result::Result<(), Inconclusive>> {
+        if self.hypothesis.is_none() {
+            return Ok(Ok(()));
+        }
+        self.call()?;
+        match self
+            .engine
+            .planning_classification_total(&q::RuntimePath::new(), &self.check_options())?
         {
             Search::None => {}
             Search::Exists(w) => self.record(Problem::NoMeaning(w)),
@@ -626,11 +689,25 @@ impl Flow<'_> {
                 }
             }
         }
+        let unsettled = s
+            .failed
+            .iter()
+            .filter(|(k, _)| k.iter().any(|a| s.known[*a].is_none()))
+            .map(|(k, why)| {
+                let facts = k
+                    .iter()
+                    .filter(|a| s.known[**a].is_none())
+                    .map(|a| self.facts[*a].key.clone())
+                    .collect();
+                (facts, why.clone())
+            })
+            .collect();
         let p = Problem::Blocked {
             path: self.path_facts(s),
             facts: open.iter().map(|a| self.facts[*a].key.clone()).collect(),
             rules,
             reason,
+            unsettled,
         };
         self.record(p);
     }
@@ -934,41 +1011,84 @@ impl Flow<'_> {
         s: &mut State,
         steps: &mut Vec<Step>,
     ) -> Result<std::result::Result<bool, Inconclusive>> {
-        for mut key in self.open_components(s)? {
-            key.retain(|a| Some(*a) != self.hypothesis);
-            if key.is_empty() || s.failed.contains(&key) {
+        let mut groups = self.open_components(s)?;
+        for g in &mut groups {
+            g.retain(|a| Some(*a) != self.hypothesis);
+        }
+        groups.retain(|g| !g.is_empty() && !s.failed.contains_key(g));
+        if groups.is_empty() {
+            return Ok(Ok(false));
+        }
+        let path = self.path(s)?;
+        let assumed = self.literals(&s.assumed);
+        // Discovery over every open fact at once. Each interpretation of that
+        // larger scope restricts to one of a component's own scope, so a fact
+        // with two values there has two values in its own scope too: only
+        // components holding a forced fact are asked on their own.
+        let all = self.grounds(&groups.concat());
+        self.call()?;
+        let discovered: Option<BTreeSet<A>> = match self
+            .engine
+            .plan_forced(&path, &all, &assumed, false, &all)?
+        {
+            PathForced::Forced(f) => Some(
+                f.iter()
+                    .map(|(a, _)| self.index(a))
+                    .collect::<Result<_>>()?,
+            ),
+            // No run has an interpretation of every open fact together:
+            // nothing follows for one component.
+            PathForced::Empty => None,
+            PathForced::Inconclusive(c) => return Ok(Err(c)),
+        };
+        for key in groups {
+            if discovered
+                .as_ref()
+                .is_some_and(|d| !key.iter().any(|a| d.contains(a)))
+            {
+                s.failed.insert(key, Unsettled::BothValues);
                 continue;
             }
-            let path = self.path(s)?;
-            let targets: Vec<GroundAtom> =
-                key.iter().map(|a| self.facts[*a].ground.clone()).collect();
-            let scope = targets.clone();
-            let assumed = self.literals(&s.assumed);
-            self.call()?;
-            match self
-                .engine
-                .plan_total(&path, &scope, &assumed, &self.check_options())?
-            {
-                Search::None => {}
-                Search::Exists(_) => {
-                    s.failed.insert(key);
-                    continue;
-                }
-                Search::Inconclusive(c) => return Ok(Err(c)),
-                Search::NotAnalysed => unreachable!(),
-            }
+            let targets = self.grounds(&key);
             self.call()?;
             let forced = match self
                 .engine
-                .plan_forced(&path, &scope, &assumed, false, &targets)?
+                .plan_forced(&path, &targets, &assumed, false, &targets)?
             {
                 PathForced::Forced(f) => f,
                 PathForced::Empty => vec![],
                 PathForced::Inconclusive(c) => return Ok(Err(c)),
             };
             if forced.is_empty() {
-                s.failed.insert(key);
+                // Both values, or no run with an interpretation: the totality
+                // question below names such a run.
+                self.call()?;
+                let why = match self.engine.plan_total(
+                    &path,
+                    &targets,
+                    &assumed,
+                    &self.check_options(),
+                )? {
+                    Search::Exists(w) => Unsettled::NoInterpretation(w),
+                    Search::None => Unsettled::BothValues,
+                    Search::Inconclusive(c) => return Ok(Err(c)),
+                    Search::NotAnalysed => unreachable!(),
+                };
+                s.failed.insert(key, why);
                 continue;
+            }
+            self.call()?;
+            match self
+                .engine
+                .plan_total(&path, &targets, &assumed, &self.check_options())?
+            {
+                Search::None => {}
+                Search::Exists(w) => {
+                    s.failed.insert(key, Unsettled::NoInterpretation(w));
+                    continue;
+                }
+                Search::Inconclusive(c) => return Ok(Err(c)),
+                Search::NotAnalysed => unreachable!(),
             }
             for (atom, value) in forced {
                 let a = self.index(&atom)?;
@@ -992,7 +1112,7 @@ impl Flow<'_> {
         let open: Vec<A> = (0..self.facts.len())
             .filter(|a| *a != h && self.facts[*a].designated && s.known[*a].is_none())
             .collect();
-        if open.is_empty() || s.failed.contains(&[vec![h], open.clone()].concat()) {
+        if open.is_empty() || s.failed.contains_key(&[vec![h], open.clone()].concat()) {
             return Ok(Ok(false));
         }
         let path = self.path(s)?;
@@ -1044,7 +1164,8 @@ impl Flow<'_> {
             installed = true;
         }
         if !installed {
-            s.failed.insert([vec![h], open].concat());
+            s.failed
+                .insert([vec![h], open].concat(), Unsettled::HypothesisChecks);
         }
         Ok(Ok(installed))
     }
@@ -1064,6 +1185,12 @@ impl Flow<'_> {
             .get(atom)
             .copied()
             .ok_or(CheckError::Internal("a proved fact is not in the plan"))
+    }
+    fn grounds(&self, atoms: &[A]) -> Vec<GroundAtom> {
+        atoms
+            .iter()
+            .map(|a| self.facts[*a].ground.clone())
+            .collect()
     }
     fn literals(&self, ls: &[(A, bool)]) -> Vec<(GroundAtom, bool)> {
         ls.iter()
@@ -1340,6 +1467,42 @@ impl Flow<'_> {
         });
         Ok(())
     }
+}
+/// Steps of the tree, arm steps and branch ends included.
+fn size(b: &Block) -> usize {
+    fn steps(s: &[Step]) -> usize {
+        s.iter()
+            .map(|s| match s {
+                Step::Join {
+                    when_true,
+                    when_false,
+                    ..
+                } => {
+                    1 + [when_true, when_false]
+                        .into_iter()
+                        .flatten()
+                        .map(|a| steps(a))
+                        .sum::<usize>()
+                }
+                _ => 1,
+            })
+            .sum()
+    }
+    steps(&b.steps)
+        + match &b.end {
+            End::Branch {
+                when_true,
+                when_false,
+                ..
+            } => {
+                1 + [when_true, when_false]
+                    .into_iter()
+                    .flatten()
+                    .map(|b| size(b))
+                    .sum::<usize>()
+            }
+            _ => 0,
+        }
 }
 /// An arm's formula over the facts settled before the split.
 fn inline(f: &Rc<F>, arm: &State, outer: &State, memo: &mut BTreeMap<*const F, Rc<F>>) -> Rc<F> {
