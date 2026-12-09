@@ -14,6 +14,7 @@ use std::{
 };
 mod driver;
 mod export;
+pub mod flow;
 mod run;
 pub use run::{Execution, Outcome};
 type Result<T> = std::result::Result<T, CheckError>;

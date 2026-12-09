@@ -22,6 +22,9 @@ pub enum ExecutionError {
     WorkLimit,
     InvalidPlan,
     InfeasiblePath,
+    /// A value proved at planning contradicts its definition on the run's
+    /// values: an internal planner error.
+    DefinitionMismatch(AtomKey),
 }
 #[derive(Debug)]
 pub struct Execution {

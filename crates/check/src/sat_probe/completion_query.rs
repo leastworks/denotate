@@ -35,6 +35,7 @@ pub use symbolic::branches::{
     BranchRecord, BranchReport, DerivedGuard, ForcingRecord, PrunedProducer, RankingGap,
     SplitAlternative, SplitCandidate, SplitChild,
 };
+pub use symbolic::plan_path::*;
 pub use symbolic::planning::*;
 mod ledger;
 #[cfg(test)]

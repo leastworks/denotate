@@ -9,6 +9,7 @@ mod determinacy;
 mod existence;
 mod existence_slice;
 mod odd;
+pub mod plan_path;
 pub mod planning;
 pub(super) mod targets;
 mod validation;

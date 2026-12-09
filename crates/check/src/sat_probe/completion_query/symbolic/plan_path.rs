@@ -1,0 +1,446 @@
+//! Questions on one path of a whole-program plan (plan 010). The path is the
+//! plan's own computation: the derived facts it settled before a branch, each
+//! by a formula over inputs and earlier facts, and the branch outcomes taken.
+//! W(P) is the set of permitted assignments whose computation takes those
+//! outcomes; it is encoded on the input side, never through an interpretation.
+//! Interpretations are of the dependency cone of the question's atoms, with the
+//! outcomes and the caller's literals holding.
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathTerm {
+    Constant(bool),
+    /// An input, or a derived fact listed earlier in `PlanPath::computed`.
+    Read(GroundAtom),
+    Not(usize),
+    And(Vec<usize>),
+    Or(Vec<usize>),
+    If {
+        atom: GroundAtom,
+        when_true: usize,
+        when_false: usize,
+    },
+}
+/// Children precede their parents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathFormula {
+    pub nodes: Vec<PathTerm>,
+    pub root: usize,
+}
+#[derive(Debug, Clone, Default)]
+pub struct PlanPath {
+    /// Input values fixed on the path (a diagnostic or a test pins a run).
+    pub inputs: BTreeMap<GroundAtom, bool>,
+    /// The plan's computation of settled derived facts, in an order where each
+    /// formula reads only inputs and earlier entries.
+    pub computed: Vec<(GroundAtom, PathFormula)>,
+    /// Branch outcomes taken: computed facts and their values.
+    pub outcomes: Vec<(GroundAtom, bool)>,
+}
+#[derive(Debug, Clone)]
+pub enum PathForced {
+    /// No assignment of W(P) has an interpretation with the literals.
+    Empty,
+    /// Targets with one value over every such assignment and interpretation.
+    Forced(Vec<(GroundAtom, bool)>),
+    Inconclusive(Inconclusive),
+}
+impl Engine {
+    /// A permitted assignment whose computation takes the path's outcomes.
+    pub fn plan_reachable(&self, path: &PlanPath) -> Result<Search<Observation>> {
+        self.scoped().plan_reachable_in(path)
+    }
+    /// An assignment of W(P) with an interpretation of E(R) in which the
+    /// outcomes and literals hold, with H when `hypothesis`. R is `scope`, the
+    /// atoms of the outcomes and literals, and H when the verification has one.
+    /// A literal may name an input.
+    pub fn plan_exists(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: bool,
+    ) -> Result<Search<Observation>> {
+        self.scoped()
+            .plan_exists_in(path, scope, literals, hypothesis)
+    }
+    /// An assignment of W(P) with no such interpretation without H: `None`
+    /// proves every assignment of the path has one.
+    pub fn plan_total(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        options: &CheckOptions,
+    ) -> Result<Search<Observation>> {
+        self.scoped().plan_total_in(path, scope, literals, options)
+    }
+    /// The derived `targets` with one value over every assignment of W(P) and
+    /// every interpretation of E(R) with the literals (and H when
+    /// `hypothesis`); R includes the targets. This alone covers only
+    /// assignments that have one: pair it with `plan_total` to cover the path.
+    pub fn plan_forced(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: bool,
+        targets: &[GroundAtom],
+    ) -> Result<PathForced> {
+        self.scoped()
+            .plan_forced_in(path, scope, literals, hypothesis, targets)
+    }
+
+    /// An assignment of W(P) whose classification equations E({H}) have an
+    /// interpretation with H = `value`. With classification existence on W,
+    /// `None` for true establishes rejection on the path, and `None` for
+    /// false proves H true there. The outcomes constrain only the assignment,
+    /// never the interpretation.
+    pub fn plan_hypothesis(&self, path: &PlanPath, value: bool) -> Result<Search<Observation>> {
+        self.scoped().plan_hypothesis_in(path, value)
+    }
+
+    fn plan_hypothesis_in(&self, path: &PlanPath, value: bool) -> Result<Search<Observation>> {
+        let Some((cone, _, h)) = &self.classification else {
+            return Err(CheckError::InvalidRequest(
+                "a plan hypothesis question requires a hypothesis",
+            ));
+        };
+        let (cone, h) = (cone.clone(), *h);
+        self.symbolic_search_in(&path.inputs, "completion plan hypothesis", 1, |s| {
+            let mut pins = path_pins(s, path)?;
+            let encoded = s.encode(&cone, false)?;
+            // H omitted by sparse grounding is false.
+            pins.push(match encoded.encoding.vars.get(h) {
+                Some(l) if value => *l,
+                Some(l) => !*l,
+                None if value => !s.run.truth,
+                None => s.run.truth,
+            });
+            Ok(s.solve(&[encoded.gate], &pins)?
+                .then(|| s.world())
+                .transpose()?)
+        })
+    }
+    fn plan_reachable_in(&self, path: &PlanPath) -> Result<Search<Observation>> {
+        self.symbolic_search_in(&path.inputs, "completion plan path", 1, |s| {
+            let pins = path_pins(s, path)?;
+            Ok(s.solve(&[], &pins)?.then(|| s.world()).transpose()?)
+        })
+    }
+    fn plan_exists_in(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: bool,
+    ) -> Result<Search<Observation>> {
+        let (cone, assumed) = self.plan_question(path, scope, literals, hypothesis)?;
+        self.symbolic_search_in(&path.inputs, "completion plan existence", 1, |s| {
+            let mut pins = path_pins(s, path)?;
+            let encoded = s.encode(&cone, hypothesis)?;
+            pins.extend(interpretation_pins(s, &encoded, &assumed));
+            if !s.solve(&[encoded.gate], &pins)? {
+                return Ok(None);
+            }
+            Ok(Some(s.world()?))
+        })
+    }
+    fn plan_total_in(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        options: &CheckOptions,
+    ) -> Result<Search<Observation>> {
+        let phase = "completion plan totality";
+        let (cone, assumed) = self.plan_question(path, scope, literals, false)?;
+        // An input literal constrains the assignment: a cover must keep it
+        // even where no producer reads the input.
+        let required: Cube = assumed
+            .iter()
+            .filter_map(|(i, v)| i.filter(|i| cone.input[*i]).map(|i| (i, *v)))
+            .collect();
+        self.symbolic_search_in(&path.inputs, phase, 1, |s| {
+            let reach = path_pins(s, path)?;
+            let target = s.encode(&cone, false)?;
+            let assumed = interpretation_pins(s, &target, &assumed);
+            let selector = s.gate()?;
+            loop {
+                if !s.solve(&[selector], &reach)? {
+                    return Ok(None);
+                }
+                s.run
+                    .budget
+                    .room(s.stats.rounds, options.max_worlds, phase, "worlds")?;
+                s.stats.rounds += 1;
+                let world = s.world()?;
+                let mut pins = s.pins(&world)?;
+                pins.extend(assumed.iter().copied());
+                if !s.solve(&[target.gate], &pins)? {
+                    return Ok(Some(world));
+                }
+                // The cover keeps this interpretation, literals included, on
+                // every assignment it describes.
+                let values = s.values(&cone, &target)?;
+                let mut cube = cover(&cone, &values, None, s.run.budget)?;
+                s.run.budget.charge(required.len(), phase)?;
+                cube.extend(&required);
+                s.exclude(selector, &cube)?;
+            }
+        })
+    }
+    fn plan_forced_in(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: bool,
+        targets: &[GroundAtom],
+    ) -> Result<PathForced> {
+        let roots: Vec<GroundAtom> = scope.iter().chain(targets).cloned().collect();
+        let (cone, assumed) = self.plan_question(path, &roots, literals, hypothesis)?;
+        let candidates: Vec<usize> = targets
+            .iter()
+            .filter(|a| !self.input_relations.contains(&a.relation))
+            .filter_map(|a| self.program.atom_index.get(a).copied())
+            .collect();
+        let search = self.symbolic_search_in(&path.inputs, "completion plan forcing", 1, |s| {
+            let mut pins = path_pins(s, path)?;
+            let encoded = s.encode(&cone, hypothesis)?;
+            pins.extend(interpretation_pins(s, &encoded, &assumed));
+            if !s.solve(&[encoded.gate], &pins)? {
+                return Ok(None);
+            }
+            let values = s.values(&cone, &encoded)?;
+            let mut forced: Vec<(usize, bool)> =
+                candidates.iter().map(|i| (*i, values[*i])).collect();
+            while !forced.is_empty() {
+                s.run
+                    .budget
+                    .charge(forced.len(), "completion plan forcing")?;
+                let differs = s.gate()?;
+                s.run.cnf.gate = Some(differs);
+                let clause = forced
+                    .iter()
+                    .map(|(i, v)| {
+                        let l = encoded.encoding.vars[*i];
+                        if *v { !l } else { l }
+                    })
+                    .collect();
+                s.run.cnf.clause(clause, s.run.budget)?;
+                s.run.cnf.gate = None;
+                let found = s.solve(&[encoded.gate, differs], &pins)?;
+                if found {
+                    let values = s.values(&cone, &encoded)?;
+                    forced.retain(|(i, v)| values[*i] == *v);
+                }
+                s.retire(differs)?;
+                if !found {
+                    break;
+                }
+            }
+            Ok(Some(forced))
+        })?;
+        Ok(match search {
+            Search::Exists(forced) => PathForced::Forced(
+                forced
+                    .into_iter()
+                    .map(|(i, v)| (cone.atoms[i].clone(), v))
+                    .collect(),
+            ),
+            Search::None => PathForced::Empty,
+            Search::Inconclusive(c) => PathForced::Inconclusive(c),
+            Search::NotAnalysed => unreachable!(),
+        })
+    }
+    /// The cone of the scope, the outcomes and the literals (and H), and the
+    /// literals that must hold in an interpretation: outcomes first. An atom
+    /// that sparse grounding omitted is false.
+    fn plan_question(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: bool,
+    ) -> Result<(Cone, Vec<(Option<usize>, bool)>)> {
+        if hypothesis && self.classification.is_none() {
+            return Err(CheckError::InvalidRequest(
+                "a plan question under H requires a hypothesis",
+            ));
+        }
+        let limits = self.shared_limits(1);
+        let mut budget = Budget::new(&limits);
+        let assumed: Vec<(&GroundAtom, bool)> = path
+            .outcomes
+            .iter()
+            .chain(literals)
+            .map(|(a, v)| (a, *v))
+            .collect();
+        let mut roots = vec![];
+        for a in scope.iter().chain(assumed.iter().map(|(a, _)| *a)) {
+            self.program.validate_atom(a)?;
+            if self.program.atom_index.contains_key(a) {
+                roots.push(a.clone());
+            }
+        }
+        if let Some((c, _, h)) = &self.classification {
+            if let Some(h) = c.atoms.get(*h) {
+                roots.push(h.clone());
+            }
+        }
+        let members = self
+            .program
+            .dependency_cone_with_budget(roots, &mut budget)?
+            .facts;
+        budget.charge(
+            self.cone.atoms.len() + self.cone.rules.len(),
+            "completion plan scope",
+        )?;
+        let mut cone = self.cone.as_ref().clone();
+        cone.rules.retain(|r| members.contains(&cone.atoms[r.head]));
+        let assumed = assumed
+            .into_iter()
+            .map(|(a, v)| (self.program.atom_index.get(a).copied(), v))
+            .collect();
+        Ok((cone, assumed))
+    }
+}
+/// Assumptions that put the assignment on the path: each outcome's formula,
+/// defined over the input literals, has the outcome's value.
+fn path_pins(s: &mut Solver<'_, '_, '_>, path: &PlanPath) -> Result<Vec<Lit>> {
+    // Only the formulas the outcomes read, transitively.
+    let index: BTreeMap<&GroundAtom, usize> = path
+        .computed
+        .iter()
+        .enumerate()
+        .map(|(n, (a, _))| (a, n))
+        .collect();
+    let mut needed = vec![false; path.computed.len()];
+    let mut pending: Vec<&GroundAtom> = path.outcomes.iter().map(|(a, _)| a).collect();
+    while let Some(a) = pending.pop() {
+        s.run.budget.tick("completion plan path")?;
+        let Some(&n) = index.get(a) else {
+            continue;
+        };
+        if std::mem::replace(&mut needed[n], true) {
+            continue;
+        }
+        for t in &path.computed[n].1.nodes {
+            match t {
+                PathTerm::Read(b) | PathTerm::If { atom: b, .. } => pending.push(b),
+                _ => {}
+            }
+        }
+    }
+    let mut defined = BTreeMap::<&GroundAtom, Lit>::new();
+    for (n, (atom, formula)) in path.computed.iter().enumerate() {
+        if needed[n] {
+            let l = formula_lit(s, formula, &defined)?;
+            defined.insert(atom, l);
+        }
+    }
+    path.outcomes
+        .iter()
+        .map(|(a, v)| {
+            let l = *defined.get(a).ok_or(CheckError::InvalidRequest(
+                "a plan path outcome has no computation",
+            ))?;
+            Ok(if *v { l } else { !l })
+        })
+        .collect()
+}
+fn formula_lit(
+    s: &mut Solver<'_, '_, '_>,
+    f: &PathFormula,
+    defined: &BTreeMap<&GroundAtom, Lit>,
+) -> Result<Lit> {
+    if f.root >= f.nodes.len() {
+        return Err(CheckError::InvalidRequest("invalid plan path formula"));
+    }
+    let mut lits: Vec<Lit> = Vec::with_capacity(f.nodes.len());
+    let truth = s.run.truth;
+    for (n, t) in f.nodes.iter().enumerate() {
+        s.run.budget.tick("completion plan path")?;
+        let child = |i: &usize| {
+            (*i < n)
+                .then(|| lits[*i])
+                .ok_or(CheckError::InvalidRequest("invalid plan path formula"))
+        };
+        let l = match t {
+            PathTerm::Constant(v) => {
+                if *v {
+                    truth
+                } else {
+                    !truth
+                }
+            }
+            PathTerm::Read(a) => read(s, a, defined)?,
+            PathTerm::Not(i) => !child(i)?,
+            PathTerm::And(xs) => {
+                let xs = xs.iter().map(child).collect::<Result<Vec<_>>>()?;
+                if xs.is_empty() {
+                    truth
+                } else {
+                    s.run.cnf.and(&xs, s.run.budget)?
+                }
+            }
+            PathTerm::Or(xs) => {
+                let xs = xs.iter().map(child).collect::<Result<Vec<_>>>()?;
+                if xs.is_empty() {
+                    !truth
+                } else {
+                    s.run.cnf.or(&xs, s.run.budget)?
+                }
+            }
+            PathTerm::If {
+                atom,
+                when_true,
+                when_false,
+            } => {
+                let c = read(s, atom, defined)?;
+                let (t, f) = (child(when_true)?, child(when_false)?);
+                let on = s.run.cnf.and(&[c, t], s.run.budget)?;
+                let off = s.run.cnf.and(&[!c, f], s.run.budget)?;
+                s.run.cnf.or(&[on, off], s.run.budget)?
+            }
+        };
+        lits.push(l);
+    }
+    Ok(lits[f.root])
+}
+fn read(
+    s: &mut Solver<'_, '_, '_>,
+    a: &GroundAtom,
+    defined: &BTreeMap<&GroundAtom, Lit>,
+) -> Result<Lit> {
+    if s.run.engine.input_relations.contains(&a.relation) {
+        return s.run.input(a);
+    }
+    defined.get(a).copied().ok_or(CheckError::InvalidRequest(
+        "a plan path formula reads a fact computed later or not at all",
+    ))
+}
+fn interpretation_pins(
+    s: &Solver<'_, '_, '_>,
+    encoded: &Encoded,
+    assumed: &[(Option<usize>, bool)],
+) -> Vec<Lit> {
+    let falsity = !s.run.truth;
+    assumed
+        .iter()
+        .map(|(i, v)| match i {
+            Some(i) => {
+                let l = encoded.encoding.vars[*i];
+                if *v { l } else { !l }
+            }
+            None => {
+                if *v {
+                    falsity
+                } else {
+                    !falsity
+                }
+            }
+        })
+        .collect()
+}

@@ -18,7 +18,7 @@ pub fn atom(k: &AtomKey) -> Value {
     };
     json!({"relation":relation,"arguments":k.arguments.iter().map(|c|json!({"sort":qualified(&c.sort.0),"name":c.name.as_ref()})).collect::<Vec<_>>()})
 }
-fn rule(k: &RuleKey) -> Value {
+pub(crate) fn rule(k: &RuleKey) -> Value {
     match k {
         RuleKey::Library(q) => json!({"library":qualified(q)}),
         RuleKey::Installed { owner: o, local } => {
