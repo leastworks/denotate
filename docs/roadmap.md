@@ -159,6 +159,12 @@ and source-size sweeps. Each family needs its own semantic and target-path check
 
 ## Lowering guidance
 
+For completion and v8 planning, the public starting points are
+[self-reading formats](../editors/den/examples/shipping-news/12-completion-schema/README.md)
+and [computed workspace values](../editors/den/examples/shipping-news/10-computed-values/README.md).
+The guarded-schema zoo family exercises their interaction in a forest of
+blocks with task-produced values.
+
 [Shipping News lesson 11](../editors/den/examples/shipping-news/11-incremental-schema/README.md)
 now models incremental classification with explicit true/false knowledge, strict
 field readiness and validation after path matching. Its small loop cases separate
@@ -175,18 +181,10 @@ prove a compiler invariant without assuming it, then use the proven result.
 Neither follows automatically from proving an ordinary obligation. Binary value
 encoding and masks for general selected assumptions need scale evidence first.
 
-Still to write: the direct/coverage/assumed comparison lesson described below,
-lesson 12 and a general lowering reference, informed by scale and corpus feedback.
-
-Denotate is generic for stratified programs and for programs that follow a DSL's own
-evaluation order. Advanced Shipping News lessons will show an incremental schema
-(formats, expected and accepted fields, recognition) lowered three ways: directly
-(unsupported, with both meanings shown), with a coverage rule (admitted), and with
-assumed acceptance plus consistency and recognition assumptions (admitted). A second
-lesson and a short reference page cover designing a lowering: follow the DSL's
-evaluation order, defaults without priority, assumptions versus obligations, each
-element's source of truth (message, computation or neither), fixed catalogs, and
-reading unsupported or inconclusive results.
+The next evidence needed for the lowering guidance is a corpus comparison of
+field expectations, validation and task-result reads against the executable
+plan. The knowledge-form fixtures remain available for independent small-case
+checks.
 
 ## Schedules from admitted programs
 

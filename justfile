@@ -36,6 +36,7 @@ test-tooling: _check-node
 # Check every Shipping News lesson and exercise.
 test-shipping-news:
     cargo +1.93.0 test --locked -p denotate-ir-text --example check shipping_news
+    cargo +1.93.0 test --locked -p denotate-ir-text --test completion_flow shipping_news
 
 # Check the .den scorecard.
 test-score-den:

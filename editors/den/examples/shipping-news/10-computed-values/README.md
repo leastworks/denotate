@@ -60,6 +60,10 @@ not a special `nil` value in `step_result`.
 
 ## Make availability derived
 
+For a completion lowering, carry these workspace rules into the verification
+in [lesson 12](../12-completion-schema/README.md). The stable-semantics
+exercises below explore a separate question about positive and negative loops.
+
 The central rules are:
 
 ```den
@@ -73,6 +77,19 @@ element_present(E) :- element_value(E, _);
 log. An inactive task supplies no workspace value, even though its guessed result
 exists. In particular, the receipt is absent on domestic shipments even when its
 emission input is true.
+
+For a multi-output task, declare each output and model its contract
+independently. A conditional set output may add no member while another
+output still supplies a scalar. Keep the member in a repeated-field read or
+write, and apply scalar uniqueness only to scalar ports. For a required
+argument, a library obligation can ask whether any applicable reader lacks
+a source. That checks coverage. The order in which facts become available
+is checked by planning. The embedding runs the actual task.
+
+This example checks writer overlap as an obligation. If the source language
+warns about overlapping writers and allows them to run, preserve that policy
+in its lowering. Ordering a reader after the applicable writers establishes
+when the workspace can be inspected. It does not select a winning writer.
 
 The consumer lowers classification and its guard to rules:
 

@@ -14,6 +14,39 @@ use denotate_plan::{
 use layer_one::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[test]
+fn shipping_news_completion_schema_matches_its_classification_table() {
+    let p = loaded(include_str!(
+        "../../../editors/den/examples/shipping-news/12-completion-schema/program.den"
+    ));
+    let seal = key(&p, "expected", &["seal"]);
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([seal.relation.clone()])),
+        ..Default::default()
+    };
+    let plan = ready(&p, &options);
+    let engine = prepared(&p);
+    let program = Program::new(&p, &engine);
+    let worlds = permitted(&engine);
+    assert_eq!(worlds.len(), 16);
+    let intact = key(&p, "element_value", &["seal", "intact"]);
+    for w in worlds {
+        let carried = |field, value| w[&ground(&p, "carried", &[field, value])];
+        let (verdict, run) = validate(&engine, &program, &plan, &w).unwrap();
+        let bonded = carried("service", "bonded");
+        assert_eq!(
+            verdict == Verdict::Accepted,
+            carried("service", "standard") || (bonded && carried("seal", "intact"))
+        );
+        if bonded {
+            let at = |k: &AtomKey| run.trace.iter().position(|item| item == k).unwrap();
+            assert!(at(&seal) < at(&intact));
+            assert!(run.values[&seal]);
+            assert_eq!(run.values[&intact], carried("seal", "intact"));
+        }
+    }
+}
+
 const CYCLE: &str = "
     input x(); input y();
     relation gate(); gate() :- x();

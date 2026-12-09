@@ -1,0 +1,40 @@
+sort Field; const service, seal: Field;
+sort Value; const standard, bonded, other_service, intact, broken, other_seal: Value;
+sort Block; const entry, bonded_cargo: Block;
+sort Format; const ordinary, customs: Format;
+
+// Lowered declarations. Only listed pairs can be received, at most one per scalar.
+relation candidate(field: Field, value: Value);
+candidate(service, standard); candidate(service, bonded); candidate(service, other_service);
+candidate(seal, intact); candidate(seal, broken); candidate(seal, other_seal);
+relation supplies(block: Block, field: Field);
+supplies(entry, service);
+supplies(bonded_cargo, seal);
+relation receivable(field: Field, value: Value);
+receivable(F, V) :- supplies(_, F), candidate(F, V);
+input carried(field: Field, value: Value) within receivable at_most_one(group_by: field);
+
+// Shared library. Expected means a term may inspect the field.
+relation active(block: Block);
+relation expected(field: Field);
+relation recognized();
+expected(F) :- supplies(B, F), active(B);
+expected(F) :- supplies(_, F), expected(F), !recognized();
+relation element_value(field: Field, value: Value);
+element_value(F, V) :- expected(F), carried(F, V);
+
+// Lowered terms and blocks.
+relation matches(format: Format);
+active(entry);
+active(bonded_cargo) :- matches(customs);
+matches(ordinary) :- element_value(service, standard);
+matches(customs) :- element_value(service, bonded), element_value(seal, intact);
+recognized() :- matches(_);
+
+verification shipments {
+    semantics: completion;
+    hypothesis: recognized;
+    decisions: [matches, expected];
+    assumptions: [];
+    obligations: [];
+}

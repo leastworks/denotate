@@ -521,16 +521,59 @@ add self-supported ones and replace others: a seeded `lz` makes its linked prede
 `lz` true); under H every `lz` is false, so every ring body is, and the H-models are
 unchanged.
 
-`expected: 1` adds `accepted_field(E) :- block_expected(_,E), accepted_field(E), !recognized();`:
-a declared field stays expected on a message whose own value fails its format, so it can
-still be inspected there. It changes no H-model.
+`expected: 1` adds `accepted_field(E) :- block_expected(_,E), accepted_field(E), !recognized();`.
+This allows a declared field to stay expected on a rejected message. A planner
+choice still has to pass both hypothesis-settlement checks. The rule adds no
+alternative while H is true.
 
 Named presets (`presets` in `guarded-schema.mjs`): `valid-small`, `existence-small`,
 `ambiguous-small`, `rehearsal-small` and the expected-field presets
 (`expected-field-tiny-off`, `expected-field-tiny`, `expected-field-small`) are the completion plan fixtures in
-`crates/ir-text/tests/fixtures/guarded-schema/` (a zoo test keeps them current; their
-plans are checked against the checker on sampled observations).
+`crates/ir-text/tests/fixtures/guarded-schema/`. A zoo test checks the generated
+files against the presets. The planner suite compares the ready tiny plan with
+the checker on every permitted assignment and checks the refused choice on
+the paired fixture without the escape.
 `rehearsal-medium` (32 formats) and `rehearsal` (275 formats) are the large-program
 rehearsal: format dispatch on a field value, a global splice, format-level
 self-admission decided by H, payload-conditioned nested blocks, task-output reads and
 coupled existence latches.
+
+### Run the planner on a task-enabled forest
+
+The zoo benchmark measures the **checker**. The same generator supplies
+plain `.den` for the **planner**. From the repository root:
+
+```sh
+root=$(mktemp -d)
+echo '{}' > "$root/den.root"
+node --input-type=module -e '
+  import {guardedSchema, presets} from "./scripts/guarded-schema.mjs";
+  const shape = {...presets["rehearsal-tasks-small"], expected: 1, existence: 0, couple: 0};
+  process.stdout.write(guardedSchema(shape).source);
+' > "$root/program.den"
+just plan-den "$root" --verification checks \
+  --hypothesis-settles accepted_field --hypothesis-settles format_recognized \
+  --max-oracle-calls 4096
+```
+
+This example has two formats, guarded child blocks, a parent task whose output
+is read downstream and writer-specific result inputs. With the artificial
+existence latches disabled, a ready v8 plan was obtained with the command
+above. The same program exhausted the default 256 planner oracle calls.
+Removing only the expected-field escape at the same 4096-call allowance
+produced an unresolved path with no available split.
+Restoring the preset's coupled latches also exhausted the default allowance.
+Changing the latch options changes the generated program. Raising the call
+allowance changes only how long the planner can keep asking questions.
+
+The v8 plan uses the relational facts. The separate callback descriptor
+file is unnecessary for this run. Start with
+`expected-field-tiny` to reproduce the positive field control.
+`rehearsal-tasks-medium` exercises the writer-specific form at 32 formats.
+The 275-format `rehearsal` preset uses field-keyed results. These sizes
+describe generated programs, independently of whether a ready plan is found.
+
+The separate Rust Shipping News generator behind `just bench-den-schema`
+also supports explicit knowledge propagation. Use the guarded-schema family
+above for whole-program completion rehearsals. The [lowering lesson](../editors/den/examples/shipping-news/12-completion-schema/README.md)
+gives the expected-field contract and the first messages to check.

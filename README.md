@@ -32,6 +32,10 @@ lesson deliberately reports a missing type; follow the
 [Shipping News tutorial](editors/den/examples/shipping-news/README.md) to repair it
 and build up a complete language library.
 
+For a lowerer targeting completion and whole-program planning, start with
+[self-reading formats](editors/den/examples/shipping-news/12-completion-schema/README.md)
+and [task-produced workspace values](editors/den/examples/shipping-news/10-computed-values/README.md#make-availability-derived).
+
 Run `just` to see the available commands. `just setup` prepares both editors in
 advance; individual commands prepare what they need automatically.
 

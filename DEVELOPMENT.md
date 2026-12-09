@@ -133,9 +133,10 @@ and tiny CLI smoke; it is included in `just verify`.
 
 Start with [Shipping News](editors/den/examples/shipping-news/README.md) for a runnable
 tutorial on lowering a DSL to `.den`. Steps 1–9 build a complete mapping example;
-lesson 10 models computed values feeding task conditions, and lesson 11 introduces
-knowledge-form lowering for incremental schema classification. The illustrative DSL has
-no parser or UDF runtime.
+for a completion lowering, start with [lesson 12](editors/den/examples/shipping-news/12-completion-schema/README.md)
+on self-reading formats and [lesson 10](editors/den/examples/shipping-news/10-computed-values/README.md)
+on task-produced workspace values. Lesson 11 keeps the explicit knowledge-form
+experiment as a comparison. The illustrative DSL has no parser or UDF runtime.
 
 - [Architecture](docs/architecture.md): layers and what belongs where.
 - [The `.den` format](docs/den-format.md): syntax, namespaces, program roots, origins.

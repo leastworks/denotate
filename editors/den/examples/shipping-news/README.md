@@ -11,11 +11,16 @@ Start with a carrier's `mass` and `destination` fields and the business concepts
 optional flags, external predicates and classifications. Each step is a complete
 program with its own library. Steps 1–9 retain the features and repair the deliberate
 errors in earlier ones. [09-complete](09-complete/) is the complete mapping sample.
-[Lesson 10](10-computed-values/README.md) adds a focused computation model: task results
-become workspace values, classification reads them, and classifications guard other tasks.
-[Lesson 11](11-incremental-schema/README.md) models incremental schema decisions:
-partial classification makes fields readable, which enables further classification.
-Its small loop cases add guarded expectations, validation and unresolved decisions.
+**For a lowerer targeting completion and the v8 planner, read these two lessons:**
+
+1. [Lesson 12 — Lower a self-reading format](12-completion-schema/README.md).
+   Translate format terms and field expectations, select the hypothesis, and
+   run the checker and planner on an accepted shipment and a near miss.
+2. [Lesson 10 — Use computed values in task conditions](10-computed-values/README.md#make-availability-derived).
+   Apply its workspace rules to task-produced fields and conditional outputs.
+
+[Lesson 11](11-incremental-schema/README.md) is an optional comparison of
+explicit knowledge propagation. Its programs are retained as reference cases.
 Each lesson builds a DSL feature and ends with a brief recap of the Denotate concepts
 used to support it.
 
@@ -27,7 +32,7 @@ just check-den editors/den/examples/shipping-news/09-complete
 just edit-den editors/den/examples/shipping-news/09-complete
 ```
 
-Each root's `den.root` includes `library/den.root`. That is program membership;
+In lessons with a separate library, `den.root` includes `library/den.root`. That is program membership;
 `use shipping;` only makes names visible. A `namespace` is a naming scope, not a
 file or a separately executed module. The consumer files hold the **program facts**
 a lowerer would emit for one Shipping News program. Carrier and shipment values are
@@ -58,7 +63,8 @@ about library rewrites; the full status inventory remains available with `--json
 | [08 — Help authors understand their conditions](08-condition-notices/) | All six proved; one always-true and one impossible notice | 0 |
 | [09 — Review what the completed library guarantees](09-complete/) | Same results as step 08; understand the model's limits | 0 |
 | [10 — Use computed values in task conditions](10-computed-values/README.md) | Both verifications proved; all three notices vary | 0 |
-| [11 — Decide which message fields belong to the schema](11-incremental-schema/README.md) | Main forest: both proved, no cyclic rewrites; separate loop cases have documented findings | 0 |
+| [11 — Reference experiment: explicit knowledge propagation](11-incremental-schema/README.md) | Main forest: both proved, no cyclic rewrites; separate loop cases have documented findings | 0 |
+| [12 — Lower a self-reading format for a completion plan](12-completion-schema/README.md) | SAT checking proves the verification. Planning with `expected` designated exports a ready v8 plan. | 0 |
 
 There is no claim that every destination must have a mapping. The mapping contract
 is **at most one applicable writer**, not coverage of all destinations.

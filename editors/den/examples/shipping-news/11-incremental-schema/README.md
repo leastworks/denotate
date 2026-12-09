@@ -1,8 +1,11 @@
-# 11. Decide which message fields belong to the schema
+# 11. Reference experiment in explicit knowledge propagation
 
-This advanced example is the incremental-schema lesson's runnable kernel. It
-models a compiler's growing knowledge explicitly, using ordinary `.den` relations.
-It has no parser, scheduler, SAT-derived lemmas or changes to Denotate's semantics.
+For a compiler targeting completion and a v8 plan, start with
+[lesson 12](../12-completion-schema/README.md). This experiment asks a
+different question: how much can positive propagation decide when every
+decision has separate known-true and known-false facts? Its small cases are
+kept as a reference oracle. A decision may stay unknown here even when the
+plain program can be planned by branching on an observed value.
 
 ```sh
 just check-den editors/den/examples/shipping-news/11-incremental-schema
