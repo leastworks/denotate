@@ -25,8 +25,15 @@ expected(F) :- supplies(_, F), expected(F), !recognized();
 element_value(F, V) :- expected(F), carried(F, V);
 ```
 
-The second rule encodes a specific DSL contract: a term may inspect an
-expected field even if its value ultimately disqualifies the format. When
+**Term-read contract.** Once a field is known to be given on a path, a
+classification term may inspect what was carried. The field may be absent
+or have an invalid value. Every permitted assignment is classified, including
+one outside the recognition hypothesis H. Reading a broken seal is how a bonded
+shipment is rejected. Once rejection has been established, the plan may end
+that path. A task argument that requires a validated seal would depend on an
+additional validation fact. That stronger requirement belongs at that consumer.
+
+The second rule preserves this contract for a self-reading format. When
 `recognized()` is true, that rule is inactive. When recognition fails, a
 declared field's expectation may remain true. This permits a choice and does
 not require every declared field to be expected. Use this rule only for a
@@ -72,12 +79,11 @@ table and checker, in both execution orders.
   domain, check every use of the raw relation, including selected assumptions.
   Apply scalar cardinality only to scalar fields. Repeated
   fields can contain several members at once.
-- **Reads.** Have terms read the derived workspace value. Keep message values
-  behind their field expectation. Keep task results behind the writer's
-  applicability and, for conditional outputs, emission. A parent task can
-  feed a child's term. Preserve which member is read or written when the DSL
-  distinguishes members. An observed or guessed result alone establishes no
-  write.
+- **Reads.** Check that term comparisons use the workspace value once a
+  received field is expected, including on paths that may reject. For a
+  computed source, the task's guard and output declaration decide whether
+  it supplies a value. A conditional output also needs its emission fact.
+  A child term can then read the value supplied by a parent task.
 - **Conditions and declarations.** If presence is defined as having any
   workspace value, a comparison with a particular value already establishes
   presence. Lower “present and intact” to the one value test. Emit static
@@ -91,12 +97,16 @@ table and checker, in both execution orders.
   always-true assumption added solely to request a stratification check on a
   relation can be dropped from the completion lowering. A real coverage or
   consistency requirement belongs in an explicit obligation.
-- **Planning.** Identify the relations eligible for direct settlement under
-  H, and pass each with `--hypothesis-settles`. This lesson needs only
-  `expected`. The guarded-schema zoo example also designates
-  `format_recognized` because its format and engagement rules depend on each
-  other. Choose from the actual rules. The option authorizes a proof attempt
-  and leaves the completion equations unchanged.
+- **Planning.** Put the global recognition fact in the verification as
+  `hypothesis: recognized;`. Permit the planner to settle a field
+  expectation under H with `--hypothesis-settles expected`. These are the
+  only two settings needed in this lesson. The planner checks H itself
+  separately. Listing H again in `--hypothesis-settles` has no effect.
+  The guarded-schema zoo fixture also designates `format_recognized(F)`
+  (CLI argument `format_recognized`). That fact says **which format**
+  matches and participates in the format/engagement cycle. Its global
+  hypothesis `recognized()` says **some leaf format** matches. Each
+  designation authorizes a proof attempt under the existing equations.
 
 First check one accepted assignment and a near miss with the same tag, then a
 child whose term reads a parent's result. For a larger synthetic forest,

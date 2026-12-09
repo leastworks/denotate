@@ -489,13 +489,19 @@ It makes no performance claim.
 field, and the absence guards and cross-format condition terms are dropped, so no
 block admits the fields its own condition reads. The remaining loop is format-level
 self-admission, which H decides. The checker settles classification and processing
-(no ambiguity, no no-meaning observation) and the completion planner builds a plan,
-so plans and their execution can be exercised at scale rather than only refusals.
+(no ambiguity, no no-meaning observation). The v7 planner built a plan for
+this control. With v8, the original `valid-small` fixture exercises refusal
+of the field expectation. The paired expected-field fixtures below exercise
+the change in lowering.
 Obligation counterexamples are unaffected (they are property findings). Since the
 type field holds one tag, most nested blocks are constant under each format (false,
 or true in every interpretation): the control exercises format-level admission, not
 payload-conditioned blocks.
 
+A *latch* here is an artificial pair of facts used to stress the existence
+check. Both are computed for a single input assignment. No state is carried
+between runs. With many pairs, the checker can spend its budget showing
+that all permitted combinations have an interpretation.
 `--schema-existence K` adds K latches, each an odd cycle `lx(L) :- guard(L,left),
 !lz(L); lz(L) :- lx(L), guard(L,right)` with ungrouped seeds `lx(L) :- seed_x(L);
 lz(L) :- seed_z(L)` and at most one guard per latch in W. Every permitted
@@ -506,8 +512,9 @@ existence cover must name the open guard of every latch. The latches join C(H)
 through `recognized() :- ..., !blocked(); blocked() :- lz(L)`. Use it with
 `--schema-valid 1`: the classification no-meaning search grows exponentially in K
 (inconclusive at default limits from about K = 16, also with forcing and pruning)
-while the completion planner settles each latch by a local split. A scale control
-for checker and planner working together; no timing goldens.
+while the v7 planner could settle each latch by a local split on a raw input.
+The v8 planner branches on settled derived facts. The latch stress test and
+the task forest without latches are measured separately below.
 
 `--schema-payload 1` gives every block with children its own payload field and its
 own task with one output field; children's conditions read the parent's payload
@@ -548,12 +555,13 @@ root=$(mktemp -d)
 echo '{}' > "$root/den.root"
 node --input-type=module -e '
   import {guardedSchema, presets} from "./scripts/guarded-schema.mjs";
-  const shape = {...presets["rehearsal-tasks-small"], expected: 1, existence: 0, couple: 0};
+  const shape = {...presets["rehearsal-tasks-small"], sets: Number(process.argv[1]),
+                 expected: 1, existence: 0, couple: 0};
   process.stdout.write(guardedSchema(shape).source);
-' > "$root/program.den"
+' 2 > "$root/program.den"
 just plan-den "$root" --verification checks \
   --hypothesis-settles accepted_field --hypothesis-settles format_recognized \
-  --max-oracle-calls 4096
+  --max-oracle-calls 4096 --timeout-ms 120000 --compact > "$root/plan.json"
 ```
 
 This example has two formats, guarded child blocks, a parent task whose output
@@ -577,3 +585,47 @@ The separate Rust Shipping News generator behind `just bench-den-schema`
 also supports explicit knowledge propagation. Use the guarded-schema family
 above for whole-program completion rehearsals. The [lowering lesson](../editors/den/examples/shipping-news/12-completion-schema/README.md)
 gives the expected-field contract and the first messages to check.
+
+#### Two-minute planner sweep
+
+The release planner at `62ac16a` was run once per listed size on the
+task forest above (depth 2, fanout 2, two statements, zero latches).
+Only the format count and the specified oracle-call allowance changed.
+Times include loading and writing compact JSON to a file. Generation and
+compilation were excluded. A separate 120-second wall limit was applied
+to each process.
+
+| Formats | Source lines | Oracle-call allowance | Planner result | Elapsed |
+| ---: | ---: | ---: | --- | ---: |
+| 4 | 393 | 4,096 | Ready | 5.6 s |
+| 5 | 465 | 4,096 | Oracle-call limit | 9.2 s |
+| 5 | 465 | 100,000 | Ready | 10.4 s |
+| 8 | 699 | 100,000 | Ready | 41.8 s |
+| 10 | 848 | 100,000 | Ready, 39 splits | 108.1 s |
+| 11 | 925 | 100,000 | Wall limit, no export | 120 s |
+| 12 | 1,002 | 100,000 | Wall limit, no export | 120 s |
+
+To reproduce a row, replace `2` after the Node script with the format count
+and set `--max-oracle-calls` to the listed allowance. Ten formats was the
+largest observed ready export for this forest. This measurement covers
+plan construction and export. Execution parity is tested on smaller fixtures.
+
+The 32-format `rehearsal-tasks-medium` preset with `expected: 1` has
+five children per parent, three statements and 16 coupled existence
+latches (10,823 source lines). At the default 256 oracle calls no export
+was produced within 120 seconds. Separate runs with internal 15- and
+115-second deadlines both reported `completion classification existence`.
+This is the check that each permitted assignment has an interpretation
+for classification. It precedes construction of the plan.
+
+Keeping that preset and changing only `sets` to 1 still exhausted the
+checker's world allowance in the same phase (28.4 s). At one format,
+removing the latches (`existence: 0, couple: 0`) let classification finish.
+The planner then reached its 256-call limit in 1.1 s. With the same
+100,000-call allowance as the narrow forest, the wide forest without
+latches exported a ready plan at one format (422 lines, 2.1 s), two
+formats (752 lines, 80.1 s) and three (1,089 lines, 117.0 s).
+Four formats (1,422 lines) reached the wall limit without an export.
+Two wide formats and ten narrow formats both
+contain 60 nested blocks. The wide shape puts 30 under each format (5 + 25)
+and the narrow shape puts six under each (2 + 4).

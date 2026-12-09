@@ -73,15 +73,23 @@ element_value(E, V) :- writes(S, E), step_result(S, E, V);
 element_present(E) :- element_value(E, _);
 ```
 
-`writes` describes an emitted output in this model. It is not an execution event
-log. An inactive task supplies no workspace value, even though its guessed result
-exists. In particular, the receipt is absent on domestic shipments even when its
-emission input is true.
+A **writer** here is a particular task that can supply the field. It is
+**applicable** when its guard holds for this shipment. For example, on a
+domestic shipment, `prepare_customs` is skipped. Even if its free result
+and emission inputs describe a receipt, that task contributes no receipt
+to the workspace. On an international shipment the task applies, and its
+conditional receipt appears only if emitted. A receipt supplied by some
+other source would be a separate rule. The guard belongs on the writer's
+contribution. The consumer just reads the workspace.
 
 For a multi-output task, declare each output and model its contract
 independently. A conditional set output may add no member while another
-output still supplies a scalar. Keep the member in a repeated-field read or
-write, and apply scalar uniqueness only to scalar ports. For a required
+output still supplies a scalar. For example, if one task can only append
+`rush` to a shipment's labels and another can only append `held`, a term
+asking “contains `held`?” needs only the sources that can supply `held`.
+A consumer of the **whole set** needs both writers to have had their chance.
+Represent the member in the read and write facts so those two dependencies
+can be distinguished. Apply scalar uniqueness only to scalar ports. For a required
 argument, a library obligation can ask whether any applicable reader lacks
 a source. That checks coverage. The order in which facts become available
 is checked by planning. The embedding runs the actual task.
