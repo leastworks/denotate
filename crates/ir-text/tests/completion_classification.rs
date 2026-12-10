@@ -8,7 +8,7 @@ use denotate_check::{Limits, completion_query::*};
 use denotate_ir_text::LoadedProgram;
 use denotate_plan::{
     Options,
-    completion::{Build, Event, Planner, Problem, Refusal, Step, Unsettled},
+    completion::{Build, Event, Planner, Problem, Step, Unsettled},
 };
 use layer_one::*;
 use std::collections::BTreeMap;
@@ -786,8 +786,8 @@ fn a_designation_is_trusted_and_validated_only_on_request() {
     assert!(!reused(&events).contains("check 2"), "{events:?}");
     // Scheduling reported a problem, so no final certification runs.
     assert_eq!(asked(&events, "plan_classification_gap"), 0, "{events:?}");
-    // Validated: check 2 refuses the root choice, with enabled false as
-    // the counterexample, and the path blocks naming it.
+    // Validated: check 2's first counterexample, enabled false, stops the
+    // build.
     let validated = Options {
         validate_lowering: true,
         ..designated.clone()
@@ -797,13 +797,8 @@ fn a_designation_is_trusted_and_validated_only_on_request() {
         panic!("{build:#?}")
     };
     assert!(
-        problems
-            .iter()
-            .any(|p| matches!(p, Problem::Blocked { unsettled, .. }
-            if unsettled.iter().any(|(_, why)| matches!(why,
-                Unsettled::HypothesisChecks(refusals) if refusals.iter().any(|r| matches!(r,
-                    Refusal::Counterexample { fact, value: true, observation, .. }
-                        if *fact == expected && observation.absent.contains(&enabled))))))),
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, observation, .. }]
+            if *literals == [(expected.clone(), true)] && observation.absent.contains(&enabled)),
         "{problems:#?}\n{events:?}"
     );
     // Without designations nothing is settled under H.

@@ -330,6 +330,12 @@ test('guarded schema plan fixtures match their presets',async()=>{
   for(const [name,file] of [['valid-small','valid'],['existence-small','existence'],['ambiguous-small','ambiguous'],['rehearsal-small','rehearsal'],['rehearsal-staged-small','rehearsal-staged'],['rehearsal-tasks-small','rehearsal-tasks'],['expected-field-tiny-off','expected-field-tiny-off'],['expected-field-tiny','expected-field-tiny'],['expected-field-small','expected-field-small']]) {
     const fixture=fs.readFileSync(path.join(fixtures,`${file}.den`),'utf8');
     assert.equal(guardedSchema(presets[name]).source,fixture,`${file}.den is stale: regenerate from presets['${name}']`);
+    if (name === 'expected-field-tiny' || name === 'expected-field-tiny-off') {
+      // These are the two lowerings replayed by the Rust expected-field control.
+      const lowered = fixture.replace('term_holds(F) :- engaged(),', 'term_holds(F) :- ');
+      assert.notEqual(lowered, fixture);
+      assert.equal(guardedSchema({...presets[name], verified: 1}).source, lowered);
+    }
   }
   // Callback descriptors: JSON with one-space indentation and a final newline.
   const tasks=guardedSchema(presets['rehearsal-tasks-small']).tasks;

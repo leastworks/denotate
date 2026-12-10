@@ -22,7 +22,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. A confirmed ordinary totality violation stops the build with its input, path, earlier choices and literal; a refused designated choice stays open, and a blocked path names its counterexample.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -1131,8 +1131,8 @@ mod completion_tests {
         assert_eq!(problem["reason"], "computed-values-break-equations", "{j}");
         assert_eq!(name(&problem["facts"][0]), "expected", "{j}");
         assert!(world_lacks(&problem["world"], "enabled"), "{j}");
-        // Validated: the root counterexample survives another choice made
-        // in the same pass.
+        // Validated: the first confirmed counterexample stops the build, with
+        // its literal and input.
         let both = format!(
             "{enabled}relation other();other():-other();relation h();h():-expected(),other();{V}"
         );
@@ -1146,20 +1146,13 @@ mod completion_tests {
                 "--validate-lowering",
             ],
         );
-        let refusals = j["problems"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|p| p["unsettled"].as_array().cloned().unwrap_or_default())
-            .flat_map(|u| u["refusals"].as_array().cloned().unwrap_or_default())
-            .collect::<Vec<_>>();
-        assert!(
-            refusals.iter().any(|r| r["outcome"] == "counterexample"
-                && name(&r["fact"]) == "expected"
-                && r["value"] == true
-                && world_lacks(&r["world"], "enabled")),
-            "{j}"
-        );
+        let violation = &j["problems"][0];
+        assert_eq!(violation["code"], "plan-lowering-violation", "{j}");
+        assert_eq!(violation["promise"], "check 2", "{j}");
+        assert_eq!(name(&violation["literals"][0]["atom"]), "expected", "{j}");
+        assert_eq!(violation["literals"][0]["value"], true, "{j}");
+        assert!(world_lacks(&violation["world"], "enabled"), "{j}");
+        assert_eq!(j["problems"].as_array().unwrap().len(), 1, "{j}");
         // A cut-off check 2 names its limit.
         let (_, j) = run(
             format!("{enabled}relation h();h():-expected();{V}"),
@@ -1175,8 +1168,8 @@ mod completion_tests {
         assert_eq!(refusal["outcome"], "inconclusive", "{j}");
         assert_eq!(name(&refusal["fact"]), "expected", "{j}");
         assert!(refusal["resource"].is_string(), "{j}");
-        // After b is settled, the retry for a finds a witness on the same path.
-        // The structured diagnosis must retain that witness over the earlier cutoff.
+        // After b is settled, the retry for a finds a witness on the same path:
+        // the earlier cutoff only left a unverified, the witness stops.
         let (_, j) = run(
             format!(
                 "input h(); input x(); relation g(); g() :- x();
@@ -1203,30 +1196,35 @@ mod completion_tests {
                 .starts_with("check 2 cut off: a = true")),
             "{j}"
         );
-        let refusal = &j["problems"][0]["unsettled"][0]["refusals"][0];
-        assert_eq!(refusal["outcome"], "counterexample", "{j}");
-        assert_eq!(name(&refusal["fact"]), "a", "{j}");
-        assert!(world_lacks(&refusal["world"], "h"), "{j}");
-        // A split rescues the choice; the refusal at the root stays readable
-        // in the events.
+        let violation = &j["problems"][0];
+        assert_eq!(violation["code"], "plan-lowering-violation", "{j}");
+        assert_eq!(name(&violation["literals"][0]["atom"]), "a", "{j}");
+        assert!(world_lacks(&violation["world"], "h"), "{j}");
+        // A split could make the choice safe on one arm, but the root
+        // counterexample already disproves the promise: validation stops
+        // before any split, with a readable event.
         let (code, j) = run(
             format!(
                 "input enabled();relation gate();gate():-enabled();relation expected();expected():-gate(),expected();relation h();h():-expected();{V}"
             ),
             &["--hypothesis-settles", "expected", "--validate-lowering"],
         );
-        assert_eq!(code, 0, "{j}");
-        let event = j["events"]
+        assert_eq!(code, 2, "{j}");
+        let events: Vec<&str> = j["events"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|e| e["what"].as_str())
-            .find(|w| w.starts_with("check 2 counterexample"))
+            .collect();
+        let event = events
+            .iter()
+            .find(|w| w.starts_with("lowering violation: check 2"))
             .unwrap_or_else(|| panic!("{j}"));
         assert!(
             event.contains("expected = true") && event.contains("false [\"enabled\"]"),
             "{event}"
         );
+        assert!(!events.iter().any(|w| w.starts_with("split on")), "{j}");
     }
     #[test]
     fn hypothesis_settles_names_designated_relations_for_completion_only() {

@@ -425,11 +425,12 @@ fn without_the_escape_rule_the_expectation_cannot_be_chosen() {
         validate_lowering: true,
         ..expectations(&p)
     };
+    // Validation stops on the expectation's check 2.
+    let expected_f = key(&p, "expected", &["f", "processing"]);
     match build(&p, &options) {
         Build::Problems(problems) => assert!(
-            problems
-                .iter()
-                .all(|p| matches!(p, Problem::Blocked { .. })),
+            matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, .. }]
+                if literals.iter().any(|(k, _)| *k == expected_f)),
             "{problems:#?}"
         ),
         Build::Ready(plan) => panic!("{}", outline(plan.root())),
@@ -438,7 +439,7 @@ fn without_the_escape_rule_the_expectation_cannot_be_chosen() {
 }
 
 #[test]
-fn an_admission_is_chosen_only_where_eligibility_allows_it() {
+fn an_admission_check_2_rules_out_stops_validation_at_once() {
     let p = loaded(
         "input eligible(); input review_result();
          relation eligible_slot(); eligible_slot() :- eligible();
@@ -451,27 +452,24 @@ fn an_admission_is_chosen_only_where_eligibility_allows_it() {
          verification v { semantics: completion; hypothesis: accepted;
                           decisions: []; assumptions: []; obligations: []; }",
     );
+    // Check 1 chooses admission at the root, but without eligibility the
+    // conflict equation has no interpretation: the first confirmed
+    // counterexample stops validation, before any split could narrow it.
+    let admission = key(&p, "admission", &[]);
     let options = Options {
         validate_lowering: true,
-        hypothesis_settles: Some(BTreeSet::from([key(&p, "admission", &[]).relation])),
+        hypothesis_settles: Some(BTreeSet::from([admission.relation.clone()])),
         ..Options::default()
     };
-    let plan = ready(&p, &options);
-    branches_on_derived(&plan);
-    assert_eq!(validate_all(&p, &plan), 4);
-    let End::Branch { on, .. } = &plan.root().end else {
-        panic!("{:#?}", plan.root())
+    let Build::Problems(problems) = build(&p, &options) else {
+        panic!("validation stops")
     };
-    assert_eq!(on, &key(&p, "eligible_slot", &[]));
-    for answer in [false, true] {
-        let inputs = BTreeMap::from([
-            (key(&p, "eligible", &[]), false),
-            (key(&p, "review_result", &[]), answer),
-        ]);
-        let run = plan.execute(&inputs, Order::Semantic, 1 << 20).unwrap();
-        assert_eq!(run.outcome, Outcome::Rejected);
-        assert_eq!(run.values[&key(&p, "accepted", &[])], false);
-    }
+    assert!(
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", path, choices, literals, observation }]
+            if path.is_empty() && choices.is_empty() && *literals == [(admission.clone(), true)]
+                && observation.absent.contains(&ground(&p, "eligible", &[]))),
+        "{problems:#?}"
+    );
 }
 
 /// Received scalars read through workspace terms; the Funding leaf excludes
@@ -1208,24 +1206,16 @@ fn check_2_keeps_the_equations_of_h() {
         hypothesis_settles: Some(BTreeSet::from([key(&p, "a", &[]).relation])),
         ..Default::default()
     };
+    // Validation stops on the counterexample k = false.
     let ak = key(&p, "a", &[]);
-    match build(&p, &options) {
-        Build::Ready(plan) => {
-            assert!(
-                !steps_of(plan.root()).iter().any(|s| matches!(s,
-                    Step::Settle { fact, hypothesis: true, .. } if *fact == ak)),
-                "{}",
-                outline(plan.root())
-            );
-            validate_all(&p, &plan);
-        }
-        Build::Problems(problems) => assert!(
-            problems.iter().any(|p| matches!(p, Problem::Blocked { unsettled, .. }
-                if unsettled.iter().any(|(facts, why)| facts.contains(&ak) && matches!(why, Unsettled::HypothesisChecks(_))))),
-            "{problems:#?}"
-        ),
-        other => panic!("{other:?}"),
-    }
+    let Build::Problems(problems) = build(&p, &options) else {
+        panic!("validation stops")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, observation, .. }]
+            if *literals == [(ak.clone(), true)] && observation.absent.contains(&ground(&p, "k", &[]))),
+        "{problems:#?}"
+    );
 }
 
 #[test]
@@ -1321,4 +1311,143 @@ fn an_empty_model_family_installs_nothing() {
         matches!(problems.as_slice(), [Problem::ProcessingNoMeaning { path, .. }] if path.is_empty()),
         "{problems:#?}"
     );
+}
+
+/// h = i ∧ (a = gj) ∧ (b = gk), expanded into its four conjunctions; `A`
+/// is a's equation.
+fn joined_choices(a_rules: &str) -> String {
+    format!(
+        "input i(); input j(); input k();
+         relation gj(); gj() :- j(); relation gk(); gk() :- k();
+         relation a(); {a_rules}
+         relation b(); b() :- b();
+         relation h();
+         h() :- i(), a(), gj(), b(), gk();
+         h() :- i(), a(), gj(), !b(), !gk();
+         h() :- i(), !a(), !gj(), b(), gk();
+         h() :- i(), !a(), !gj(), !b(), !gk();
+         verification v {{ semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }}"
+    )
+}
+fn designating_a_and_b(p: &LoadedProgram, validate_lowering: bool) -> Options {
+    Options {
+        validate_lowering,
+        hypothesis_settles: Some(BTreeSet::from([
+            key(p, "a", &[]).relation,
+            key(p, "b", &[]).relation,
+        ])),
+        ..Options::default()
+    }
+}
+
+#[test]
+fn a_choice_joined_on_one_arm_constrains_later_checks() {
+    // The first join installs a = j. On the later gk = true arm check 1
+    // gives b = true; at i = false, j = k = true the carried a = true and
+    // b = true break a = a ∧ (i ∨ ¬b), so validation stops there.
+    let p = loaded(&joined_choices("a() :- a(), i(); a() :- a(), !b();"));
+    let Build::Problems(problems) = build(&p, &designating_a_and_b(&p, true)) else {
+        panic!("validation stops on b")
+    };
+    let (a, b) = (key(&p, "a", &[]), key(&p, "b", &[]));
+    let (i, j, k) = (
+        ground(&p, "i", &[]),
+        ground(&p, "j", &[]),
+        ground(&p, "k", &[]),
+    );
+    assert!(
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", choices, literals, observation, .. }]
+            if *literals == [(b.clone(), true)]
+                && choices.contains(&(a.clone(), true))
+                && observation.absent.contains(&i)
+                && observation.present.contains(&j)
+                && observation.present.contains(&k)),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn compatible_joined_choices_plan_and_replay_in_both_orders() {
+    // With a = a any carried choice is compatible: validation passes, and
+    // the plan replays in both orders on every assignment.
+    let p = loaded(&joined_choices("a() :- a();"));
+    for validate_lowering in [true, false] {
+        let plan = ready(&p, &designating_a_and_b(&p, validate_lowering));
+        assert_eq!(validate_all(&p, &plan), 8);
+    }
+}
+
+#[test]
+fn a_totality_cover_keeps_a_carried_choice_on_its_side_of_the_guard() {
+    // The carried choice a = true holds where gj has the guard value. With
+    // b = true, a = a ∧ ¬b has no interpretation there, so a run on the
+    // active side is a counterexample, while the other side has a model. A
+    // cover found on the inactive side must not count for the active one.
+    let p = loaded(
+        "input j(); relation gj(); gj() :- j(); relation guard(); guard() :- gj();
+         relation a(); a() :- a(), !b(); relation b(); b() :- b();
+         relation h(); h() :- b();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let engine = prepared(&p);
+    let (a, b) = (ground(&p, "a", &[]), ground(&p, "b", &[]));
+    let (j, gj) = (ground(&p, "j", &[]), ground(&p, "gj", &[]));
+    let guard = ground(&p, "guard", &[]);
+    for active in [false, true] {
+        let mut path = PlanPath {
+            computed: vec![
+                (
+                    gj.clone(),
+                    PathFormula {
+                        nodes: vec![PathTerm::Read(j.clone())],
+                        root: 0,
+                    },
+                ),
+                (
+                    guard.clone(),
+                    PathFormula {
+                        nodes: vec![
+                            PathTerm::Constant(true),
+                            PathTerm::Constant(false),
+                            PathTerm::If {
+                                atom: gj.clone(),
+                                when_true: 0,
+                                when_false: 1,
+                            },
+                        ],
+                        root: 2,
+                    },
+                ),
+            ],
+            guarded: vec![(a.clone(), true, guard.clone(), active)],
+            ..Default::default()
+        };
+        let total = |path: &PlanPath, hypothesis| {
+            engine
+                .plan_total(
+                    path,
+                    std::slice::from_ref(&b),
+                    &[(b.clone(), true)],
+                    hypothesis,
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        for hypothesis in [PlanHypothesis::Omitted, PlanHypothesis::Unconstrained] {
+            path.inputs.insert(j.clone(), !active);
+            assert!(matches!(total(&path, hypothesis), Search::None));
+            path.inputs.insert(j.clone(), active);
+            assert!(matches!(total(&path, hypothesis), Search::Exists(_)));
+            path.inputs.clear();
+            let unrestricted = total(&path, hypothesis);
+            let Search::Exists(w) = unrestricted else {
+                panic!("active={active}, {hypothesis:?}, unrestricted returned {unrestricted:?}");
+            };
+            assert!(if active {
+                w.present.contains(&j)
+            } else {
+                w.absent.contains(&j)
+            });
+        }
+    }
 }

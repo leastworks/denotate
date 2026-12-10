@@ -242,14 +242,6 @@ pub struct Event {
 /// Lowering validation: why check 2 left a choice under H open on a path.
 #[derive(Debug, Clone)]
 pub enum Refusal {
-    /// An input reaching `path` with no interpretation of a scope holding
-    /// H's equations, the earlier choices and `fact = value`.
-    Counterexample {
-        path: PathFacts,
-        fact: AtomKey,
-        value: bool,
-        observation: denotate_check::Observation,
-    },
     /// Check 2 for `fact = value` on `path` was cut off.
     Cutoff {
         path: PathFacts,
@@ -309,6 +301,12 @@ enum F {
     Or(Vec<Rc<F>>),
     If(A, Rc<F>, Rc<F>),
 }
+impl State {
+    /// The path and choices a shared discovery answer depends on, by count.
+    fn context(&self) -> (usize, usize) {
+        (self.outcomes.len(), self.assumed.len() + self.guarded.len())
+    }
+}
 #[derive(Clone)]
 struct State {
     known: Vec<Option<Known>>,
@@ -318,6 +316,10 @@ struct State {
     outcomes: Vec<(A, bool)>,
     /// Literals settled directly under H on this path.
     assumed: Vec<(A, bool)>,
+    /// Choices under H made on a join's arm and carried into its
+    /// continuation, as `(fact, value, guard, guard value)`: the fact has
+    /// the value on the runs that took that arm.
+    guarded: Vec<(A, bool, A, bool)>,
     open: usize,
     /// Facts settled on this path: by rules (joins included), by proof, and
     /// directly under H.
@@ -340,10 +342,6 @@ struct State {
     paused: bool,
     /// Open facts when a split by rules alone was last sought and none found.
     structural_none: Option<usize>,
-    /// Literals under H with a check 2 counterexample on this path. Later
-    /// choices only add constraints, so they stay refused; a new arm starts
-    /// afresh.
-    refused: BTreeSet<(A, bool)>,
     /// Literals under H attempted since S last grew (`order.len()`): check 1
     /// disagreed or a check was cut off. Check 1's scope grows with S, so
     /// they are asked again once S does.
@@ -672,6 +670,7 @@ impl Flow<'_> {
             order: vec![],
             outcomes: vec![],
             assumed: vec![],
+            guarded: vec![],
             open: 0,
             settled_by: [0; 3],
             failed: BTreeMap::new(),
@@ -681,7 +680,6 @@ impl Flow<'_> {
             existence: false,
             paused: false,
             structural_none: None,
-            refused: BTreeSet::new(),
             attempted: BTreeMap::new(),
             refusals: vec![],
             ordinary_discovery: None,
@@ -836,13 +834,11 @@ impl Flow<'_> {
                     next.failed.entry(k).or_insert(why);
                 }
                 if let Some((at, found)) = s.ordinary_discovery.take() {
-                    if at == (s.outcomes.len(), s.assumed.len()) {
-                        next.ordinary_discovery =
-                            Some(((next.outcomes.len(), next.assumed.len()), found));
+                    if at == s.context() {
+                        next.ordinary_discovery = Some((next.context(), found));
                     }
                 }
             }
-            next.refused.extend(std::mem::take(&mut s.refused));
             return Ok(Taken::Continue(next, steps));
         }
         // A trial arm stops at its sweep budget. Once its split is taken, it
@@ -998,24 +994,7 @@ impl Flow<'_> {
     /// The settled facts whose rules disagree with the plan's computed
     /// values on `w` (an input it omits is false); at most eight.
     fn violated(&self, s: &State, w: &denotate_check::Observation) -> Vec<AtomKey> {
-        fn eval(f: &F, value: &[Option<bool>]) -> bool {
-            match f {
-                F::Const(v) => *v,
-                F::Read(a) => value[*a].unwrap_or(false),
-                F::Not(f) => !eval(f, value),
-                F::And(fs) => fs.iter().all(|f| eval(f, value)),
-                F::Or(fs) => fs.iter().any(|f| eval(f, value)),
-                F::If(a, t, e) => eval(if value[*a] == Some(true) { t } else { e }, value),
-            }
-        }
-        let mut value: Vec<Option<bool>> = self
-            .facts
-            .iter()
-            .map(|f| f.input.then(|| w.present.contains(&f.ground)))
-            .collect();
-        for &a in &s.order {
-            value[a] = Some(eval(s.formula[a].as_ref().unwrap(), &value));
-        }
+        let value = self.values_on(s, w);
         s.order
             .iter()
             .filter(|a| {
@@ -1076,6 +1055,29 @@ impl Flow<'_> {
     fn ask(&mut self, question: &'static str, s: &State) -> Result<()> {
         self.mark(s);
         self.call(question)
+    }
+    /// The plan's values on `w` for the inputs and the facts settled on the
+    /// path (an input `w` omits is false).
+    fn values_on(&self, s: &State, w: &denotate_check::Observation) -> Vec<Option<bool>> {
+        fn eval(f: &F, value: &[Option<bool>]) -> bool {
+            match f {
+                F::Const(v) => *v,
+                F::Read(a) => value[*a].unwrap_or(false),
+                F::Not(f) => !eval(f, value),
+                F::And(fs) => fs.iter().all(|f| eval(f, value)),
+                F::Or(fs) => fs.iter().any(|f| eval(f, value)),
+                F::If(a, t, e) => eval(if value[*a] == Some(true) { t } else { e }, value),
+            }
+        }
+        let mut value: Vec<Option<bool>> = self
+            .facts
+            .iter()
+            .map(|f| f.input.then(|| w.present.contains(&f.ground)))
+            .collect();
+        for &a in &s.order {
+            value[a] = Some(eval(s.formula[a].as_ref().unwrap(), &value));
+        }
+        value
     }
     /// A readable name for an event: `relation(arguments)`.
     fn label(&self, key: &AtomKey) -> String {
@@ -1672,7 +1674,11 @@ impl Flow<'_> {
                 Ok(false) => {}
                 Err(c) => return Ok(Err(c)),
             }
-            match self.settle_under_hypothesis(s, steps)? {
+            let chosen = self.settle_under_hypothesis(s, steps)?;
+            if self.halted {
+                return Ok(Ok(()));
+            }
+            match chosen {
                 Ok(true) => continue,
                 // Stopped at the sweep budget with candidates left.
                 Ok(false) if s.paused => return Ok(Ok(())),
@@ -1844,6 +1850,7 @@ impl Flow<'_> {
             .iter()
             .chain(&s.assumed)
             .map(|(b, _)| *b)
+            .chain(s.guarded.iter().flat_map(|(b, _, g, _)| [*b, *g]))
             .filter(|b| *b != a)
             .collect();
         steps.push(Step::Settle {
@@ -1954,7 +1961,7 @@ impl Flow<'_> {
         // components holding a forced fact are asked on their own. It is
         // asked once per path and choices, with its own share of the time;
         // a cutoff falls back to asking each component.
-        let context = (s.outcomes.len(), s.assumed.len());
+        let context = s.context();
         let discovered = match &s.ordinary_discovery {
             Some((at, found)) if *at == context => found.clone(),
             _ => {
@@ -2133,12 +2140,8 @@ impl Flow<'_> {
         let mut installed = false;
         for (atom, value) in candidates {
             let a = self.index(&atom)?;
-            // A check 2 counterexample stands on this path; a check 1
-            // disagreement or a cutoff stands until S grows.
-            if s.known[a].is_some()
-                || s.refused.contains(&(a, value))
-                || s.attempted.get(&(a, value)) == Some(&s.order.len())
-            {
+            // A check 1 disagreement or a cutoff stands until S grows.
+            if s.known[a].is_some() || s.attempted.get(&(a, value)) == Some(&s.order.len()) {
                 continue;
             }
             // The sweep budget: yield to a split by rules alone, and resume
@@ -2194,30 +2197,12 @@ impl Flow<'_> {
                 // Every run of the path has an interpretation holding H's
                 // equations: classification existence on the path.
                 Search::None => s.existence = true,
-                // The promise fails on this input: not chosen here. A later
-                // split may still allow it; a blocked path names the input.
+                // The promise fails on this input: validation stops here,
+                // with the earlier choices in force on the path.
                 Search::Exists(observation) => {
-                    s.refused.insert((a, value));
                     let fact = self.facts[a].key.clone();
-                    let path = self.path_facts(s);
-                    self.event(format!(
-                        "check 2 counterexample: {} = {value} on {:?}; input {}",
-                        self.label(&fact),
-                        path.iter()
-                            .map(|(k, v)| format!("{} = {v}", self.label(k)))
-                            .collect::<Vec<_>>(),
-                        self.input_label(&observation)
-                    ));
-                    self.refuse(
-                        s,
-                        Refusal::Counterexample {
-                            path,
-                            fact,
-                            value,
-                            observation,
-                        },
-                    );
-                    continue;
+                    self.violated_promise(s, "check 2", vec![(fact, value)], observation);
+                    return Ok(Ok(installed));
                 }
                 // Unverified: the choice stays open, as for a check 1 cutoff.
                 Search::Inconclusive(c) => {
@@ -2263,10 +2248,20 @@ impl Flow<'_> {
         observation: denotate_check::Observation,
     ) {
         let path = self.path_facts(s);
+        // The earlier choices in force on the witness: those of the path,
+        // and carried ones whose guard holds there.
+        let value = self.values_on(s, &observation);
         let choices: PathFacts = s
             .assumed
             .iter()
-            .map(|(a, v)| (self.facts[*a].key.clone(), *v))
+            .copied()
+            .chain(
+                s.guarded
+                    .iter()
+                    .filter(|(_, _, g, gv)| value[*g] == Some(*gv))
+                    .map(|(a, v, _, _)| (*a, *v)),
+            )
+            .map(|(a, v)| (self.facts[a].key.clone(), v))
             .collect();
         self.event(format!(
             "lowering violation: {promise} for {:?} at {}; input {}",
@@ -2293,20 +2288,13 @@ impl Flow<'_> {
     fn refuse(&self, s: &mut State, refusal: Refusal) {
         fn site(r: &Refusal) -> (&PathFacts, &AtomKey, bool) {
             match r {
-                Refusal::Counterexample {
-                    path, fact, value, ..
-                }
-                | Refusal::Cutoff {
+                Refusal::Cutoff {
                     path, fact, value, ..
                 } => (path, fact, *value),
             }
         }
         let new = site(&refusal);
-        if let Some(previous) = s.refusals.iter_mut().find(|r| site(r) == new) {
-            if matches!(previous, Refusal::Cutoff { .. }) {
-                *previous = refusal;
-            }
-        } else if s.refusals.len() < 8 {
+        if s.refusals.len() < 8 && !s.refusals.iter().any(|r| site(r) == new) {
             s.refusals.push(refusal);
         }
     }
@@ -2417,7 +2405,12 @@ impl Flow<'_> {
     /// The checker's view of this path: the computation of each outcome.
     fn path(&mut self, s: &State) -> Result<PlanPath> {
         let mut needed = BTreeSet::new();
-        let mut pending: Vec<A> = s.outcomes.iter().map(|(a, _)| *a).collect();
+        let mut pending: Vec<A> = s
+            .outcomes
+            .iter()
+            .map(|(a, _)| *a)
+            .chain(s.guarded.iter().map(|(_, _, g, _)| *g))
+            .collect();
         while let Some(a) = pending.pop() {
             self.work.tick(1)?;
             if self.facts[a].input || !needed.insert(a) {
@@ -2444,6 +2437,18 @@ impl Flow<'_> {
             inputs: BTreeMap::new(),
             computed,
             outcomes: self.literals(&s.outcomes),
+            guarded: s
+                .guarded
+                .iter()
+                .map(|(a, v, g, gv)| {
+                    (
+                        self.facts[*a].ground.clone(),
+                        *v,
+                        self.facts[*g].ground.clone(),
+                        *gv,
+                    )
+                })
+                .collect(),
         })
     }
     fn path_formula(&self, f: &Rc<F>) -> PathFormula {
@@ -2588,7 +2593,6 @@ impl Flow<'_> {
                 t.known[c] = Some(Known::Constant(value));
                 t.outcomes.push((c, value));
                 t.failed.clear();
-                t.refused.clear();
                 t.attempted.clear();
                 t.discovered = None;
                 t.acceptance_asked = false;
@@ -2674,7 +2678,6 @@ impl Flow<'_> {
         state.known[c] = Some(Known::Constant(value));
         state.outcomes.push((c, value));
         state.failed.clear();
-        state.refused.clear();
         state.attempted.clear();
         state.discovered = None;
         state.acceptance_asked = false;
@@ -2784,6 +2787,16 @@ impl Flow<'_> {
             s.order.push(*a);
             s.open -= 1;
             s.settled_by[0] += 1;
+        }
+        // A choice under H made on an arm and joined holds, with its value,
+        // on the runs that took that arm: later questions and steps keep it.
+        for (arm, taken) in arms.iter().zip([true, false]) {
+            let Some(arm) = arm else { continue };
+            for (a, v) in &arm.state.assumed[s.assumed.len()..] {
+                if joined.contains(a) {
+                    s.guarded.push((*a, *v, on, taken));
+                }
+            }
         }
         let [when_true, when_false] = arm_steps;
         steps.push(Step::Join {

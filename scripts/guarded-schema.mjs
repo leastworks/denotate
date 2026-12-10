@@ -9,6 +9,9 @@
 // its own results and returns scheduling descriptors (`tasks`). The staged
 // field-keyed twin is the complete-observation reference.
 const small = {sets:2,depth:2,fanout:2,stmts:2,fieldcut:1};
+// `verified` drops term_holds' circular engaged() premise (every accepted
+// interpretation already implies engaged()); with `expected` and only
+// `accepted_field` designated it is the verified lowering of the pair.
 // The expected-field pair: one format, one nested block, H settling
 // `accepted_field` and `format_recognized`; with `expected` a declared field
 // stays expected on a message whose own value fails its format, so it can
@@ -31,11 +34,11 @@ export const presets = {
 };
 export function guardedSchema(options = {}) {
   const cfg = {sets: 8, depth: 2, fanout: 5, stmts: 3, triggers: 1, values: 2, reads: 1,
-    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, expected: 0, existence: 0, payload: 0, couple: 0, staged: 0, callbacks: 0, ...options};
+    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, expected: 0, verified: 0, existence: 0, payload: 0, couple: 0, staged: 0, callbacks: 0, ...options};
   for (const [key, value] of Object.entries(cfg)) {
     if (!Number.isSafeInteger(value) || value < 0) throw Error(`invalid guarded-schema ${key}`);
   }
-  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || cfg.expected > 1 || cfg.payload > 1 || cfg.couple > 1 || cfg.callbacks > 1 || cfg.staged > 1 || (cfg.staged && !(cfg.typecut || cfg.fieldcut)) || (cfg.staged && !(cfg.payload || cfg.valid)) || (cfg.callbacks && !cfg.outs) || (cfg.couple && !cfg.existence) || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
+  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || cfg.expected > 1 || cfg.verified > 1 || cfg.payload > 1 || cfg.couple > 1 || cfg.callbacks > 1 || cfg.staged > 1 || (cfg.staged && !(cfg.typecut || cfg.fieldcut)) || (cfg.staged && !(cfg.payload || cfg.valid)) || (cfg.callbacks && !cfg.outs) || (cfg.couple && !cfg.existence) || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
   const widths = cfg.blocks === undefined
     ? Array.from({length:cfg.depth},(_,d)=>cfg.fanout ** (d+1))
     : Array.from({length:cfg.depth},(_,d)=>Math.floor(cfg.blocks/cfg.depth)+(d<cfg.blocks%cfg.depth?1:0));
@@ -118,7 +121,7 @@ task_active(T) :- block_task(B,T),block_active(B);
 relation statement_satisfied(c:Statement);
 statement_satisfied(C) :- statement_element(C,E),statement_value(C,V),element_value(E,V)${cfg.presence ? ",element_present(E)" : ""};
 relation term_holds(f:Format);
-term_holds(F) :- engaged(),format_statement(F,C),statement_satisfied(C),type_matches(F);
+term_holds(F) :- ${cfg.verified ? "" : "engaged(),"}format_statement(F,C),statement_satisfied(C),type_matches(F);
 relation type_matches(f:Format);
 relation format_recognized(f:Format);
 format_recognized(F) :- term_holds(F)${cfg.typecut || cfg.fieldcut ? ",type_accept(F)" : ""};

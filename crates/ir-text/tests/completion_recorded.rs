@@ -139,9 +139,20 @@ const FUNDING: &str = "
     relation outcome(); outcome() :- review_applies(), review_result();
     verification v { semantics: completion; hypothesis: leaf; decisions: []; assumptions: []; obligations: []; }";
 
+/// What lowering validation finds for a recorded control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expected {
+    /// A plan valid on every permitted assignment.
+    Ready,
+    /// A free input alone guards a cycle.
+    Blocked,
+    /// The designation of this fact breaks check 2: validation stops.
+    Violation(&'static str),
+}
 /// Plans every program and validates it on every permitted assignment, or
-/// expects the path to block where a free input alone guards a cycle.
-fn plan_or_block(name: &str, text: &str, settles: &[&str], blocked: bool) {
+/// expects the path to block where a free input alone guards a cycle, or a
+/// designation's promise to fail.
+fn plan_or_block(name: &str, text: &str, settles: &[&str], expected: Expected) {
     let p = loaded(text);
     let options = Options {
         validate_lowering: true,
@@ -156,20 +167,27 @@ fn plan_or_block(name: &str, text: &str, settles: &[&str], blocked: bool) {
     match build(&p, &options) {
         Build::Ready(plan) => {
             assert!(
-                !blocked,
-                "{name}: expected a blocked path\n{}",
+                expected == Expected::Ready,
+                "{name}: expected {expected:?}\n{}",
                 outline(plan.root())
             );
             validate_all(&p, &plan);
             branches_on_derived(&plan);
         }
-        Build::Problems(problems) => assert!(
-            blocked
-                && problems
+        Build::Problems(problems) => match expected {
+            Expected::Blocked => assert!(
+                problems
                     .iter()
                     .all(|p| matches!(p, Problem::Blocked { .. })),
-            "{name}: {problems:#?}"
-        ),
+                "{name}: {problems:#?}"
+            ),
+            Expected::Violation(fact) => assert!(
+                matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, .. }]
+                    if literals.iter().any(|(k, _)| *k == key(&p, fact, &[]))),
+                "{name}: {problems:#?}"
+            ),
+            Expected::Ready => panic!("{name}: {problems:#?}"),
+        },
         other => panic!("{name}: {other:#?}"),
     }
 }
@@ -188,30 +206,35 @@ fn recorded_controls_plan_at_level_one() {
     };
     let readiness = READINESS.replace("// ORDER", "");
     let explicit = READINESS.replace("// ORDER", LIBRARY_ORDER);
-    for (name, text, settles, blocked) in [
-        ("routes", ROUTES.to_owned(), &[][..], false),
+    for (name, text, settles, expected) in [
+        ("routes", ROUTES.to_owned(), &[][..], Expected::Ready),
         (
             "xor route",
             ROUTES.replace("input forward();", XOR_ROUTE),
             &[],
-            false,
+            Expected::Ready,
         ),
         (
             "both waits",
             ROUTES.replace("relation force_both_waits();", "input force_both_waits();"),
             &[],
-            false,
+            Expected::Ready,
         ),
-        ("readiness", readiness, &[], false),
-        ("readiness with an explicit order", explicit, &[], false),
-        ("acceptance", ACCEPTANCE.to_owned(), &[], false),
+        ("readiness", readiness, &[], Expected::Ready),
+        (
+            "readiness with an explicit order",
+            explicit,
+            &[],
+            Expected::Ready,
+        ),
+        ("acceptance", ACCEPTANCE.to_owned(), &[], Expected::Ready),
         // Guarded even loops on free inputs: v7 split on c1, c2.
-        ("pairs", pairs(2), &[], true),
+        ("pairs", pairs(2), &[], Expected::Blocked),
         (
             "pairs (read)",
             slotted(&pairs(2), &["c1", "c2"]),
             &[],
-            false,
+            Expected::Ready,
         ),
         (
             "lookup",
@@ -219,7 +242,7 @@ fn recorded_controls_plan_at_level_one() {
                 "lookup_ready() :- enabled(), lookup_ready(); lookup_ready() :- enabled(), !lookup_ready();",
             ),
             &["lookup_ready"],
-            true,
+            Expected::Violation("lookup_ready"),
         ),
         (
             "lookup (read)",
@@ -230,17 +253,22 @@ fn recorded_controls_plan_at_level_one() {
                 &["enabled", "eligible"],
             ),
             &["lookup_ready"],
-            false,
+            Expected::Violation("lookup_ready"),
         ),
-        ("funding", FUNDING.to_owned(), &["f_expected"], true),
+        (
+            "funding",
+            FUNDING.to_owned(),
+            &["f_expected"],
+            Expected::Violation("f_expected"),
+        ),
         (
             "funding (read)",
             slotted(FUNDING, &["code_200", "f_carried", "f_ten"]),
             &["f_expected"],
-            false,
+            Expected::Violation("f_expected"),
         ),
     ] {
-        plan_or_block(name, &text, settles, blocked);
+        plan_or_block(name, &text, settles, expected);
     }
 }
 
@@ -341,7 +369,7 @@ fn task_programs_plan_at_level_one() {
         ("applicable", PROGRAM),
         ("element", ELEMENT),
     ] {
-        plan_or_block(name, text, &[], false);
+        plan_or_block(name, text, &[], Expected::Ready);
     }
     // odd :- !odd, !x has no value where x is false.
     let p = loaded(PARTIAL_CLASSIFICATION);

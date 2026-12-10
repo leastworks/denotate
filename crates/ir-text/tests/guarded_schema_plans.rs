@@ -6,11 +6,11 @@
 //! stay expected on runs where its own value fails the format: the
 //! expected-field variant's escape rule says so; the other presets do not.
 mod layer_one;
-use denotate_check::{AtomKey, GroundAtom, Limits, completion_query::*};
+use denotate_check::{AtomKey, Limits, completion_query::*};
 use denotate_ir_text::LoadedProgram;
 use denotate_plan::{
-    Options, Order,
-    completion::{Build, Outcome, Plan, Planner, Problem, Unsettled},
+    Options,
+    completion::{Build, Planner, Problem, Unsettled},
 };
 use layer_one::*;
 use std::collections::BTreeMap;
@@ -52,18 +52,6 @@ fn an_ambiguous_control_is_refused_with_its_differing_decision() {
     );
 }
 
-/// Every run's input assignment, by key.
-fn inputs(
-    plan: &Plan,
-    program: &Program,
-    w: &BTreeMap<GroundAtom, bool>,
-) -> BTreeMap<AtomKey, bool> {
-    plan.inputs()
-        .iter()
-        .map(|k| (k.clone(), w[&program.atoms[k]]))
-        .collect()
-}
-
 #[test]
 fn the_expected_field_pair_settles_a_field_only_with_the_escape() {
     // Without the escape: settling accepted_field(element_0) true fails
@@ -74,10 +62,11 @@ fn the_expected_field_pair_settles_a_field_only_with_the_escape() {
     let Build::Problems(problems) = build(&off, &settling(&off, DECISIONS)) else {
         panic!("without the escape the expectation cannot be chosen")
     };
+    // Validation stops on that counterexample.
     let field = key(&off, "accepted_field", &["element_0"]);
     assert!(
-        problems.iter().any(|p| matches!(p, Problem::Blocked { unsettled, .. }
-            if unsettled.iter().any(|(facts, why)| facts.contains(&field) && matches!(why, Unsettled::HypothesisChecks(_))))),
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, .. }]
+            if *literals == [(field.clone(), true)]),
         "{problems:#?}"
     );
     let e = prepared(&off);
@@ -130,85 +119,27 @@ fn the_expected_field_pair_settles_a_field_only_with_the_escape() {
         "the equations fix the field false on {w:?}"
     );
 
-    // With the escape: a ready plan at the default limits that agrees with
-    // the checker on every permitted run.
+    // The original fixture designates format_recognized too: an input
+    // without tag_0 forces it false, so its designation fails check 2 at the
+    // root and validation stops there. This stays the negative control; the
+    // verified lowering below is the positive one.
     let on = loaded(&fixture("expected-field-tiny"));
-    let plan = ready(&on, &settling(&on, DECISIONS));
-    let e_on = prepared(&on);
-    let program = Program::new(&on, &e_on);
-    let worlds = permitted(&e_on);
-    let off_program = Program::new(&off, &e);
-    let (mut accepted, mut inspected_rejection) = (0, 0);
-    let failing = key(&on, "element_value", &["element_0", "value_0_1"]);
-    for w in &worlds {
-        let (verdict, run) = validate(&e_on, &program, &plan, w)
-            .unwrap_or_else(|m| panic!("{m} on {w:?}\n{}", outline(plan.root())));
-        // The escape changes no H-model: both programs accept the same runs,
-        // and an accepted run's values are an H-model of the program
-        // without the escape as well.
-        // The same assignment in the program without the escape, by key.
-        let off_path = PlanPath {
-            inputs: w
-                .iter()
-                .map(|(a, v)| {
-                    let k = AtomKey::from_atom(&on.keys, a).unwrap();
-                    (off_program.atoms[&k].clone(), *v)
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let h = ground(&off, "recognized", &[]);
-        let off_accepts = e
-            .plan_exists(
-                &off_path,
-                std::slice::from_ref(&h),
-                &[],
-                PlanHypothesis::Holds,
-            )
-            .unwrap()
-            .decided();
-        assert_eq!(verdict == Verdict::Accepted, off_accepts, "{w:?}");
-        if verdict == Verdict::Accepted {
-            accepted += 1;
-            let literals: Vec<(GroundAtom, bool)> = run
-                .values
-                .iter()
-                .filter_map(|(k, v)| off_program.atoms.get(k).map(|a| (a.clone(), *v)))
-                .filter(|(a, _)| !e.original_program().input_atoms().any(|i| i == a))
-                .collect();
-            let scope: Vec<GroundAtom> = literals.iter().map(|(a, _)| a.clone()).collect();
-            assert!(
-                e.plan_exists(&off_path, &scope, &literals, PlanHypothesis::Holds)
-                    .unwrap()
-                    .decided(),
-                "{w:?}"
-            );
-        } else if run.values.get(&failing) == Some(&true) {
-            // A rejected value, read through the settled field.
-            inspected_rejection += 1;
-        }
-    }
+    let Build::Problems(problems) = build(&on, &settling(&on, DECISIONS)) else {
+        panic!("validation stops on format_recognized")
+    };
+    let recognized = key(&on, "format_recognized", &["format_0"]);
     assert!(
-        accepted > 0 && accepted < worlds.len(),
-        "{accepted} of {}",
-        worlds.len()
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", path, literals, .. }]
+            if path.is_empty() && *literals == [(recognized, true)]),
+        "{problems:#?}"
     );
-    assert!(inspected_rejection > 0);
-    let run = plan
-        .execute(
-            &inputs(&plan, &program, &worlds[0]),
-            Order::ReverseSemantic,
-            1 << 20,
-        )
-        .unwrap();
-    assert!(matches!(run.outcome, Outcome::Accepted | Outcome::Rejected));
 }
 
 #[test]
 fn a_field_whose_own_value_can_fail_its_format_is_not_settled_true() {
     // The valid control: element 0 is admitted by format 0's root block,
     // which is active only if element 0's value passes format 0's statement.
-    // With enough calls to reach check 2, the choice is refused.
+    // With enough calls to reach check 2, validation stops on the choice.
     let p = loaded(&fixture("valid"));
     let options = Options {
         max_oracle_calls: Some(4096),
@@ -217,16 +148,11 @@ fn a_field_whose_own_value_can_fail_its_format_is_not_settled_true() {
     let Build::Problems(problems) = build(&p, &options) else {
         panic!("the valid control has no escape rule")
     };
+    // Validation stops on a field's check 2.
     let field = key(&p, "accepted_field", &["element_0"]);
     assert!(
-        problems
-            .iter()
-            .all(|p| matches!(p, Problem::Blocked { .. })),
-        "{problems:#?}"
-    );
-    assert!(
-        problems.iter().any(|p| matches!(p, Problem::Blocked { unsettled, .. }
-            if unsettled.iter().any(|(facts, why)| facts.contains(&field) && matches!(why, Unsettled::HypothesisChecks(_))))),
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, .. }]
+            if literals.iter().all(|(k, v)| k.relation == field.relation && *v)),
         "{problems:#?}"
     );
     // The counterexample, against the unsliced equations: on some run the
@@ -380,4 +306,74 @@ fn the_larger_controls_report() {
             );
         }
     }
+}
+
+/// The verified lowering of the expected-field pair: term_holds without its
+/// circular engaged() premise (every accepted interpretation already implies
+/// engaged()), and only accepted_field designated.
+fn verified(text: &str) -> String {
+    let premise = "term_holds(F) :- engaged(),";
+    assert_eq!(text.matches(premise).count(), 1);
+    text.replace(premise, "term_holds(F) :- ")
+}
+
+#[test]
+fn the_verified_expected_field_pair_plans_in_both_modes_and_agrees_with_the_checker() {
+    let original = loaded(&fixture("expected-field-tiny"));
+    let oracle = prepared(&original);
+    let original_program = Program::new(&original, &oracle);
+    let h = ground(&original, "recognized", &[]);
+    let p = loaded(&verified(&fixture("expected-field-tiny")));
+    let e = prepared(&p);
+    let program = Program::new(&p, &e);
+    let failing = key(&p, "element_value", &["element_0", "value_0_1"]);
+    for validate_lowering in [false, true] {
+        let options = Options {
+            validate_lowering,
+            ..settling(&p, &["accepted_field"])
+        };
+        let plan = ready(&p, &options);
+        let worlds = permitted(&e);
+        let (mut accepted, mut inspected) = (0, 0);
+        for w in &worlds {
+            // Replayed in both orders, and the verdict is the original
+            // program's classification.
+            let (verdict, run) = validate(&e, &program, &plan, w)
+                .unwrap_or_else(|m| panic!("{m} on {w:?}\n{}", outline(plan.root())));
+            let path = PlanPath {
+                inputs: w
+                    .iter()
+                    .map(|(a, v)| {
+                        let k = AtomKey::from_atom(&p.keys, a).unwrap();
+                        (original_program.atoms[&k].clone(), *v)
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let accepts = oracle
+                .plan_exists(&path, std::slice::from_ref(&h), &[], PlanHypothesis::Holds)
+                .unwrap()
+                .decided();
+            assert_eq!(verdict == Verdict::Accepted, accepts, "{w:?}");
+            accepted += usize::from(accepts);
+            // A rejected run still reads the failing field value.
+            inspected += usize::from(!accepts && run.values.get(&failing) == Some(&true));
+        }
+        assert_eq!((worlds.len(), accepted, inspected), (18, 3, 6));
+    }
+    // Without the escape, validation catches the false field promise.
+    let off = loaded(&verified(&fixture("expected-field-tiny-off")));
+    let options = Options {
+        validate_lowering: true,
+        ..settling(&off, &["accepted_field"])
+    };
+    let Build::Problems(problems) = build(&off, &options) else {
+        panic!("validation stops on accepted_field")
+    };
+    let field = key(&off, "accepted_field", &["element_0"]);
+    assert!(
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, .. }]
+            if *literals == [(field, true)]),
+        "{problems:#?}"
+    );
 }

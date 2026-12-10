@@ -43,9 +43,9 @@ enum Expect {
     Ambiguous(&'static str),
     /// An accepted input with no whole-program model under H.
     ProcessingNoMeaning,
-    /// Lowering validation stops: this fact's ordinary totality promise
-    /// fails on some input.
-    LoweringViolation(&'static str),
+    /// Lowering validation stops: this promise ("ordinary totality" or
+    /// "check 2") fails for this fact on some input.
+    LoweringViolation(&'static str, &'static str),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
@@ -97,9 +97,9 @@ fn expect(text: &str, settles: &[&str], expected: Expect) {
             matches!(problems.as_slice(), [Problem::ProcessingNoMeaning { .. }]),
             "{text}: {problems:#?}"
         ),
-        (Expect::LoweringViolation(fact), Build::Problems(problems)) => assert!(
-            matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "ordinary totality", literals, .. }]
-                if literals.iter().any(|(a, _)| *a == k(&p, fact))),
+        (Expect::LoweringViolation(promise, fact), Build::Problems(problems)) => assert!(
+            matches!(problems.as_slice(), [Problem::LoweringViolation { promise: found, literals, .. }]
+                if *found == promise && literals.iter().any(|(a, _)| *a == k(&p, fact))),
             "{text}: {problems:#?}"
         ),
         (Expect::NoMeaning, Build::Problems(problems)) => assert!(
@@ -196,7 +196,7 @@ fn rejection_no_meaning_and_contradictions_on_accepted_runs() {
     expect(
         &format!("input raw();relation h();h();relation p();p():-!raw();p():-raw(),!p();{V}"),
         &[],
-        Expect::LoweringViolation("p"),
+        Expect::LoweringViolation("ordinary totality", "p"),
     );
 }
 
@@ -332,7 +332,14 @@ fn a_free_input_never_breaks_a_cycle() {
             "input tag();input g();relation h();relation readable();h():-tag(),readable();readable():-h();relation out();out():-g();{V}"
         ),
         &["readable"],
-        Expect::Blocked(&["h", "readable"], Why::Hypothesis),
+        // readable's choice under H fails check 2 where tag is false.
+        Expect::LoweringViolation("check 2", "readable"),
+    );
+    // H says nothing about a: check 1 fails, so a stays open, in both modes.
+    expect(
+        &format!("input k();relation h();h():-k();relation a();a():-a();{V}"),
+        &["a"],
+        Expect::Blocked(&["a"], Why::Hypothesis),
     );
 }
 

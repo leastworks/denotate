@@ -245,7 +245,6 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
                                     .iter()
                                     .map(|r| {
                                         Ok(match r {
-                                            Refusal::Counterexample { path, fact, value, observation: w } => json!({"check":"check 2","outcome":"counterexample","path":path_json(path),"fact":denotate_plan::atom_json(fact),"value":value,"world":observation(w)?}),
                                             Refusal::Cutoff { path, fact, value, cause } => json!({"check":"check 2","outcome":"inconclusive","path":path_json(path),"fact":denotate_plan::atom_json(fact),"value":value,"phase":cause.phase,"resource":cause.resource}),
                                         })
                                     })

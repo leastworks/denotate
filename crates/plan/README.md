@@ -242,10 +242,12 @@ interpretation (check 2). For ordinary settlement the lowering also promises
 that every input reaching the step has an interpretation of the component's
 scope consistent with the path and earlier choices (ordinary totality).
 Both promises are trusted by default. `Options::validate_lowering`
-(`--validate-lowering`) checks them before installation. A confirmed ordinary
-totality violation stops validation with the input, path, earlier choices and
-proposed literal. A refused designated choice stays open, and a blocked path
-reports the counterexample when one was found. `Options::max_nodes` bounds every
+(`--validate-lowering`) checks them before installation. The first confirmed
+violation of either stops validation with the input, path, earlier choices and
+proposed literal; a cutoff leaves the candidate unverified. A choice made on a
+join's arm stays in force on the runs that took that arm, so later checks and
+replay see it. Validation is meant for small programs that test a lowering;
+corpus runs trust it. `Options::max_nodes` bounds every
 step of the exported tree, arm steps and branch ends included.
 
 **The loop.** On each path the planner:

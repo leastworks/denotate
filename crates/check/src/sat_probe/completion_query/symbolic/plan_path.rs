@@ -36,6 +36,11 @@ pub struct PlanPath {
     pub computed: Vec<(GroundAtom, PathFormula)>,
     /// Branch outcomes taken: computed facts and their values.
     pub outcomes: Vec<(GroundAtom, bool)>,
+    /// Choices under H carried through a join, as `(fact, value, guard,
+    /// guard value)`: on every assignment whose computed guard has the guard
+    /// value, an interpretation gives the fact this value. The guard is a
+    /// computed fact listed in `computed`.
+    pub guarded: Vec<(GroundAtom, bool, GroundAtom, bool)>,
 }
 #[derive(Debug, Clone)]
 pub enum PathForced {
@@ -431,6 +436,7 @@ impl Engine {
             let mut pins = path_pins(s, path)?;
             let encoded = s.encode(&cone, hypothesis.holds())?;
             pins.extend(interpretation_pins(s, &encoded, &assumed));
+            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
             }
@@ -453,10 +459,15 @@ impl Engine {
             .iter()
             .filter_map(|(i, v)| i.filter(|i| cone.input[*i]).map(|i| (i, *v)))
             .collect();
+        // A carried choice holds where its guard does: a cover keeps every
+        // input a guard reads, so an interpretation found on one side of a
+        // guard never covers the other.
         self.symbolic_search_in(&path.inputs, phase, 1, |s| {
+            let guard_inputs = self.guard_inputs(path, &cone, s.run.budget)?;
             let reach = path_pins(s, path)?;
             let target = s.encode(&cone, false)?;
-            let assumed = interpretation_pins(s, &target, &assumed);
+            let mut assumed = interpretation_pins(s, &target, &assumed);
+            assumed.extend(guarded_pins(s, path, &target, &self.program.atom_index)?);
             let selector = s.gate()?;
             loop {
                 if !s.solve(&[selector], &reach)? {
@@ -476,11 +487,56 @@ impl Engine {
                 // every assignment it describes.
                 let values = s.values(&cone, &target)?;
                 let mut cube = cover(&cone, &values, None, s.run.budget)?;
-                s.run.budget.charge(required.len(), phase)?;
+                s.run
+                    .budget
+                    .charge(required.len() + guard_inputs.len(), phase)?;
                 cube.extend(&required);
+                for &i in &guard_inputs {
+                    cube.insert(i, values[i]);
+                }
                 s.exclude(selector, &cube)?;
             }
         })
+    }
+    /// The inputs the guards of `path`'s carried choices read, through the
+    /// path's computed formulas.
+    fn guard_inputs(
+        &self,
+        path: &PlanPath,
+        cone: &Cone,
+        budget: &mut Budget<'_>,
+    ) -> Result<Vec<usize>> {
+        if path.guarded.is_empty() {
+            return Ok(vec![]);
+        }
+        budget.charge(
+            path.computed.len() + path.guarded.len(),
+            "completion plan path",
+        )?;
+        let formulas: BTreeMap<&GroundAtom, &PathFormula> =
+            path.computed.iter().map(|(a, f)| (a, f)).collect();
+        let mut seen = BTreeSet::new();
+        let mut inputs = BTreeSet::new();
+        let mut pending: Vec<&GroundAtom> = path.guarded.iter().map(|(_, _, g, _)| g).collect();
+        while let Some(a) = pending.pop() {
+            if !seen.insert(a) {
+                continue;
+            }
+            if let Some(&i) = self.program.atom_index.get(a) {
+                if cone.input[i] {
+                    inputs.insert(i);
+                }
+            }
+            if let Some(f) = formulas.get(a) {
+                budget.charge(f.nodes.len(), "completion plan path")?;
+                for t in &f.nodes {
+                    if let PathTerm::Read(b) | PathTerm::If { atom: b, .. } = t {
+                        pending.push(b);
+                    }
+                }
+            }
+        }
+        Ok(inputs.into_iter().collect())
     }
     fn plan_forced_in(
         &self,
@@ -501,6 +557,7 @@ impl Engine {
             let mut pins = path_pins(s, path)?;
             let encoded = s.encode(&cone, hypothesis.holds())?;
             pins.extend(interpretation_pins(s, &encoded, &assumed));
+            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
             }
@@ -571,7 +628,12 @@ impl Engine {
             .map(|(a, v)| (a, *v))
             .collect();
         let mut roots = vec![];
-        for a in scope.iter().chain(assumed.iter().map(|(a, _)| *a)) {
+        let carried = path.guarded.iter().map(|(a, ..)| a);
+        for a in scope
+            .iter()
+            .chain(assumed.iter().map(|(a, _)| *a))
+            .chain(carried)
+        {
             self.program.validate_atom(a)?;
             if self.program.atom_index.contains_key(a) {
                 roots.push(a.clone());
@@ -608,7 +670,24 @@ impl Engine {
 /// Assumptions that put the assignment on the path: each outcome's formula,
 /// defined over the input literals, has the outcome's value.
 fn path_pins(s: &mut Solver<'_, '_, '_>, path: &PlanPath) -> Result<Vec<Lit>> {
-    // Only the formulas the outcomes read, transitively.
+    let roots: Vec<&GroundAtom> = path.outcomes.iter().map(|(a, _)| a).collect();
+    let defined = path_defined(s, path, roots)?;
+    path.outcomes
+        .iter()
+        .map(|(a, v)| {
+            let l = *defined.get(a).ok_or(CheckError::InvalidRequest(
+                "a plan path outcome has no computation",
+            ))?;
+            Ok(if *v { l } else { !l })
+        })
+        .collect()
+}
+/// The plan's computation of `roots` and of what they read, transitively.
+fn path_defined<'p>(
+    s: &mut Solver<'_, '_, '_>,
+    path: &'p PlanPath,
+    roots: Vec<&'p GroundAtom>,
+) -> Result<BTreeMap<&'p GroundAtom, Lit>> {
     let index: BTreeMap<&GroundAtom, usize> = path
         .computed
         .iter()
@@ -616,7 +695,7 @@ fn path_pins(s: &mut Solver<'_, '_, '_>, path: &PlanPath) -> Result<Vec<Lit>> {
         .map(|(n, (a, _))| (a, n))
         .collect();
     let mut needed = vec![false; path.computed.len()];
-    let mut pending: Vec<&GroundAtom> = path.outcomes.iter().map(|(a, _)| a).collect();
+    let mut pending = roots;
     while let Some(a) = pending.pop() {
         s.run.budget.tick("completion plan path")?;
         let Some(&n) = index.get(a) else {
@@ -639,15 +718,35 @@ fn path_pins(s: &mut Solver<'_, '_, '_>, path: &PlanPath) -> Result<Vec<Lit>> {
             defined.insert(atom, l);
         }
     }
-    path.outcomes
-        .iter()
-        .map(|(a, v)| {
-            let l = *defined.get(a).ok_or(CheckError::InvalidRequest(
-                "a plan path outcome has no computation",
-            ))?;
-            Ok(if *v { l } else { !l })
-        })
-        .collect()
+    Ok(defined)
+}
+/// Interpretation pins for the choices a join carries: where the computed
+/// guard has its value, the fact has the chosen value.
+fn guarded_pins(
+    s: &mut Solver<'_, '_, '_>,
+    path: &PlanPath,
+    encoded: &Encoded,
+    index: &BTreeMap<GroundAtom, usize>,
+) -> Result<Vec<Lit>> {
+    if path.guarded.is_empty() {
+        return Ok(vec![]);
+    }
+    let roots: Vec<&GroundAtom> = path.guarded.iter().map(|(_, _, g, _)| g).collect();
+    let defined = path_defined(s, path, roots)?;
+    let mut pins = vec![];
+    for (fact, value, guard, guard_value) in &path.guarded {
+        let g = *defined.get(guard).ok_or(CheckError::InvalidRequest(
+            "a carried choice's guard has no computation",
+        ))?;
+        let g = if *guard_value { g } else { !g };
+        let l = match index.get(fact) {
+            Some(i) => encoded.encoding.vars[*i],
+            None => !s.run.truth,
+        };
+        let l = if *value { l } else { !l };
+        pins.push(s.run.cnf.or(&[!g, l], s.run.budget)?);
+    }
+    Ok(pins)
 }
 fn formula_lit(
     s: &mut Solver<'_, '_, '_>,

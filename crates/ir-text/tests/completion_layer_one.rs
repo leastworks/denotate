@@ -195,25 +195,23 @@ fn slots(text: &str, flags: &[&str]) -> String {
     )
 }
 
-/// The controls under v8: raw message flags guard their cycles directly, so
-/// no settled derived fact separates the runs; with slot reading rules each
-/// flag is read through a derived fact and the plan is complete. The k4
-/// family's slots cover only the code flag: its field flags stay raw and guard
-/// the admission (fully slotted Funding is the next test).
-const BLOCKED_WITH_RAW_FLAGS: &[&str] = &[
-    "k4",
-    "k4b direct",
-    "k4b indirect",
-    "third 200 schema",
-    "two admissions",
-    "provisional false under negation",
-    "admission excluded by a downstream equation",
-    "lookup",
-    "k4 (slots)",
-    "k4b direct (slots)",
-    "k4b indirect (slots)",
-    "third 200 schema (slots)",
-];
+/// The controls' designations promise check 2, but only the lookup controls
+/// designate nothing: each other control's choice under H fails check 2 on
+/// some input (the K4 family has no escape rule for its expectation; the
+/// workspace control in `completion_flow.rs` is the valid lowering).
+/// Validation stops on that promise; trusted planning builds a plan that
+/// the strict replay or the accepted-trace check rejects. Lookup blocks on
+/// its raw flags and plans once they are read through slots.
+fn broken_promise(name: &str) -> Option<&'static str> {
+    let base = name.trim_end_matches(" (slots)");
+    match base {
+        "k4" | "k4b direct" | "k4b indirect" | "third 200 schema" => Some("f_expected"),
+        "two admissions" => Some("first"),
+        "provisional false under negation" => Some("p"),
+        "admission excluded by a downstream equation" => Some("admission"),
+        _ => None,
+    }
+}
 
 #[test]
 fn descriptor_free_controls_keep_layer_one() {
@@ -238,50 +236,72 @@ fn descriptor_free_controls_keep_layer_one() {
     }
     for (name, text, _, listed) in all {
         let p = loaded(&text);
-        let options = Options {
-            validate_lowering: true,
-            hypothesis_settles: Some(listed.iter().map(|r| key(&p, r, &[]).relation).collect()),
-            ..Options::default()
-        };
-        let built = build(&p, &options);
-        let expected_blocked = BLOCKED_WITH_RAW_FLAGS.contains(&name);
-        match built {
-            Build::Ready(plan) => {
-                eprintln!("LAYER1 {name}: {} splits", plan.splits());
-                if expected_blocked {
-                    failures.push(format!("{name}: plans; expected blocked"));
-                }
-                validate_all(&p, &plan);
-                branches_on_derived(&plan);
-            }
-            Build::Problems(problems) => {
-                eprintln!("LAYER1 {name}: {:.200}", format!("{problems:?}"));
-                let blocked = problems
+        for validate_lowering in [true, false] {
+            let options = Options {
+                validate_lowering,
+                hypothesis_settles: Some(listed.iter().map(|r| key(&p, r, &[]).relation).collect()),
+                ..Options::default()
+            };
+            let built = build(&p, &options);
+            let outcome = match (&built, broken_promise(name), validate_lowering) {
+                // Validation names the broken promise.
+                (Build::Problems(ps), Some(fact), true) => matches!(ps.as_slice(),
+                    [Problem::LoweringViolation { promise: "check 2", literals, .. }]
+                        if literals.iter().any(|(k, _)| *k == key(&p, fact, &[]))),
+                // Trusted, a false promise cannot pass unnoticed.
+                (Build::Problems(ps), Some(_), false) => ps
                     .iter()
-                    .all(|p| matches!(p, Problem::Blocked { .. }));
-                if !(expected_blocked && blocked) {
-                    failures.push(format!("{name}: no plan"));
+                    .any(|q| matches!(q, Problem::TraceViolation { .. })),
+                (Build::Ready(plan), Some(_), false) => {
+                    let e = prepared(&p);
+                    let program = Program::new(&p, &e);
+                    permitted(&e)
+                        .iter()
+                        .any(|w| validate(&e, &program, plan, w).is_err())
                 }
+                (Build::Ready(plan), None, _) => {
+                    validate_all(&p, plan);
+                    branches_on_derived(plan);
+                    name.ends_with("(slots)")
+                }
+                (Build::Problems(ps), None, _) => {
+                    !name.ends_with("(slots)")
+                        && ps.iter().all(|q| matches!(q, Problem::Blocked { .. }))
+                }
+                _ => false,
+            };
+            if !outcome {
+                failures.push(format!(
+                    "{name} (validate {validate_lowering}): {:.300}",
+                    format!("{built:?}")
+                ));
             }
-            other => failures.push(format!("{name}: {other:?}")),
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
-fn funding_keeps_its_admission_when_the_wire_observations_have_slots() {
+fn funding_with_slotted_observations_breaks_its_promise() {
+    // Funding's expectation has no escape rule: chosen under H, it fails
+    // check 2 on a run that reaches the choice without funding.
     let text = FUNDING.replace(
         "leaf() :- funding();",
         "leaf() :- funding(), review_applies(), review_result();",
     );
     let p = loaded(&slots(&text, &["code_200", "f_carried", "f_ten"]));
+    let f_expected = key(&p, "f_expected", &[]);
     let options = Options {
         validate_lowering: true,
-        hypothesis_settles: Some(BTreeSet::from([key(&p, "f_expected", &[]).relation])),
+        hypothesis_settles: Some(BTreeSet::from([f_expected.relation.clone()])),
         ..Options::default()
     };
-    let plan = ready(&p, &options);
-    validate_all(&p, &plan);
-    branches_on_derived(&plan);
+    let Build::Problems(problems) = build(&p, &options) else {
+        panic!("validation stops")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, .. }]
+            if *literals == [(f_expected.clone(), true)]),
+        "{problems:#?}"
+    );
 }

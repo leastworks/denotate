@@ -55,9 +55,10 @@ pub struct Options {
     /// trusting them: ordinary totality (every input reaching a path has an
     /// interpretation of a settled component's scope) and, for a
     /// `hypothesis_settles` relation, check 2. Forcing and check 1 are
-    /// proved in both modes. A confirmed ordinary violation stops the build
-    /// with its input, path, earlier choices and literal; a cutoff leaves the
-    /// candidate unverified and uninstalled.
+    /// proved in both modes. The first confirmed violation of either stops
+    /// the build with its input, path, earlier choices (those carried through
+    /// joins included) and literal; a cutoff leaves the candidate unverified
+    /// and uninstalled.
     pub validate_lowering: bool,
 }
 impl Options {
