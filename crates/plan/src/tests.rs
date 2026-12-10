@@ -1156,7 +1156,12 @@ fn completion_outcome_invariant(
         Default::default(),
     )
     .unwrap()
-    .build(&Options::default())
+    // The strict mode: the lowering's promises are verified, so the plan is
+    // checked against the oracle without trusting them.
+    .build(&Options {
+        validate_lowering: true,
+        ..Options::default()
+    })
     .unwrap();
     // The oracle: live scopes and equations (as in the checker's frozen live
     // cones, a rule with a positive body atom that can never hold is dead;
@@ -1203,10 +1208,12 @@ fn completion_outcome_invariant(
     let mut worlds = vec![];
     let mut no_meaning = false;
     let mut no_whole = false;
+    let mut no_whole_any = false;
     let mut processing_ambiguous = false;
     for w in 0..4usize {
         let mut models = vec![];
         let mut meaning = false;
+        let mut whole_meaning = false;
         let mut whole_with_h = false;
         // Whole-program H-models, on the selected decisions.
         let mut whole_decisions = BTreeSet::new();
@@ -1230,6 +1237,7 @@ fn completion_outcome_invariant(
                     .all(|r| holds(*r))
             };
             meaning |= scoped(&class);
+            whole_meaning |= scoped(&whole);
             whole_with_h |= value(h) && scoped(&whole);
             if value(h) && scoped(&whole) {
                 whole_decisions.insert([a, b, h].map(|r| (!decide_h || r == h).then(|| value(r))));
@@ -1244,6 +1252,7 @@ fn completion_outcome_invariant(
         }
         let accepts = !models.is_empty();
         no_meaning |= !meaning;
+        no_whole_any |= !whole_meaning;
         no_whole |= accepts && !whole_with_h;
         processing_ambiguous |= whole_decisions.len() > 1;
         let unique = decisions.is_some() || models.windows(2).all(|m| m[0].0 == m[1].0);
@@ -1328,6 +1337,13 @@ fn completion_outcome_invariant(
                             "{label}: false whole-program failure, rules {rules:?}"
                         )
                     }
+                    // A broken totality promise: some input has no
+                    // interpretation of a component's scope, so none of the
+                    // whole program.
+                    CProblem::LoweringViolation { .. } => assert!(
+                        no_whole_any,
+                        "{label}: false lowering violation, rules {rules:?}"
+                    ),
                     CProblem::Blocked { .. } => {}
                     other => panic!("{label}: {other:?}"),
                 }

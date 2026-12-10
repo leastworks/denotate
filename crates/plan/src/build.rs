@@ -51,10 +51,13 @@ pub struct Options {
     /// optional proofs asks before a split by rules alone gets a turn.
     /// `None` settles first: the sweep runs until nothing more settles.
     pub sweep_questions: Option<usize>,
-    /// Completion plans: prove check 2 for each choice under H instead of
-    /// trusting the lowering's promise for a `hypothesis_settles` relation.
-    /// A choice with a counterexample or a cutoff stays open on its path; a
-    /// blocked path names the last counterexample's input.
+    /// Completion plans: verify the lowering's two promises instead of
+    /// trusting them: ordinary totality (every input reaching a path has an
+    /// interpretation of a settled component's scope) and, for a
+    /// `hypothesis_settles` relation, check 2. Forcing and check 1 are
+    /// proved in both modes. A confirmed ordinary violation stops the build
+    /// with its input, path, earlier choices and literal; a cutoff leaves the
+    /// candidate unverified and uninstalled.
     pub validate_lowering: bool,
 }
 impl Options {

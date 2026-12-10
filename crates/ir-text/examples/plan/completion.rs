@@ -53,6 +53,12 @@ pub(super) fn export(
         }
     };
     json["semantics"] = json!("completion");
+    // The lowering promises this result rests on.
+    json["lowering"] = if args.options.validate_lowering {
+        json!({"mode":"validated","trusted":[]})
+    } else {
+        json!({"mode":"trusted","trusted":["ordinary totality","designated check 2"]})
+    };
     // Timed build steps: a measurement, never part of plan identity.
     json["events"] = json!(
         events
@@ -182,6 +188,22 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
         } => {
             json!({"state":"unresolved","code":"plan-trace-violation","phase":"whole-program","reason":"computed-values-break-equations","path":path_json(&path),"facts":atoms(&facts),"world":observation(&w)?})
         }
+        Problem::LoweringViolation {
+            promise,
+            path,
+            choices,
+            literals,
+            observation: w,
+        } => {
+            json!({"state":"unresolved","code":"plan-lowering-violation","promise":promise,"path":path_json(&path),"choices":path_json(&choices),"literals":path_json(&literals),"world":observation(&w)?})
+        }
+        Problem::CertificationIncomplete {
+            path,
+            question,
+            cause,
+        } => {
+            json!({"state":"inconclusive","code":"plan-certification-incomplete","phase":"certification","detail":"scheduling finished; certification incomplete","question":question,"checkerPhase":cause.phase,"resource":cause.resource,"path":path_json(&path)})
+        }
         Problem::Undecided {
             path,
             question,
@@ -215,6 +237,7 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
                             row["world"] = observation(&w)?;
                         }
                         Unsettled::BothValues => row["reason"] = json!("both-values"),
+                        Unsettled::Unforced => row["reason"] = json!("not-forced"),
                         Unsettled::HypothesisChecks(refusals) => {
                             row["reason"] = json!("hypothesis-checks");
                             if !refusals.is_empty() {

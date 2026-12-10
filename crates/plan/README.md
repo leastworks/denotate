@@ -238,18 +238,24 @@ on each path that a proven rejection does not end. `Options::hypothesis_settles`
 names the relations whose facts may be settled directly under the hypothesis H; in
 `plan-den`, repeat `--hypothesis-settles RELATION`. Designating a relation is the
 lowering's promise that each such choice leaves every run of its path an
-interpretation (check 2); the planner trusts it. `Options::validate_lowering`
-(`--validate-lowering`) proves check 2 instead: a refused choice stays open, and a
-blocked path names the counterexample's input. `Options::max_nodes` bounds every
+interpretation (check 2). For ordinary settlement the lowering also promises
+that every input reaching the step has an interpretation of the component's
+scope consistent with the path and earlier choices (ordinary totality).
+Both promises are trusted by default. `Options::validate_lowering`
+(`--validate-lowering`) checks them before installation. A confirmed ordinary
+totality violation stops validation with the input, path, earlier choices and
+proposed literal. A refused designated choice stays open, and a blocked path
+reports the counterexample when one was found. `Options::max_nodes` bounds every
 step of the exported tree, arm steps and branch ends included.
 
 **The loop.** On each path the planner:
 
 - computes a fact from its rules once the derived facts those rules test are
   settled, and waits for the settled literals that eliminate sibling rules;
-- proves a constant on its own cone, one open component at a time: on every run
-  of the path the component's cone, with the branch outcomes and earlier choices
-  under H, has an interpretation, and all of them agree;
+- proves a constant on its own cone, one open component at a time. At least one
+  interpretation must exist across the inputs reaching the path, and all such
+  interpretations consistent with the branch outcomes and earlier choices must
+  agree on the value;
 - settles a designated fact under H one literal at a time, when some run of the
   path has an H-model and every H-model gives that literal (check 1); with
   validation, every run must also have an interpretation of a scope holding H's

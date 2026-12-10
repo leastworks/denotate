@@ -31,7 +31,7 @@ pub struct Proof {
     pub fact: AtomKey,
     pub value: bool,
     pub hypothesis: bool,
-    /// Check 2 is the lowering's promise, not proved.
+    /// The proof relied on promised ordinary totality or designated Check 2.
     pub promised: bool,
     pub context: BTreeMap<AtomKey, bool>,
     /// Enclosing arms in this plan. Each pair names a join's step index (or

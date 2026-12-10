@@ -22,7 +22,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --validate-lowering (completion only) proves check 2 for each choice under the hypothesis instead of trusting the designation; a refused choice stays open, and a blocked path names the counterexample's input.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. A confirmed ordinary totality violation stops the build with its input, path, earlier choices and literal; a refused designated choice stays open, and a blocked path names its counterexample.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -846,13 +846,33 @@ mod completion_tests {
     use super::*;
     use denotate_ir_text::{ProgramMembership, SourceFile};
     fn run(text: &str) -> (u8, Value) {
+        run_with(text, &[])
+    }
+    fn run_with(text: &str, extra: &[&str]) -> (u8, Value) {
         let s = SourceFile::new("file:///completion.den", 1, text);
         let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
-        export(
-            &p,
-            &parse(["root", "--verification", "checks"].map(str::to_owned)).unwrap(),
-        )
-        .unwrap()
+        let mut a = vec!["root", "--verification", "checks"];
+        a.extend(extra);
+        export(&p, &parse(a.into_iter().map(str::to_owned)).unwrap()).unwrap()
+    }
+    /// Questions of one kind the build asked, from its closing event.
+    fn asked(j: &Value, question: &str) -> usize {
+        let done = j["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["what"].as_str())
+            .find(|w| w.starts_with("done:") || w.starts_with("stopped:"))
+            .unwrap_or_else(|| panic!("{j}"));
+        done.split(&format!("\"{question}\": "))
+            .nth(1)
+            .map_or(0, |n| {
+                n.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
     }
     const V: &str = "verification checks{semantics:completion;hypothesis:h;decisions:[];assumptions:[];obligations:[];}";
     fn name(a: &Value) -> String {
@@ -911,7 +931,96 @@ mod completion_tests {
             blocked["rules"][0]["origins"][0]["uri"],
             "file:///completion.den"
         );
-        assert_eq!(blocked["unsettled"][0]["reason"], "both-values", "{j}");
+        // Trusted, forcing only says no constant was found; validation
+        // explains it with a totality question.
+        assert_eq!(blocked["unsettled"][0]["reason"], "not-forced", "{j}");
+        let (_, j) = run_with(
+            "input x();relation gate();gate():-x();relation p();p():-!gate();p():-gate(),p();
+             verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+            &["--validate-lowering"],
+        );
+        assert_eq!(
+            j["problems"][0]["unsettled"][0]["reason"], "both-values",
+            "{j}"
+        );
+        assert_eq!(asked(&j, "plan_total (explanation)"), 1, "{j}");
+    }
+
+    #[test]
+    fn a_forcing_cutoff_leaves_the_fact_open_in_both_modes() {
+        let program = "relation a();a():-a();a():-!a();
+            verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}";
+        for mode in [vec![], vec!["--validate-lowering"]] {
+            let (code, ready) = run_with(program, &mode);
+            assert_eq!(code, 0, "{ready}");
+            let mut limited = mode;
+            limited.extend(["--sat-max-solves", "1"]);
+            let (code, j) = run_with(program, &limited);
+            assert_eq!(code, 2, "{j}");
+            let open = &j["problems"][0]["unsettled"][0];
+            assert_eq!(name(&open["facts"][0]), "a", "{j}");
+            assert_eq!(open["reason"], "inconclusive", "{j}");
+            assert_eq!(open["phase"], "completion plan forcing", "{j}");
+            assert_eq!(open["resource"], "solves", "{j}");
+            assert_eq!(asked(&j, "plan_total"), 0, "{j}");
+        }
+    }
+    #[test]
+    fn regular_runs_trust_ordinary_totality_and_validation_checks_it() {
+        // a is forced true by its own cone (a :- a; a :- !a), a valid
+        // lowering: the same ready plan in both modes, no local totality
+        // question by default.
+        let valid = format!("relation h();h():-a();relation a();a():-a();a():-!a();{V}");
+        let (code, j) = run(&valid);
+        assert_eq!(code, 0, "{j}");
+        assert_eq!(j["lowering"]["mode"], "trusted", "{j}");
+        assert_eq!(asked(&j, "plan_total"), 0, "{j}");
+        let settle = j["plan"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["kind"] == "settle" && name(&s["fact"]) == "a")
+            .unwrap_or_else(|| panic!("{j}"));
+        assert_eq!(settle["promised"], true, "{j}");
+        let (code, checked) = run_with(&valid, &["--validate-lowering"]);
+        assert_eq!(code, 0, "{checked}");
+        assert_eq!(checked["lowering"]["mode"], "validated", "{checked}");
+        assert_eq!(asked(&checked, "plan_total"), 1, "{checked}");
+        // A false promise: b has no value off raw, so its forced value is
+        // vacuous there. Validation stops with the witness before installing.
+        let broken =
+            format!("input raw();relation h();h();relation b();b():-!raw();b():-raw(),!b();{V}");
+        let (code, j) = run_with(&broken, &["--validate-lowering"]);
+        assert_eq!(code, 2, "{j}");
+        let violation = &j["problems"][0];
+        assert_eq!(violation["code"], "plan-lowering-violation", "{j}");
+        assert_eq!(violation["promise"], "ordinary totality", "{j}");
+        assert_eq!(name(&violation["literals"][0]["atom"]), "b", "{j}");
+        assert!(
+            violation["world"]["present"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| name(a) == "raw"),
+            "{j}"
+        );
+        assert!(violation["choices"].as_array().unwrap().is_empty(), "{j}");
+        // Trusted, the same program still cannot export: the accepted run's
+        // computed values break b's equation.
+        let (code, j) = run(&broken);
+        assert_eq!(code, 2, "{j}");
+        assert_eq!(j["problems"][0]["code"], "plan-trace-violation", "{j}");
+        // Explicitly requested designated validation still asks check 2.
+        let designated = format!(
+            "input enabled();relation expected();expected():-enabled(),expected();relation h();h():-expected();{V}"
+        );
+        let (_, j) = run_with(
+            &designated,
+            &["--hypothesis-settles", "expected", "--validate-lowering"],
+        );
+        assert_eq!(asked(&j, "plan_total (check 2)"), 1, "{j}");
+        let (_, j) = run_with(&designated, &["--hypothesis-settles", "expected"]);
+        assert_eq!(asked(&j, "plan_total (check 2)"), 0, "{j}");
     }
     #[test]
     fn no_hypothesis_completion_settles_every_fact() {

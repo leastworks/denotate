@@ -108,7 +108,12 @@ fn a_self_supporting_fact_blocks_the_plan_with_its_rule() {
          relation r(); r() :- x();
          verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
     );
-    match build(&p, &Options::default()) {
+    // Why the fact stays open is explained with lowering validation.
+    let validated = Options {
+        validate_lowering: true,
+        ..Options::default()
+    };
+    match build(&p, &validated) {
         Build::Problems(problems) => {
             let [
                 Problem::Blocked {
@@ -144,7 +149,11 @@ fn a_self_loop_on_a_continuing_arm_names_that_arm_and_its_rule() {
          relation p(); p() :- !gate(); p() :- gate(), p();
          verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
     );
-    let Build::Problems(problems) = build(&p, &Options::default()) else {
+    let validated = Options {
+        validate_lowering: true,
+        ..Options::default()
+    };
+    let Build::Problems(problems) = build(&p, &validated) else {
         panic!("a residual cycle blocks export")
     };
     let [
@@ -212,17 +221,39 @@ const REVIEW: &str = "
     verification v { semantics: completion; hypothesis: accepted; decisions: []; assumptions: []; obligations: []; }";
 
 #[test]
-fn a_rejected_run_needs_no_solution_for_an_unused_equation() {
+fn a_false_ordinary_promise_is_trusted_by_default_and_stops_validation() {
+    // needs_review has no solution off 200, so its forced value false is
+    // vacuous there: the lowering's totality promise is false. Trusted, the
+    // plan installs it and the strict replay reports the unjustified proof
+    // on that run; with validation the build stops before installing it.
     let p = loaded(REVIEW);
     let plan = ready(&p, &Options::default());
-    assert_eq!(validate_all(&p, &plan), 2);
     let e = prepared(&p);
     let program = Program::new(&p, &e);
-    let off = BTreeMap::from([(ground(&p, "code_200", &[]), false)]);
-    let (verdict, run) = validate(&e, &program, &plan, &off).unwrap();
-    assert_eq!(verdict, Verdict::Rejected);
+    let code_200 = ground(&p, "code_200", &[]);
+    let on = BTreeMap::from([(code_200.clone(), true)]);
+    let off = BTreeMap::from([(code_200.clone(), false)]);
+    let (verdict, run) = validate(&e, &program, &plan, &on).unwrap();
+    assert_eq!(verdict, Verdict::Accepted);
     assert_eq!(run.values.get(&key(&p, "marker", &[])), Some(&true));
-    assert!(!run.values.contains_key(&key(&p, "needs_review", &[])));
+    let replay = validate(&e, &program, &plan, &off).unwrap_err();
+    assert!(
+        replay.contains("unjustified proof needs_review"),
+        "{replay}"
+    );
+    let validated = Options {
+        validate_lowering: true,
+        ..Options::default()
+    };
+    let Build::Problems(problems) = build(&p, &validated) else {
+        panic!("validation stops on the broken promise")
+    };
+    let needs_review = key(&p, "needs_review", &[]);
+    assert!(
+        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "ordinary totality", literals, observation, .. }]
+            if *literals == [(needs_review.clone(), false)] && observation.absent.contains(&code_200)),
+        "{problems:#?}"
+    );
     // Recording the marker false must fail validation.
     let marker = key(&p, "marker", &[]);
     let mut root = plan.root().clone();
@@ -253,7 +284,7 @@ fn a_rejected_run_needs_no_solution_for_an_unused_equation() {
     }
     falsify(&mut root, &marker);
     let broken = plan.with_root(root);
-    assert!(validate(&e, &program, &broken, &off).is_err());
+    assert!(validate(&e, &program, &broken, &on).is_err());
 }
 
 #[test]
@@ -1085,20 +1116,25 @@ fn an_ordinary_proof_settles_on_its_own_cone() {
         classification_probe: Some(0),
         ..Default::default()
     };
+    let bad = key(&p, "bad", &[]);
+    let x = ground(&p, "x", &[]);
+    // Trusted, bad's vacuous value is installed and export is still
+    // blocked; with validation the build stops on bad's broken promise at
+    // x = false.
     let Build::Problems(problems) = build(&p, &options) else {
         panic!("classification no-meaning must block export")
     };
-    // A blocked path asks no classification question; the input without a
-    // meaning shows in the block itself: bad has no interpretation there.
-    let bad = key(&p, "bad", &[]);
-    let x = ground(&p, "x", &[]);
+    let validated = Options {
+        validate_lowering: true,
+        ..options
+    };
+    let Build::Problems(checked) = build(&p, &validated) else {
+        panic!("validation stops on bad's broken promise")
+    };
     assert!(
-        problems
-            .iter()
-            .any(|p| matches!(p, Problem::Blocked { unsettled, .. }
-            if unsettled.iter().any(|(facts, why)| facts.contains(&bad)
-                && matches!(why, Unsettled::NoInterpretation(w) if w.absent.contains(&x))))),
-        "{problems:#?}"
+        matches!(checked.as_slice(), [Problem::LoweringViolation { promise: "ordinary totality", literals, observation, .. }]
+            if literals.iter().any(|(k, _)| *k == bad) && observation.absent.contains(&x)),
+        "{checked:#?}"
     );
     let ck = key(&p, "c", &[]);
     assert!(
@@ -1240,4 +1276,49 @@ fn trusted_and_validated_funding_lowerings_agree() {
         verdicts.push(by_world);
     }
     assert_eq!(verdicts[0], verdicts[1]);
+}
+
+#[test]
+fn a_valid_lowering_plans_the_same_in_both_modes() {
+    // a is forced true on its own cone and total: trusted and validated
+    // planning agree, and the strict replay accepts both in both orders.
+    let p = loaded(
+        "input x(); relation h(); h() :- a(), x(); relation a(); a() :- a(); a() :- !a();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let a = key(&p, "a", &[]);
+    for validate_lowering in [false, true] {
+        let options = Options {
+            validate_lowering,
+            ..Options::default()
+        };
+        let plan = ready(&p, &options);
+        assert_eq!(validate_all(&p, &plan), 2);
+        assert!(
+            steps_of(plan.root()).iter().any(|s| matches!(s,
+                Step::Settle { fact, value: true, hypothesis: false, promised, .. }
+                    if *fact == a && *promised != validate_lowering)),
+            "{}",
+            outline(plan.root())
+        );
+    }
+}
+
+#[test]
+fn an_empty_model_family_installs_nothing() {
+    // b = ¬b has no interpretation on any input: forcing finds an empty
+    // family, which is no constant even when totality is trusted.
+    let p = loaded(
+        "relation h(); h(); relation b(); b() :- !b();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    // b stays open, so the path blocks; its processing diagnosis then finds
+    // the accepted input without a whole-program model.
+    let Build::Problems(problems) = build(&p, &Options::default()) else {
+        panic!("b stays open")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::ProcessingNoMeaning { path, .. }] if path.is_empty()),
+        "{problems:#?}"
+    );
 }

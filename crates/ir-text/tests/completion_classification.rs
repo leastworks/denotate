@@ -90,11 +90,14 @@ fn a_cheap_root_witness_is_reported_before_any_split() {
     };
     assert!(path.is_empty());
     assert!(observation.absent.contains(&ground(&p, "x", &[])));
-    assert_eq!(
-        first(&events, "witness: classification no-meaning"),
-        Some(0),
+    let witness = first(&events, "witness: classification no-meaning");
+    assert!(
+        witness.is_some_and(|i| events[..i]
+            .iter()
+            .all(|e| e.what.starts_with("lowering promises"))),
         "{events:?}"
     );
+    assert_eq!(witness, Some(1), "{events:?}");
     assert_eq!(first(&events, "split"), None);
     // The witness has no classification interpretation (the unsliced equations).
     let e = prepared(&p);
@@ -170,14 +173,26 @@ fn no_meaning_on_one_arm_is_reported_on_that_arm() {
     let Build::Problems(problems) = build else {
         panic!("a reachable arm without meaning blocks export")
     };
-    let found = problems.iter().find_map(|q| match q {
-        Problem::NoMeaning { path, observation } => Some((path, observation)),
-        _ => None,
-    });
-    let (path, w) = found.unwrap_or_else(|| panic!("{problems:#?}"));
-    // Found on the arm that x and y reach, not over all of W.
-    assert!(!path.is_empty(), "{problems:#?}");
-    assert!(w.present.contains(&ground(&p, "x", &[])) && w.present.contains(&ground(&p, "y", &[])));
+    // Trusted, odd's vacuous value is installed and the accepted run's trace
+    // check names odd at x and y; with validation the build stops on odd's
+    // broken totality promise at the same input.
+    let odd = key(&p, "odd", &[]);
+    let (x, y) = (ground(&p, "x", &[]), ground(&p, "y", &[]));
+    assert!(
+        problems.iter().any(|q| matches!(q, Problem::TraceViolation { facts, observation, .. }
+            if facts.contains(&odd) && observation.present.contains(&x) && observation.present.contains(&y))),
+        "{problems:#?}"
+    );
+    let validated = Options {
+        validate_lowering: true,
+        ..deferred()
+    };
+    let (build, _) = built(&p, &validated, Default::default());
+    assert!(
+        matches!(&build, Build::Problems(ps) if matches!(ps.as_slice(), [Problem::LoweringViolation { literals, observation, .. }]
+            if literals.iter().any(|(k, _)| *k == odd) && observation.present.contains(&x) && observation.present.contains(&y))),
+        "{build:#?}"
+    );
 }
 
 #[test]
@@ -191,9 +206,11 @@ fn ambiguity_on_one_arm_is_reported_on_that_arm() {
     let Build::Problems(problems) = build else {
         panic!("an ambiguous reachable arm blocks export")
     };
+    // d's self-loop blocks the arm; its processing diagnosis finds the two
+    // models that differ on d.
     assert!(
         problems.iter().any(
-            |q| matches!(q, Problem::Ambiguous { path, differing, observation: Some(_) }
+            |q| matches!(q, Problem::ProcessingAmbiguous { path, differing, .. }
             if !path.is_empty() && differing.contains(&key(&p, "d", &[])))
         ),
         "{problems:#?}"
@@ -202,7 +219,8 @@ fn ambiguity_on_one_arm_is_reported_on_that_arm() {
 
 #[test]
 fn a_question_cut_off_on_a_path_prevents_export() {
-    // Two solves per question: each path's existence question is cut.
+    // Two solves per question: scheduling finishes, and the final existence
+    // question is cut.
     let p = loaded(&format!("{GATED} {V}"));
     let queries = QueryLimits {
         max_solves: 2,
@@ -214,7 +232,7 @@ fn a_question_cut_off_on_a_path_prevents_export() {
     };
     assert!(
         problems.iter().any(
-            |q| matches!(q, Problem::Undecided { question: "classification existence", cause, .. }
+            |q| matches!(q, Problem::CertificationIncomplete { question: "classification existence", cause, .. }
             if cause.resource == "solves")
         ),
         "{problems:#?}"
@@ -259,13 +277,35 @@ fn processing_failures_are_reported_with_their_witness() {
     let p = loaded(&format!(
         "input x(); relation h(); h() :- x(); relation bad(); bad() :- x(), !bad(); {V}"
     ));
+    // Trusted, bad's vacuous value is installed and the accepted run's trace
+    // check names bad at x; with validation the build stops before
+    // installing it.
+    let bad = key(&p, "bad", &[]);
+    let x = ground(&p, "x", &[]);
     let Build::Problems(problems) = build(&p, &Options::default()) else {
         panic!("an accepted input with no whole-program model")
     };
-    let [Problem::ProcessingNoMeaning { observation, .. }] = problems.as_slice() else {
+    let [
+        Problem::TraceViolation {
+            facts, observation, ..
+        },
+    ] = problems.as_slice()
+    else {
         panic!("{problems:#?}")
     };
-    assert!(observation.present.contains(&ground(&p, "x", &[])));
+    assert!(facts.contains(&bad) && observation.present.contains(&x));
+    let validated = Options {
+        validate_lowering: true,
+        ..Options::default()
+    };
+    let Build::Problems(problems) = build(&p, &validated) else {
+        panic!("validation stops")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::LoweringViolation { literals, observation, .. }]
+            if *literals == [(bad.clone(), false)] && observation.present.contains(&x)),
+        "{problems:#?}"
+    );
 }
 
 #[test]
@@ -401,7 +441,8 @@ fn an_invocation_limit_names_the_question_and_path_it_stopped() {
     };
     assert!(
         problems.iter().any(
-            |q| matches!(q, Problem::Undecided { cause, .. } if cause.resource == "oracle calls")
+            |q| matches!(q, Problem::Undecided { cause, .. } | Problem::CertificationIncomplete { cause, .. }
+                if cause.resource == "oracle calls")
         ),
         "{problems:#?}"
     );
@@ -417,20 +458,35 @@ const TWO_JOINS: &str = "
     verification v { semantics: completion; hypothesis: h; decisions: [a, b, u, v]; assumptions: []; obligations: []; }";
 
 #[test]
-fn a_join_cutoff_is_pending_until_a_later_join_covers_its_inputs() {
-    // At one world the arms of ga are cut; the arms of gz then cover every
-    // input, so the plan is ready.
+fn certification_waits_for_the_whole_schedule_and_asks_the_join_arms() {
+    // Scheduling finishes before any classification question; the final
+    // pass asks the regions of ga's arms. One world per question cuts them:
+    // scheduling finished, certification incomplete. Two worlds suffice.
     let p = loaded(TWO_JOINS);
+    let ga = key(&p, "ga", &[]);
     let mut options = deferred();
     options.meaning.max_worlds = 1;
+    let (build, events) = built(&p, &options, Default::default());
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::CertificationIncomplete { path, question: "classification existence", cause }]
+            if path.len() == 1 && path[0].0 == ga && cause.resource == "worlds"),
+        "{problems:#?}"
+    );
+    let finished = first(&events, "scheduling finished").unwrap_or_else(|| panic!("{events:?}"));
+    assert!(
+        events[..finished]
+            .iter()
+            .all(|e| !e.what.contains("classification")),
+        "{events:?}"
+    );
+    options.meaning.max_worlds = 2;
     let (build, events) = built(&p, &options, Default::default());
     let Build::Ready(plan) = build else {
         panic!("{build:#?}\n{events:?}")
     };
-    assert!(
-        first(&events, "pending: classification existence").is_some(),
-        "{events:?}"
-    );
     assert_eq!(validate_all(&p, &plan), 4);
 }
 
@@ -454,16 +510,18 @@ fn a_limit_reports_the_branch_of_the_question_it_stopped() {
         let Build::Problems(problems) = build else {
             continue;
         };
-        let Some(Problem::Undecided { path, question, .. }) = problems.last() else {
-            panic!("{problems:#?}")
+        let (path, question) = match problems.last() {
+            Some(Problem::Undecided { path, question, .. })
+            | Some(Problem::CertificationIncomplete { path, question, .. }) => (path, question),
+            _ => panic!("{problems:#?}"),
         };
-        if *question == "plan_classification_gap" {
+        if *question == "classification existence" {
             assert!(path.len() == 1 && path[0].0 == ga, "{cap}: {path:?}");
             arms.push(path[0].1);
         }
     }
-    // The first cap stopping a join certification names the first arm
-    // certified (ga = true), not the last arm a split trial asked about.
+    // The first cap stopping a join arm's certification names the first arm
+    // owed (ga = true), not the last arm a split trial asked about.
     assert_eq!(arms.first(), Some(&true), "{arms:?}");
 }
 
@@ -601,7 +659,7 @@ fn a_checked_trace_covers_existence_on_the_runs_it_accepts() {
     assert_eq!(validate_all(&p, &plan), 2);
     assert_eq!(asked(&events, "plan_classification_gap"), 1, "{events:?}");
     assert!(
-        reused(&events).contains("\"trace, rejected runs asked\": 1"),
+        reused(&events).contains("\"trace, rejected runs owed\": 1"),
         "{events:?}"
     );
 }
@@ -649,13 +707,20 @@ fn a_join_asks_existence_only_for_its_uncovered_arm() {
     // The g = true arm is covered by its check 2; only g = false is asked.
     assert_eq!(asked(&events, "plan_classification_gap"), 1, "{events:?}");
     assert!(reused(&events).contains("\"check 2\": 1"), "{events:?}");
-    // No meaning on the uncovered arm is still found there.
-    let p = loaded(&join_with_one_certified_arm(
-        "relation bad(); bad() :- !g(), z(), !bad();",
-        ", !bad()",
+    // A witness on the uncovered region prevents export. Trusted, bad's
+    // vacuous value is installed; the accepted runs' trace covers them, and
+    // only the final certification of the rejected runs finds z without an
+    // interpretation (x false). With validation, bad's broken totality
+    // promise would stop the build first.
+    let p = loaded(&format!(
+        "input x(); input z();
+         relation g(); g() :- x();
+         relation d(); d() :- d(), g();
+         relation bad(); bad() :- !g(), z(), !bad();
+         relation h(); h() :- g(), d(), !bad();
+         {V}"
     ));
     let options = Options {
-        validate_lowering: true,
         hypothesis_settles: Some([key(&p, "d", &[]).relation].into()),
         ..deferred()
     };
@@ -663,14 +728,16 @@ fn a_join_asks_existence_only_for_its_uncovered_arm() {
     let Build::Problems(problems) = build else {
         panic!("{build:#?}")
     };
-    let g = key(&p, "g", &[]);
+    let (x, z) = (ground(&p, "x", &[]), ground(&p, "z", &[]));
     assert!(
-        problems
-            .iter()
-            .any(|p| matches!(p, Problem::NoMeaning { path, .. }
-            if path.contains(&(g.clone(), false)))),
+        matches!(problems.as_slice(), [Problem::NoMeaning { observation, .. }]
+            if observation.present.contains(&z) && observation.absent.contains(&x)),
         "{problems:#?}\n{events:?}"
     );
+    // Only the uncovered region is asked; the accepted runs' trace covers
+    // the rest.
+    assert_eq!(asked(&events, "plan_classification_gap"), 1, "{events:?}");
+    assert!(reused(&events).contains("trace"), "{events:?}");
 }
 
 /// A designation whose promise fails where `enabled` is false: under H,
@@ -717,7 +784,8 @@ fn a_designation_is_trusted_and_validated_only_on_request() {
     );
     assert_eq!(asked(&events, "plan_total"), 0, "{events:?}");
     assert!(!reused(&events).contains("check 2"), "{events:?}");
-    assert_eq!(asked(&events, "plan_classification_gap"), 1, "{events:?}");
+    // Scheduling reported a problem, so no final certification runs.
+    assert_eq!(asked(&events, "plan_classification_gap"), 0, "{events:?}");
     // Validated: check 2 refuses the root choice, with enabled false as
     // the counterexample, and the path blocks naming it.
     let validated = Options {
@@ -821,18 +889,18 @@ fn a_stop_reports_its_own_question_and_current_progress() {
             .what
             .clone()
     };
-    // A mixed leaf asks existence on its h = false runs, then ambiguity on
-    // the whole leaf: each stop names its own question's path.
+    // A mixed leaf owes existence on its h = false runs and ambiguity on the
+    // whole leaf; the final certification names each region it stops on.
     let p = loaded(&format!("input x(); relation h(); h() :- x(); {V}"));
     let h = key(&p, "h", &[]);
     for (cap, question, path, at) in [
         (
             1,
-            "plan_classification_gap",
+            "classification existence",
             vec![(h.clone(), false)],
             "at [h = false]: ",
         ),
-        (2, "plan_classification_pair", vec![], "at []: "),
+        (2, "classification ambiguity", vec![], "at []: "),
     ] {
         let options = Options {
             max_oracle_calls: Some(cap),
@@ -843,14 +911,18 @@ fn a_stop_reports_its_own_question_and_current_progress() {
             panic!("{build:#?}")
         };
         assert!(
-            matches!(problems.last(), Some(Problem::Undecided { question: q, path: found, .. })
+            matches!(problems.last(), Some(Problem::CertificationIncomplete { question: q, path: found, .. })
                 if *q == question && *found == path),
             "{cap}: {problems:#?}"
         );
-        let stop = stop(&events);
-        assert!(stop.contains(at), "{cap}: {stop}");
+        let incomplete = events
+            .iter()
+            .find(|e| e.what.starts_with("certification incomplete:"))
+            .unwrap_or_else(|| panic!("{events:?}"));
+        assert!(incomplete.what.contains(at), "{cap}: {incomplete:?}");
     }
-    // Four facts proved one by one: the stop counts every proof so far.
+    // Four facts proved one by one (forcing and validated totality): the
+    // stop counts every proof so far.
     let mut source = format!("relation h(); h(); {V}");
     for i in 0..4 {
         source.push_str(&format!(
@@ -860,6 +932,7 @@ fn a_stop_reports_its_own_question_and_current_progress() {
     let p = loaded(&source);
     let options = Options {
         max_oracle_calls: Some(8),
+        validate_lowering: true,
         ..deferred()
     };
     let (_, events) = built(&p, &options, Default::default());
@@ -867,5 +940,152 @@ fn a_stop_reports_its_own_question_and_current_progress() {
     assert!(
         stop.contains("settled 4 of 5 (rules 1, proof 3, under H 0); open 1"),
         "{stop}"
+    );
+}
+
+/// k is never true (x and !x), but only reachability shows it.
+const NEVER: &str = "input x(); relation k(); k() :- x(), !x();";
+
+#[test]
+fn an_unreachable_outcome_fixes_the_fact_without_a_branch() {
+    // One question per sweep reaches the rules-only split at once. The arm
+    // k = true is unreachable, so k = false holds on the path: the cycle
+    // settles by rules there, with no branch.
+    let p = loaded(&format!(
+        "{NEVER} relation p(); relation q(); p() :- k(), !q(); q() :- !k(), !p();
+         relation h(); h() :- p(); h() :- q(); {V}"
+    ));
+    let options = Options {
+        sweep_questions: Some(1),
+        ..deferred()
+    };
+    let (build, events) = built(&p, &options, Default::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    assert_eq!(plan.splits(), 0, "{events:?}");
+    assert!(
+        first(&events, "fixed k = false at []").is_some(),
+        "{events:?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 2);
+    // The feasible arm need not settle anything: k = false still holds.
+    let p = loaded(&format!(
+        "{NEVER} relation p(); p() :- !k(), p(); relation h(); h() :- p(); {V}"
+    ));
+    let (build, events) = built(&p, &options, Default::default());
+    assert!(
+        first(&events, "fixed k = false at []").is_some(),
+        "{events:?}"
+    );
+    let pk = key(&p, "p", &[]);
+    assert!(
+        matches!(&build, Build::Problems(ps) if ps.iter().any(|q| matches!(q, Problem::Blocked { facts, .. } if facts.contains(&pk)))),
+        "{build:#?}"
+    );
+}
+
+#[test]
+fn the_split_with_the_most_progress_on_both_arms_is_taken_first() {
+    // g3's cycle comes first in candidate order and settles three facts per
+    // arm; g2's cycle settles four per arm, so g2 is taken first.
+    let p = loaded(&format!(
+        "input x(); input y();
+         relation g3(); g3() :- x();
+         relation r(); relation s(); r() :- g3(), !s(); s() :- !g3(), !r();
+         relation g2(); g2() :- y();
+         relation p(); relation q(); p() :- g2(), !q(); q() :- !g2(), !p();
+         relation w(); w() :- p(); relation w2(); w2() :- w();
+         relation h(); h() :- r(); h() :- s(); {V}"
+    ));
+    let (build, events) = built(&p, &deferred(), Default::default());
+    let split = events
+        .iter()
+        .find(|e| e.what.starts_with("split on"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert!(split.what.starts_with("split on g2 at []"), "{split:?}");
+    assert!(split.what.contains("(gain 4)"), "{split:?}");
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 4);
+}
+
+#[test]
+fn a_blocked_schedule_starts_no_final_certification() {
+    // GATED joins and completes its region; the unread d :- d then blocks.
+    let p = loaded(&format!("{GATED} relation d(); d() :- d(); {V}"));
+    let (build, events) = built(&p, &deferred(), Default::default());
+    assert!(matches!(build, Build::Problems(_)), "{build:#?}");
+    assert!(
+        first(&events, "scheduling finished").is_none(),
+        "{events:?}"
+    );
+    assert_eq!(asked(&events, "plan_classification_gap"), 0, "{events:?}");
+    assert_eq!(asked(&events, "plan_classification_pair"), 0, "{events:?}");
+}
+
+#[test]
+fn shared_discovery_is_asked_once_per_path_and_choices() {
+    // 24 constants proved over several sweeps; one discovery serves them.
+    let mut source = format!("relation h(); h(); {V}");
+    for i in 0..24 {
+        source.push_str(&format!(
+            " relation a{i}(); a{i}() :- a{i}(); a{i}() :- !a{i}();"
+        ));
+    }
+    let p = loaded(&source);
+    let (build, events) = built(&p, &deferred(), Default::default());
+    assert!(matches!(build, Build::Ready(_)), "{build:#?}");
+    let discoveries = events
+        .iter()
+        .filter(|e| e.what.starts_with("discovery at []"))
+        .count();
+    assert_eq!(discoveries, 1, "{events:?}");
+    assert!(asked(&events, "plan_forced") > 24, "{events:?}");
+}
+
+#[test]
+fn a_blocked_explanation_cut_off_keeps_the_block() {
+    // d :- d is not forced; with lowering validation, explaining why takes
+    // one totality question. A limit there still reports the block on d.
+    let p = loaded(&format!("relation h(); h(); relation d(); d() :- d(); {V}"));
+    let d = key(&p, "d", &[]);
+    let mut seen = false;
+    for cap in 1..16 {
+        let options = Options {
+            max_oracle_calls: Some(cap),
+            validate_lowering: true,
+            ..deferred()
+        };
+        let (build, events) = built(&p, &options, Default::default());
+        let stopped_explaining = events
+            .iter()
+            .any(|e| e.what.starts_with("stopped: plan_total"));
+        if !stopped_explaining {
+            continue;
+        }
+        seen = true;
+        let Build::Problems(problems) = build else {
+            panic!("{build:#?}")
+        };
+        assert!(
+            problems.iter().any(|q| matches!(q, Problem::Blocked { facts, diagnosis: Some(("unforced component", cause)), .. }
+                if facts.contains(&d) && cause.resource == "oracle calls")),
+            "{cap}: {problems:#?}"
+        );
+    }
+    assert!(seen, "some cap stops the explanation");
+    // With room, the block says why: both values. Trusted, it only says
+    // that forcing found no constant.
+    let validated = Options {
+        validate_lowering: true,
+        ..deferred()
+    };
+    let (build, _) = built(&p, &validated, Default::default());
+    assert!(
+        matches!(&build, Build::Problems(ps) if ps.iter().any(|q| matches!(q, Problem::Blocked { unsettled, .. }
+            if unsettled.iter().any(|(facts, why)| facts.contains(&d) && matches!(why, Unsettled::BothValues))))),
+        "{build:#?}"
     );
 }

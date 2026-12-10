@@ -43,6 +43,9 @@ enum Expect {
     Ambiguous(&'static str),
     /// An accepted input with no whole-program model under H.
     ProcessingNoMeaning,
+    /// Lowering validation stops: this fact's ordinary totality promise
+    /// fails on some input.
+    LoweringViolation(&'static str),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
@@ -92,6 +95,11 @@ fn expect(text: &str, settles: &[&str], expected: Expect) {
         }
         (Expect::ProcessingNoMeaning, Build::Problems(problems)) => assert!(
             matches!(problems.as_slice(), [Problem::ProcessingNoMeaning { .. }]),
+            "{text}: {problems:#?}"
+        ),
+        (Expect::LoweringViolation(fact), Build::Problems(problems)) => assert!(
+            matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "ordinary totality", literals, .. }]
+                if literals.iter().any(|(a, _)| *a == k(&p, fact))),
             "{text}: {problems:#?}"
         ),
         (Expect::NoMeaning, Build::Problems(problems)) => assert!(
@@ -188,7 +196,7 @@ fn rejection_no_meaning_and_contradictions_on_accepted_runs() {
     expect(
         &format!("input raw();relation h();h();relation p();p():-!raw();p():-raw(),!p();{V}"),
         &[],
-        Expect::ProcessingNoMeaning,
+        Expect::LoweringViolation("p"),
     );
 }
 
