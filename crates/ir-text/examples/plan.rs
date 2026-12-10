@@ -11,7 +11,7 @@ use denotate_plan::{Build, Options, Planner, Problem};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
 
-const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none]\n\
+const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none] [--validate-lowering]\n\
   --engine sat (optional; planning always uses SAT)\n\
   --max-atoms N --max-rules N --max-dependencies N --max-work N --timeout-ms N\n\
   --sat-max-solves N --sat-max-refinements N --sat-max-polls N\n\
@@ -22,7 +22,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --validate-lowering (completion only) proves check 2 for each choice under the hypothesis instead of trusting the designation; a refused choice stays open, and a blocked path names the counterexample's input.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -63,6 +63,11 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         explicit.insert(arg.clone());
         if arg == "--compact" {
             result.compact = true;
+            continue;
+        }
+        if arg == "--validate-lowering" {
+            result.options.validate_lowering = true;
+            result.sweeps = true;
             continue;
         }
         if arg == "--completion-size-lfp" {
@@ -231,7 +236,7 @@ fn export_inner(p: &LoadedProgram, args: &Args) -> Result<(u8, Value), String> {
     }
     if !args.settles.is_empty() || args.searches || args.sweeps {
         return Err(
-            "--hypothesis-settles, --sweep-questions and --completion-* search flags apply to completion verifications"
+            "--hypothesis-settles, --sweep-questions, --validate-lowering and --completion-* search flags apply to completion verifications"
                 .into(),
         );
     }
@@ -918,6 +923,132 @@ mod completion_tests {
         assert_eq!(j["plan"]["end"]["kind"], "complete");
     }
     #[test]
+    fn lowering_diagnostics_name_their_evidence() {
+        let run = |text: String, extra: &[&str]| {
+            let s = SourceFile::new("file:///lowering.den", 1, text.as_str());
+            let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
+            let mut a = vec!["root", "--verification", "checks"];
+            a.extend(extra);
+            export(&p, &parse(a.into_iter().map(str::to_owned)).unwrap()).unwrap()
+        };
+        let world_lacks = |w: &Value, input: &str| {
+            w["absent"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| name(a) == input)
+        };
+        let enabled = "input enabled();relation expected();expected():-enabled(),expected();";
+        // Trusted: the computed trace breaks expected's rule on enabled =
+        // false. That is not no-meaning: expected = h = false is a model.
+        let (code, j) = run(
+            format!("{enabled}relation h();h():-expected();{V}"),
+            &["--hypothesis-settles", "expected"],
+        );
+        let problem = &j["problems"][0];
+        assert_eq!(code, 2, "{j}");
+        assert_eq!(problem["code"], "plan-trace-violation", "{j}");
+        assert_eq!(problem["reason"], "computed-values-break-equations", "{j}");
+        assert_eq!(name(&problem["facts"][0]), "expected", "{j}");
+        assert!(world_lacks(&problem["world"], "enabled"), "{j}");
+        // Validated: the root counterexample survives another choice made
+        // in the same pass.
+        let both = format!(
+            "{enabled}relation other();other():-other();relation h();h():-expected(),other();{V}"
+        );
+        let (_, j) = run(
+            both,
+            &[
+                "--hypothesis-settles",
+                "expected",
+                "--hypothesis-settles",
+                "other",
+                "--validate-lowering",
+            ],
+        );
+        let refusals = j["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["unsettled"].as_array().cloned().unwrap_or_default())
+            .flat_map(|u| u["refusals"].as_array().cloned().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert!(
+            refusals.iter().any(|r| r["outcome"] == "counterexample"
+                && name(&r["fact"]) == "expected"
+                && r["value"] == true
+                && world_lacks(&r["world"], "enabled")),
+            "{j}"
+        );
+        // A cut-off check 2 names its limit.
+        let (_, j) = run(
+            format!("{enabled}relation h();h():-expected();{V}"),
+            &[
+                "--hypothesis-settles",
+                "expected",
+                "--validate-lowering",
+                "--sat-max-worlds",
+                "0",
+            ],
+        );
+        let refusal = &j["problems"][0]["unsettled"][0]["refusals"][0];
+        assert_eq!(refusal["outcome"], "inconclusive", "{j}");
+        assert_eq!(name(&refusal["fact"]), "expected", "{j}");
+        assert!(refusal["resource"].is_string(), "{j}");
+        // After b is settled, the retry for a finds a witness on the same path.
+        // The structured diagnosis must retain that witness over the earlier cutoff.
+        let (_, j) = run(
+            format!(
+                "input h(); input x(); relation g(); g() :- x();
+                 relation a(); relation b(); relation bad();
+                 a() :- h(); a() :- a(), g(); a() :- a(), !g(); a() :- bad();
+                 b() :- h(); b() :- b(); bad() :- !h(), a(), b(), !bad(); {V}"
+            ),
+            &[
+                "--hypothesis-settles",
+                "a",
+                "--hypothesis-settles",
+                "b",
+                "--validate-lowering",
+                "--sat-max-worlds",
+                "1",
+                "--max-splits",
+                "0",
+            ],
+        );
+        assert!(
+            j["events"].as_array().unwrap().iter().any(|e| e["what"]
+                .as_str()
+                .unwrap()
+                .starts_with("check 2 cut off: a = true")),
+            "{j}"
+        );
+        let refusal = &j["problems"][0]["unsettled"][0]["refusals"][0];
+        assert_eq!(refusal["outcome"], "counterexample", "{j}");
+        assert_eq!(name(&refusal["fact"]), "a", "{j}");
+        assert!(world_lacks(&refusal["world"], "h"), "{j}");
+        // A split rescues the choice; the refusal at the root stays readable
+        // in the events.
+        let (code, j) = run(
+            format!(
+                "input enabled();relation gate();gate():-enabled();relation expected();expected():-gate(),expected();relation h();h():-expected();{V}"
+            ),
+            &["--hypothesis-settles", "expected", "--validate-lowering"],
+        );
+        assert_eq!(code, 0, "{j}");
+        let event = j["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["what"].as_str())
+            .find(|w| w.starts_with("check 2 counterexample"))
+            .unwrap_or_else(|| panic!("{j}"));
+        assert!(
+            event.contains("expected = true") && event.contains("false [\"enabled\"]"),
+            "{event}"
+        );
+    }
+    #[test]
     fn hypothesis_settles_names_designated_relations_for_completion_only() {
         let text = format!("relation p();p():-p();relation h();h():-p();{V}");
         let s = SourceFile::new("file:///completion.den", 1, text.as_str());
@@ -987,6 +1118,13 @@ mod completion_tests {
             Some(4)
         );
         assert!(args(&["--sweep-questions", "x"]).is_err());
+        assert!(!default.options.validate_lowering);
+        assert!(
+            args(&["--validate-lowering"])
+                .unwrap()
+                .options
+                .validate_lowering
+        );
         let explicit = args(&["--max-oracle-calls", "7"]).unwrap();
         assert_eq!(explicit.options.completion_oracle_calls(), 7);
         assert_eq!(explicit.options.stable_oracle_calls(), 7);

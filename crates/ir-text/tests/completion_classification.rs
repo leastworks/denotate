@@ -9,7 +9,7 @@ use denotate_check::{Limits, completion_query::*};
 use denotate_ir_text::LoadedProgram;
 use denotate_plan::{
     Options,
-    completion::{Build, Event, Planner, Problem},
+    completion::{Build, Event, Planner, Problem, Refusal, Step, Unsettled},
 };
 use layer_one::*;
 use std::collections::BTreeMap;
@@ -538,6 +538,7 @@ fn a_cutoff_under_h_counts_as_an_attempt_in_its_sweep() {
     let p = loaded(&source);
     let mut options = Options {
         max_oracle_calls: Some(200),
+        validate_lowering: true,
         hypothesis_settles: Some(
             (0..28)
                 .map(|i| key(&p, &format!("a{i}"), &[]).relation)
@@ -637,6 +638,7 @@ fn join_with_one_certified_arm(extra: &str, h_false_arm: &str) -> String {
 fn a_join_asks_existence_only_for_its_uncovered_arm() {
     let p = loaded(&join_with_one_certified_arm("", ""));
     let options = Options {
+        validate_lowering: true,
         hypothesis_settles: Some([key(&p, "d", &[]).relation].into()),
         ..deferred()
     };
@@ -655,6 +657,7 @@ fn a_join_asks_existence_only_for_its_uncovered_arm() {
         ", !bad()",
     ));
     let options = Options {
+        validate_lowering: true,
         hypothesis_settles: Some([key(&p, "d", &[]).relation].into()),
         ..deferred()
     };
@@ -668,6 +671,107 @@ fn a_join_asks_existence_only_for_its_uncovered_arm() {
             .iter()
             .any(|p| matches!(p, Problem::NoMeaning { path, .. }
             if path.contains(&(g.clone(), false)))),
+        "{problems:#?}\n{events:?}"
+    );
+}
+
+/// A designation whose promise fails where `enabled` is false: under H,
+/// expected is true, but without enabled its only rule cannot hold.
+const ENABLED: &str = "
+    input enabled();
+    relation expected(); expected() :- enabled(), expected();
+    relation h(); h() :- expected();";
+fn chosen(steps: &[&Step], fact: &denotate_check::AtomKey) -> Option<bool> {
+    steps.iter().find_map(|s| match s {
+        Step::Settle {
+            fact: f,
+            hypothesis: true,
+            promised,
+            ..
+        } if f == fact => Some(*promised),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_designation_is_trusted_and_validated_only_on_request() {
+    let p = loaded(&format!("{ENABLED} {V}"));
+    let expected = key(&p, "expected", &[]);
+    let designated = Options {
+        hypothesis_settles: Some([expected.relation.clone()].into()),
+        ..deferred()
+    };
+    // Trusted: check 1 holds at the root, so the choice is made on the
+    // designation's promise, without check 2. The broken promise surfaces in
+    // the accepted run's whole-program check, with enabled false; the
+    // choice covers no classification existence.
+    let (build, events) = built(&p, &designated, Default::default());
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    let enabled = ground(&p, "enabled", &[]);
+    assert!(
+        problems.iter().any(
+            |p| matches!(p, Problem::TraceViolation { facts, observation, .. }
+            if facts.contains(&expected) && observation.absent.contains(&enabled))
+        ),
+        "{problems:#?}"
+    );
+    assert_eq!(asked(&events, "plan_total"), 0, "{events:?}");
+    assert!(!reused(&events).contains("check 2"), "{events:?}");
+    assert_eq!(asked(&events, "plan_classification_gap"), 1, "{events:?}");
+    // Validated: check 2 refuses the root choice, with enabled false as
+    // the counterexample, and the path blocks naming it.
+    let validated = Options {
+        validate_lowering: true,
+        ..designated.clone()
+    };
+    let (build, events) = built(&p, &validated, Default::default());
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}")
+    };
+    assert!(
+        problems
+            .iter()
+            .any(|p| matches!(p, Problem::Blocked { unsettled, .. }
+            if unsettled.iter().any(|(_, why)| matches!(why,
+                Unsettled::HypothesisChecks(refusals) if refusals.iter().any(|r| matches!(r,
+                    Refusal::Counterexample { fact, value: true, observation, .. }
+                        if *fact == expected && observation.absent.contains(&enabled))))))),
+        "{problems:#?}\n{events:?}"
+    );
+    // Without designations nothing is settled under H.
+    let (build, _) = built(&p, &deferred(), Default::default());
+    match build {
+        Build::Ready(plan) => assert_eq!(chosen(&steps_of(plan.root()), &expected), None),
+        Build::Problems(problems) => assert!(
+            problems
+                .iter()
+                .all(|p| matches!(p, Problem::Blocked { .. })),
+            "{problems:#?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_trusted_choice_still_needs_check_1() {
+    // H says nothing about a: check 1 fails and the self-loop stays open.
+    let p = loaded(&format!(
+        "input k(); relation a(); a() :- a(); relation h(); h() :- k(); {V}"
+    ));
+    let a = key(&p, "a", &[]);
+    let options = Options {
+        hypothesis_settles: Some([a.relation.clone()].into()),
+        ..deferred()
+    };
+    let (build, events) = built(&p, &options, Default::default());
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}")
+    };
+    assert!(
+        problems.iter().any(|p| matches!(p, Problem::Blocked { facts, unsettled, .. }
+            if facts.contains(&a) && unsettled.iter().any(|(_, why)| matches!(why, Unsettled::HypothesisChecks(r) if r.is_empty())))),
         "{problems:#?}\n{events:?}"
     );
 }

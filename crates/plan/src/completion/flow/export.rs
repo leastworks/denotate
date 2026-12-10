@@ -31,6 +31,7 @@ fn steps(steps: &[Step]) -> Value {
                     fact,
                     value,
                     hypothesis,
+                    promised,
                     prerequisites,
                     definition,
                     sources,
@@ -42,6 +43,8 @@ fn steps(steps: &[Step]) -> Value {
                         "under",
                         json!(if *hypothesis { "hypothesis" } else { "path" }),
                     ),
+                    // Check 2 trusted as the lowering's promise, not proved.
+                    ("promised", json!(promised)),
                     ("prerequisites", atoms(prerequisites)),
                     ("definition", expression(definition)),
                     ("sources", rules(sources)),

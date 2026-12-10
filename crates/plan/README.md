@@ -236,19 +236,24 @@ just plan-completion-example
 A completion plan takes no `--output`: it settles every derived fact of the program
 on each path that a proven rejection does not end. `Options::hypothesis_settles`
 names the relations whose facts may be settled directly under the hypothesis H; in
-`plan-den`, repeat `--hypothesis-settles RELATION`. `Options::max_nodes` bounds every
+`plan-den`, repeat `--hypothesis-settles RELATION`. Designating a relation is the
+lowering's promise that each such choice leaves every run of its path an
+interpretation (check 2); the planner trusts it. `Options::validate_lowering`
+(`--validate-lowering`) proves check 2 instead: a refused choice stays open, and a
+blocked path names the counterexample's input. `Options::max_nodes` bounds every
 step of the exported tree, arm steps and branch ends included.
 
 **The loop.** On each path the planner:
 
 - computes a fact from its rules once the derived facts those rules test are
   settled, and waits for the settled literals that eliminate sibling rules;
-- proves a constant with H unconstrained, one open component at a time: on every
-  run of the path the component's cone, with the branch outcomes and earlier
-  choices under H, has an interpretation, and all of them agree;
+- proves a constant on its own cone, one open component at a time: on every run
+  of the path the component's cone, with the branch outcomes and earlier choices
+  under H, has an interpretation, and all of them agree;
 - settles a designated fact under H one literal at a time, when some run of the
-  path has an H-model, every H-model gives that literal, and every run has an
-  interpretation with the earlier choices and the literal;
+  path has an H-model and every H-model gives that literal (check 1); with
+  validation, every run must also have an interpretation of a scope holding H's
+  equations with the earlier choices and the literal (check 2);
 - otherwise branches on a settled derived fact whose arms make progress. Free
   inputs are read, never branched on. Arms that settle the same stuck cycle join,
   and what the cycle feeds is planned once after the join.

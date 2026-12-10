@@ -35,6 +35,9 @@ pub enum Step {
         fact: AtomKey,
         value: bool,
         hypothesis: bool,
+        /// A choice under H that relies on the lowering's promise of check
+        /// 2 (`hypothesis_settles`) instead of a proof of it.
+        promised: bool,
         prerequisites: BTreeSet<AtomKey>,
         /// The fact's original rules; a run whose values contradict them is
         /// an internal error.
@@ -167,10 +170,14 @@ pub enum Problem {
         /// A processing question that was cut off on this path.
         diagnosis: Option<(&'static str, Inconclusive)>,
     },
-    /// A run on this complete path whose computed values contradict the
-    /// whole program's equations (accepted, or without a hypothesis).
-    NoWholeMeaning {
+    /// A run on this complete path (accepted, or without a hypothesis) whose
+    /// computed values break an equation. `facts` names the settled facts
+    /// whose rules disagree with their computed values on that input. The
+    /// program may still have an interpretation there: a trusted choice
+    /// under H can be the cause.
+    TraceViolation {
         path: PathFacts,
+        facts: Vec<AtomKey>,
         observation: denotate_check::Observation,
     },
     /// A question this path needed was cut off by its limit.
@@ -213,6 +220,25 @@ pub struct Event {
     pub at: std::time::Duration,
     pub what: String,
 }
+/// Lowering validation: why check 2 left a choice under H open on a path.
+#[derive(Debug, Clone)]
+pub enum Refusal {
+    /// An input reaching `path` with no interpretation of a scope holding
+    /// H's equations, the earlier choices and `fact = value`.
+    Counterexample {
+        path: PathFacts,
+        fact: AtomKey,
+        value: bool,
+        observation: denotate_check::Observation,
+    },
+    /// Check 2 for `fact = value` on `path` was cut off.
+    Cutoff {
+        path: PathFacts,
+        fact: AtomKey,
+        value: bool,
+        cause: Inconclusive,
+    },
+}
 /// Why a proof left a group of facts open on a path.
 #[derive(Debug, Clone)]
 pub enum Unsettled {
@@ -220,8 +246,10 @@ pub enum Unsettled {
     NoInterpretation(denotate_check::Observation),
     /// Both values occur on the path.
     BothValues,
-    /// The designated facts failed check 1 or check 2 under H.
-    HypothesisChecks,
+    /// The designated facts failed check 1 or check 2 under H. In
+    /// validation mode, the check 2 refusals on this path and its ancestors
+    /// (bounded).
+    HypothesisChecks(Vec<Refusal>),
     /// The proof question was cut off by its limit.
     Inconclusive(Inconclusive),
 }
@@ -295,6 +323,9 @@ struct State {
     /// disagreed or a check was cut off. Check 1's scope grows with S, so
     /// they are asked again once S does.
     attempted: BTreeMap<(A, bool), usize>,
+    /// Check 2 refusals on this path and its ancestors, for a blocked
+    /// path's diagnosis; at most eight.
+    refusals: Vec<Refusal>,
     /// The discovery's candidates under H, for the S (`order.len()`) they
     /// were found in.
     discovered: Option<(usize, Vec<(GroundAtom, bool)>)>,
@@ -588,6 +619,7 @@ impl Flow<'_> {
             structural_none: None,
             refused: BTreeSet::new(),
             attempted: BTreeMap::new(),
+            refusals: vec![],
             discovered: None,
         };
         for (a, f) in self.facts.iter().enumerate() {
@@ -821,8 +853,10 @@ impl Flow<'_> {
         {
             Search::None => Ok(Ok(true)),
             Search::Exists(observation) => {
-                self.record(Problem::NoWholeMeaning {
+                let facts = self.violated(s, &observation);
+                self.record(Problem::TraceViolation {
                     path: self.path_facts(s),
+                    facts,
                     observation,
                 });
                 Ok(Ok(false))
@@ -830,6 +864,67 @@ impl Flow<'_> {
             Search::Inconclusive(c) => Ok(Err(c)),
             Search::NotAnalysed => unreachable!(),
         }
+    }
+    /// The settled facts whose rules disagree with the plan's computed
+    /// values on `w` (an input it omits is false); at most eight.
+    fn violated(&self, s: &State, w: &denotate_check::Observation) -> Vec<AtomKey> {
+        fn eval(f: &F, value: &[Option<bool>]) -> bool {
+            match f {
+                F::Const(v) => *v,
+                F::Read(a) => value[*a].unwrap_or(false),
+                F::Not(f) => !eval(f, value),
+                F::And(fs) => fs.iter().all(|f| eval(f, value)),
+                F::Or(fs) => fs.iter().any(|f| eval(f, value)),
+                F::If(a, t, e) => eval(if value[*a] == Some(true) { t } else { e }, value),
+            }
+        }
+        let mut value: Vec<Option<bool>> = self
+            .facts
+            .iter()
+            .map(|f| f.input.then(|| w.present.contains(&f.ground)))
+            .collect();
+        for &a in &s.order {
+            value[a] = Some(eval(s.formula[a].as_ref().unwrap(), &value));
+        }
+        s.order
+            .iter()
+            .filter(|a| {
+                let defined = self.facts[**a]
+                    .rules
+                    .iter()
+                    .any(|(body, _)| body.iter().all(|(b, p)| value[*b] == Some(*p)));
+                value[**a] != Some(defined)
+            })
+            .take(8)
+            .map(|a| self.facts[*a].key.clone())
+            .collect()
+    }
+    /// A readable name for an event: `relation(arguments)`.
+    fn label(&self, key: &AtomKey) -> String {
+        let relation = match &key.relation {
+            denotate_ir::RelationKey::Named(q) => q.name.to_string(),
+            other => format!("{other:?}"),
+        };
+        if key.arguments.is_empty() {
+            relation
+        } else {
+            let args: Vec<&str> = key.arguments.iter().map(|c| c.name.as_ref()).collect();
+            format!("{relation}({})", args.join(", "))
+        }
+    }
+    /// An input for an event: its true and false atoms, at most eight each.
+    fn input_label(&self, w: &denotate_check::Observation) -> String {
+        let names = |atoms: &BTreeSet<GroundAtom>| -> Vec<String> {
+            atoms
+                .iter()
+                .take(8)
+                .map(|g| match self.index(g) {
+                    Ok(a) => self.label(&self.facts[a].key),
+                    Err(_) => format!("{g:?}"),
+                })
+                .collect()
+        };
+        format!("true {:?}, false {:?}", names(&w.present), names(&w.absent))
     }
     fn event(&mut self, what: String) {
         self.events.push(Event {
@@ -1151,7 +1246,7 @@ impl Flow<'_> {
                     s.rejected = true;
                     break;
                 }
-                Search::None => self.settle_proved(s, h, true, false, steps),
+                Search::None => self.settle_proved(s, h, true, false, false, steps),
                 Search::Exists(_) => {}
                 // Not established here: the path continues, and its end
                 // answers for the assignments reaching it.
@@ -1457,6 +1552,7 @@ impl Flow<'_> {
         a: A,
         value: bool,
         hypothesis: bool,
+        promised: bool,
         steps: &mut Vec<Step>,
     ) {
         s.known[a] = Some(Known::Constant(value));
@@ -1479,6 +1575,7 @@ impl Flow<'_> {
             fact: self.facts[a].key.clone(),
             value,
             hypothesis,
+            promised,
             prerequisites: self.keys(&prerequisites),
             definition: self.definition(a),
             sources: self.facts[a]
@@ -1686,7 +1783,7 @@ impl Flow<'_> {
             for (atom, value) in forced {
                 let a = self.index(&atom)?;
                 if s.known[a].is_none() {
-                    self.settle_proved(s, a, value, false, steps);
+                    self.settle_proved(s, a, value, false, false, steps);
                 }
             }
             progress = true;
@@ -1784,6 +1881,14 @@ impl Flow<'_> {
                     continue;
                 }
             }
+            // Check 2 is the lowering's promise for a designated relation:
+            // trusted unless validation is asked for. Only a proof of it
+            // covers classification existence.
+            if !self.options.validate_lowering {
+                self.settle_proved(s, a, value, true, true, steps);
+                installed = true;
+                continue;
+            }
             // Check 2: with H's equations but its truth open, every run of
             // the path has an interpretation with the earlier choices and L.
             let mut literals = assumed;
@@ -1800,25 +1905,86 @@ impl Flow<'_> {
                 // Every run of the path has an interpretation holding H's
                 // equations: classification existence on the path.
                 Search::None => s.existence = true,
-                Search::Exists(_) => {
+                // The promise fails on this input: not chosen here. A later
+                // split may still allow it; a blocked path names the input.
+                Search::Exists(observation) => {
                     s.refused.insert((a, value));
+                    let fact = self.facts[a].key.clone();
+                    let path = self.path_facts(s);
+                    self.event(format!(
+                        "check 2 counterexample: {} = {value} on {:?}; input {}",
+                        self.label(&fact),
+                        path.iter()
+                            .map(|(k, v)| format!("{} = {v}", self.label(k)))
+                            .collect::<Vec<_>>(),
+                        self.input_label(&observation)
+                    ));
+                    self.refuse(
+                        s,
+                        Refusal::Counterexample {
+                            path,
+                            fact,
+                            value,
+                            observation,
+                        },
+                    );
                     continue;
                 }
+                // Unverified: the choice stays open, as for a check 1 cutoff.
                 Search::Inconclusive(c) => {
-                    self.soft(c)?;
+                    let cause = self.soft(c)?;
                     s.attempted.insert((a, value), s.order.len());
+                    let fact = self.facts[a].key.clone();
+                    self.event(format!(
+                        "check 2 cut off: {} = {value} by {}",
+                        self.label(&fact),
+                        cause.resource
+                    ));
+                    self.refuse(
+                        s,
+                        Refusal::Cutoff {
+                            path: self.path_facts(s),
+                            fact,
+                            value,
+                            cause,
+                        },
+                    );
                     continue;
                 }
                 Search::NotAnalysed => unreachable!(),
             }
-            self.settle_proved(s, a, value, true, steps);
+            self.settle_proved(s, a, value, true, false, steps);
             installed = true;
         }
         if !installed {
-            s.failed
-                .insert([vec![h], open].concat(), Unsettled::HypothesisChecks);
+            s.failed.insert(
+                [vec![h], open].concat(),
+                Unsettled::HypothesisChecks(s.refusals.clone()),
+            );
         }
         Ok(Ok(installed))
+    }
+    /// Keep a check 2 refusal as evidence: one per path and literal, at most
+    /// eight per path.
+    fn refuse(&self, s: &mut State, refusal: Refusal) {
+        fn site(r: &Refusal) -> (&PathFacts, &AtomKey, bool) {
+            match r {
+                Refusal::Counterexample {
+                    path, fact, value, ..
+                }
+                | Refusal::Cutoff {
+                    path, fact, value, ..
+                } => (path, fact, *value),
+            }
+        }
+        let new = site(&refusal);
+        if let Some(previous) = s.refusals.iter_mut().find(|r| site(r) == new) {
+            if matches!(previous, Refusal::Cutoff { .. }) {
+                *previous = refusal;
+            }
+        } else if s.refusals.len() < 8 {
+            s.refusals.push(refusal);
+        }
     }
     /// One search configuration for every checker question of the build.
     fn check_options(&self) -> q::CheckOptions {

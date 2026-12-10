@@ -1,6 +1,8 @@
 use super::*;
 use denotate_check::completion_query as q;
-use denotate_plan::completion::{Block, Blocked, Build, End, Planner, Problem, Step, Unsettled};
+use denotate_plan::completion::{
+    Block, Blocked, Build, End, Planner, Problem, Refusal, Step, Unsettled,
+};
 
 pub(super) fn export(
     p: &LoadedProgram,
@@ -173,11 +175,12 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
         } => {
             json!({"state":"unresolved","code":"plan-multiple-meanings","phase":"processing","reason":"multiple-meanings","path":path_json(&path),"differing":atoms(&differing),"world":observation(&w)?})
         }
-        Problem::NoWholeMeaning {
+        Problem::TraceViolation {
             path,
+            facts,
             observation: w,
         } => {
-            json!({"state":"unresolved","code":"plan-meaning-failure","phase":"whole-program","reason":"no-meaning","path":path_json(&path),"world":observation(&w)?})
+            json!({"state":"unresolved","code":"plan-trace-violation","phase":"whole-program","reason":"computed-values-break-equations","path":path_json(&path),"facts":atoms(&facts),"world":observation(&w)?})
         }
         Problem::Undecided {
             path,
@@ -212,7 +215,21 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
                             row["world"] = observation(&w)?;
                         }
                         Unsettled::BothValues => row["reason"] = json!("both-values"),
-                        Unsettled::HypothesisChecks => row["reason"] = json!("hypothesis-checks"),
+                        Unsettled::HypothesisChecks(refusals) => {
+                            row["reason"] = json!("hypothesis-checks");
+                            if !refusals.is_empty() {
+                                row["refusals"] = refusals
+                                    .iter()
+                                    .map(|r| {
+                                        Ok(match r {
+                                            Refusal::Counterexample { path, fact, value, observation: w } => json!({"check":"check 2","outcome":"counterexample","path":path_json(path),"fact":denotate_plan::atom_json(fact),"value":value,"world":observation(w)?}),
+                                            Refusal::Cutoff { path, fact, value, cause } => json!({"check":"check 2","outcome":"inconclusive","path":path_json(path),"fact":denotate_plan::atom_json(fact),"value":value,"phase":cause.phase,"resource":cause.resource}),
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, String>>()?
+                                    .into();
+                            }
+                        }
                         Unsettled::Inconclusive(c) => {
                             row["reason"] = json!("inconclusive");
                             row["phase"] = json!(c.phase);

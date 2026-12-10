@@ -390,7 +390,11 @@ fn an_expected_field_is_settled_under_h_before_its_value_is_read() {
 #[test]
 fn without_the_escape_rule_the_expectation_cannot_be_chosen() {
     let p = loaded(&FIELDS.replace(ESCAPE, ""));
-    match build(&p, &expectations(&p)) {
+    let options = Options {
+        validate_lowering: true,
+        ..expectations(&p)
+    };
+    match build(&p, &options) {
         Build::Problems(problems) => assert!(
             problems
                 .iter()
@@ -417,6 +421,7 @@ fn an_admission_is_chosen_only_where_eligibility_allows_it() {
                           decisions: []; assumptions: []; obligations: []; }",
     );
     let options = Options {
+        validate_lowering: true,
         hypothesis_settles: Some(BTreeSet::from([key(&p, "admission", &[]).relation])),
         ..Options::default()
     };
@@ -613,6 +618,7 @@ fn a_proof_is_validated_before_its_own_value() {
         fact,
         value: true,
         hypothesis: false,
+        promised: false,
         prerequisites: BTreeSet::from([key(&p, "accepted", &[])]),
         definition,
         sources,
@@ -792,6 +798,7 @@ fn an_h_proof_needs_an_h_model_on_its_path() {
                     fact: optional.clone(),
                     value: true,
                     hypothesis: true,
+                    promised: false,
                     definition: def.0.clone(),
                     sources: def.1.clone(),
                     prerequisites,
@@ -1155,6 +1162,7 @@ fn check_2_keeps_the_equations_of_h() {
         Search::Exists(_)
     ));
     let options = Options {
+        validate_lowering: true,
         hypothesis_settles: Some(BTreeSet::from([key(&p, "a", &[]).relation])),
         ..Default::default()
     };
@@ -1171,9 +1179,59 @@ fn check_2_keeps_the_equations_of_h() {
         }
         Build::Problems(problems) => assert!(
             problems.iter().any(|p| matches!(p, Problem::Blocked { unsettled, .. }
-                if unsettled.iter().any(|(facts, why)| facts.contains(&ak) && matches!(why, Unsettled::HypothesisChecks)))),
+                if unsettled.iter().any(|(facts, why)| facts.contains(&ak) && matches!(why, Unsettled::HypothesisChecks(_))))),
             "{problems:#?}"
         ),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn trusted_and_validated_funding_lowerings_agree() {
+    // The escape rule keeps the promise: both modes plan, agree on every
+    // verdict, and on 200/7 the expectation, once chosen, lasts into the
+    // rejecting trace. Only the validated plan proves check 2.
+    let p = loaded(WORKSPACE);
+    let e = prepared(&p);
+    let program = Program::new(&p, &e);
+    let expected_f = key(&p, "expected", &["f", "processing"]);
+    let value = |e: &str, v: &str| ground(&p, "message_value", &[e, v]);
+    let mut verdicts = vec![];
+    for validate_lowering in [false, true] {
+        let options = Options {
+            validate_lowering,
+            ..expectations(&p)
+        };
+        let plan = ready(&p, &options);
+        let promised: Vec<bool> = steps_of(plan.root())
+            .iter()
+            .filter_map(|s| match s {
+                Step::Settle {
+                    fact,
+                    hypothesis: true,
+                    promised,
+                    ..
+                } if *fact == expected_f => Some(*promised),
+                _ => None,
+            })
+            .collect();
+        assert!(!promised.is_empty(), "{}", outline(plan.root()));
+        assert!(promised.iter().all(|p| *p != validate_lowering));
+        let mut by_world = vec![];
+        for w in permitted(&e) {
+            let (verdict, run) = validate(&e, &program, &plan, &w)
+                .unwrap_or_else(|m| panic!("{m} on {w:?}\n{}", outline(plan.root())));
+            let kind_200 = w[&value("kind", "kind_200")];
+            if kind_200 && w[&value("f", "ten")] && !w[&value("f", "seven")] {
+                assert_eq!(verdict, Verdict::Accepted, "200/10 {w:?}");
+            }
+            if kind_200 && w[&value("f", "seven")] {
+                assert_eq!(verdict, Verdict::Rejected, "200/7 {w:?}");
+                assert_eq!(run.values.get(&expected_f), Some(&true), "200/7 {w:?}");
+            }
+            by_world.push(verdict);
+        }
+        verdicts.push(by_world);
+    }
+    assert_eq!(verdicts[0], verdicts[1]);
 }

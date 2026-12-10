@@ -239,6 +239,7 @@ fn descriptor_free_controls_keep_layer_one() {
     for (name, text, _, listed) in all {
         let p = loaded(&text);
         let options = Options {
+            validate_lowering: true,
             hypothesis_settles: Some(listed.iter().map(|r| key(&p, r, &[]).relation).collect()),
             ..Options::default()
         };
@@ -276,6 +277,7 @@ fn funding_keeps_its_admission_when_the_wire_observations_have_slots() {
     );
     let p = loaded(&slots(&text, &["code_200", "f_carried", "f_ten"]));
     let options = Options {
+        validate_lowering: true,
         hypothesis_settles: Some(BTreeSet::from([key(&p, "f_expected", &[]).relation])),
         ..Options::default()
     };

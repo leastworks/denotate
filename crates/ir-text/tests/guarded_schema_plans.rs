@@ -25,6 +25,7 @@ fn fixture(name: &str) -> String {
 /// H settles these relations.
 fn settling(p: &LoadedProgram, relations: &[&str]) -> Options {
     Options {
+        validate_lowering: true,
         hypothesis_settles: Some(
             relations
                 .iter()
@@ -76,7 +77,7 @@ fn the_expected_field_pair_settles_a_field_only_with_the_escape() {
     let field = key(&off, "accepted_field", &["element_0"]);
     assert!(
         problems.iter().any(|p| matches!(p, Problem::Blocked { unsettled, .. }
-            if unsettled.iter().any(|(facts, why)| facts.contains(&field) && matches!(why, Unsettled::HypothesisChecks)))),
+            if unsettled.iter().any(|(facts, why)| facts.contains(&field) && matches!(why, Unsettled::HypothesisChecks(_))))),
         "{problems:#?}"
     );
     let e = prepared(&off);
@@ -225,7 +226,7 @@ fn a_field_whose_own_value_can_fail_its_format_is_not_settled_true() {
     );
     assert!(
         problems.iter().any(|p| matches!(p, Problem::Blocked { unsettled, .. }
-            if unsettled.iter().any(|(facts, why)| facts.contains(&field) && matches!(why, Unsettled::HypothesisChecks)))),
+            if unsettled.iter().any(|(facts, why)| facts.contains(&field) && matches!(why, Unsettled::HypothesisChecks(_))))),
         "{problems:#?}"
     );
     // The counterexample, against the unsliced equations: on some run the

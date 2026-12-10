@@ -51,6 +51,11 @@ pub struct Options {
     /// optional proofs asks before a split by rules alone gets a turn.
     /// `None` settles first: the sweep runs until nothing more settles.
     pub sweep_questions: Option<usize>,
+    /// Completion plans: prove check 2 for each choice under H instead of
+    /// trusting the lowering's promise for a `hypothesis_settles` relation.
+    /// A choice with a counterexample or a cutoff stays open on its path; a
+    /// blocked path names the last counterexample's input.
+    pub validate_lowering: bool,
 }
 impl Options {
     pub const STABLE_ORACLE_CALLS: usize = 256;
@@ -82,6 +87,7 @@ impl Default for Options {
             completion_search: Default::default(),
             classification_probe: None,
             sweep_questions: Some(16),
+            validate_lowering: false,
         }
     }
 }

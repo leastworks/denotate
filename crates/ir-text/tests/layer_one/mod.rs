@@ -285,9 +285,11 @@ pub fn validate(
                     }
                 }
             }
+            // Check 2 is replayed only where it was proved; a promised
+            // choice rests on the designation.
             witnessed
                 && !sat(&path, Some(!proof.value), PlanHypothesis::Holds)?
-                && sat(&path, Some(proof.value), PlanHypothesis::Unconstrained)?
+                && (proof.promised || sat(&path, Some(proof.value), PlanHypothesis::Unconstrained)?)
         } else {
             sat(&path, None, PlanHypothesis::Omitted)?
                 && !sat(&path, Some(!proof.value), PlanHypothesis::Omitted)?

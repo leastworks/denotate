@@ -31,6 +31,8 @@ pub struct Proof {
     pub fact: AtomKey,
     pub value: bool,
     pub hypothesis: bool,
+    /// Check 2 is the lowering's promise, not proved.
+    pub promised: bool,
     pub context: BTreeMap<AtomKey, bool>,
     /// Enclosing arms in this plan. Each pair names a join's step index (or
     /// the branch after the last step) and the selected arm. Together with
@@ -177,6 +179,7 @@ impl<'p> Runner<'p> {
                 fact,
                 value,
                 hypothesis,
+                promised,
                 prerequisites,
                 definition,
                 ..
@@ -193,6 +196,7 @@ impl<'p> Runner<'p> {
                     fact: fact.clone(),
                     value: *value,
                     hypothesis: *hypothesis,
+                    promised: *promised,
                     context,
                     region: self.region.clone(),
                 });

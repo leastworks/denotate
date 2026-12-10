@@ -144,6 +144,7 @@ const FUNDING: &str = "
 fn plan_or_block(name: &str, text: &str, settles: &[&str], blocked: bool) {
     let p = loaded(text);
     let options = Options {
+        validate_lowering: true,
         hypothesis_settles: Some(
             settles
                 .iter()

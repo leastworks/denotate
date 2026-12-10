@@ -1322,7 +1322,7 @@ fn completion_outcome_invariant(
                         processing_ambiguous,
                         "{label}: false processing ambiguity, rules {rules:?}"
                     ),
-                    CProblem::NoWholeMeaning { .. } => {
+                    CProblem::TraceViolation { .. } => {
                         assert!(
                             no_whole,
                             "{label}: false whole-program failure, rules {rules:?}"

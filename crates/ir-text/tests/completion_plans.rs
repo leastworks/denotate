@@ -20,6 +20,7 @@ fn k(p: &LoadedProgram, name: &str) -> AtomKey {
 }
 fn settling(p: &LoadedProgram, relations: &[&str]) -> Options {
     Options {
+        validate_lowering: true,
         hypothesis_settles: Some(
             relations
                 .iter()
@@ -78,7 +79,7 @@ fn expect(text: &str, settles: &[&str], expected: Expect) {
             assert_eq!(names, expected, "{text}");
             let matches = |u: &Unsettled| match (why, u) {
                 (Why::BothValues, Unsettled::BothValues) => true,
-                (Why::Hypothesis, Unsettled::HypothesisChecks) => true,
+                (Why::Hypothesis, Unsettled::HypothesisChecks(_)) => true,
                 _ => false,
             };
             assert!(
