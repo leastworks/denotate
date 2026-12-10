@@ -127,13 +127,13 @@ fn lookup(ready: &str) -> String {
 }
 
 const FUNDING: &str = "
-    input mti_200(); input f_carried(); input f_ten(); input review_result();
-    relation f_given(); relation f_readable(); relation f_is_ten();
-    f_readable() :- f_carried(), f_given();
+    input code_200(); input f_carried(); input f_ten(); input review_result();
+    relation f_expected(); relation f_readable(); relation f_is_ten();
+    f_readable() :- f_carried(), f_expected();
     f_is_ten() :- f_readable(), f_ten();
-    relation funding(); funding() :- mti_200(), f_is_ten();
-    relation auth(); auth() :- !mti_200();
-    f_given() :- funding();
+    relation funding(); funding() :- code_200(), f_is_ten();
+    relation auth(); auth() :- !code_200();
+    f_expected() :- funding();
     relation leaf(); leaf() :- funding(); leaf() :- auth();
     relation review_applies(); review_applies() :- funding();
     relation outcome(); outcome() :- review_applies(), review_result();
@@ -231,11 +231,11 @@ fn recorded_controls_plan_at_level_one() {
             &["lookup_ready"],
             false,
         ),
-        ("funding", FUNDING.to_owned(), &["f_given"], true),
+        ("funding", FUNDING.to_owned(), &["f_expected"], true),
         (
             "funding (read)",
-            slotted(FUNDING, &["mti_200", "f_carried", "f_ten"]),
-            &["f_given"],
+            slotted(FUNDING, &["code_200", "f_carried", "f_ten"]),
+            &["f_expected"],
             false,
         ),
     ] {
@@ -348,7 +348,7 @@ fn task_programs_plan_at_level_one() {
         panic!("classification no-meaning blocks export")
     };
     assert!(
-        matches!(problems.as_slice(), [Problem::NoMeaning(_)]),
+        matches!(problems.as_slice(), [Problem::NoMeaning { .. }]),
         "{problems:#?}"
     );
 }

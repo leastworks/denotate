@@ -40,11 +40,12 @@ enum Expect {
     Blocked(&'static [&'static str], Why),
     NoMeaning,
     Ambiguous(&'static str),
+    /// An accepted input with no whole-program model under H.
+    ProcessingNoMeaning,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
     BothValues,
-    NoInterpretation,
     /// Some group failed the checks under H.
     Hypothesis,
 }
@@ -77,7 +78,6 @@ fn expect(text: &str, settles: &[&str], expected: Expect) {
             assert_eq!(names, expected, "{text}");
             let matches = |u: &Unsettled| match (why, u) {
                 (Why::BothValues, Unsettled::BothValues) => true,
-                (Why::NoInterpretation, Unsettled::NoInterpretation(_)) => true,
                 (Why::Hypothesis, Unsettled::HypothesisChecks) => true,
                 _ => false,
             };
@@ -89,12 +89,16 @@ fn expect(text: &str, settles: &[&str], expected: Expect) {
                 "{text}: {unsettled:?}"
             );
         }
+        (Expect::ProcessingNoMeaning, Build::Problems(problems)) => assert!(
+            matches!(problems.as_slice(), [Problem::ProcessingNoMeaning { .. }]),
+            "{text}: {problems:#?}"
+        ),
         (Expect::NoMeaning, Build::Problems(problems)) => assert!(
-            matches!(problems.as_slice(), [Problem::NoMeaning(_)]),
+            matches!(problems.as_slice(), [Problem::NoMeaning { .. }]),
             "{text}: {problems:#?}"
         ),
         (Expect::Ambiguous(decision), Build::Problems(problems)) => {
-            let [Problem::Ambiguous { differing }] = problems.as_slice() else {
+            let [Problem::Ambiguous { differing, .. }] = problems.as_slice() else {
                 panic!("{text}: {problems:#?}")
             };
             assert_eq!(differing.first(), Some(&k(&p, decision)), "{text}");
@@ -171,18 +175,19 @@ fn rejection_no_meaning_and_contradictions_on_accepted_runs() {
         &[],
         Expect::NoMeaning,
     );
-    // An accepted run needs the whole program: bad has no value there.
+    // An accepted run needs the whole program: bad has no value there, so
+    // the blocked path reports the accepted input as processing no-meaning.
     expect(
         &format!(
             "input raw();relation h();h():-raw();relation out();out();relation bad();bad():-!bad();{V}"
         ),
         &[],
-        Expect::Blocked(&["bad"], Why::NoInterpretation),
+        Expect::ProcessingNoMeaning,
     );
     expect(
         &format!("input raw();relation h();h();relation p();p():-!raw();p():-raw(),!p();{V}"),
         &[],
-        Expect::Blocked(&["p"], Why::NoInterpretation),
+        Expect::ProcessingNoMeaning,
     );
 }
 
@@ -270,15 +275,17 @@ fn a_decision_that_varies_under_h_is_refused_as_ambiguous() {
 }
 
 #[test]
-fn an_oracle_allowance_of_zero_is_inconclusive() {
+fn an_oracle_allowance_of_zero_names_the_question_it_stopped() {
     let p = loaded(&format!(
         "input raw();relation h();h():-raw();relation out();out();{V}"
     ));
     let options = Options {
-        max_oracle_calls: 0,
+        max_oracle_calls: Some(0),
         ..Default::default()
     };
-    assert!(matches!(build(&p, &options), Build::Inconclusive(_)));
+    assert!(matches!(build(&p, &options), Build::Problems(ps)
+            if matches!(ps.as_slice(), [Problem::Undecided { question: "planning_classification_total", cause, .. }]
+                if cause.resource == "oracle calls")));
 }
 
 #[test]

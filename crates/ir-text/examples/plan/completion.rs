@@ -21,7 +21,10 @@ pub(super) fn export(
         },
     )
     .map_err(|e| e.to_string())?;
-    let (code, mut json) = match planner.build(&args.options).map_err(|e| e.to_string())? {
+    let (build, events) = planner
+        .build_with_events(&args.options)
+        .map_err(|e| e.to_string())?;
+    let (code, mut json) = match build {
         Build::Ready(plan) => {
             let mut j = plan.to_json();
             let mut sources = denotate_ir_text::origins::SourceIndex::new(&p.sources);
@@ -48,6 +51,13 @@ pub(super) fn export(
         }
     };
     json["semantics"] = json!("completion");
+    // Timed build steps: a measurement, never part of plan identity.
+    json["events"] = json!(
+        events
+            .iter()
+            .map(|e| json!({"atMs": e.at.as_secs_f64() * 1000.0, "what": e.what}))
+            .collect::<Vec<_>>()
+    );
     qualify_constants(p, &mut json);
     Ok((code, json))
 }
@@ -133,11 +143,35 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
             j["inconclusive"] = json!(cutoffs);
             j
         }
-        Problem::NoMeaning(w) => {
-            json!({"state":"unresolved","code":"plan-meaning-failure","phase":"classification","reason":"no-meaning","world":observation(&w)?})
+        Problem::NoMeaning {
+            path,
+            observation: w,
+        } => {
+            json!({"state":"unresolved","code":"plan-meaning-failure","phase":"classification","reason":"no-meaning","path":path_json(&path),"world":observation(&w)?})
         }
-        Problem::Ambiguous { differing } => {
-            json!({"state":"unresolved","code":"plan-multiple-meanings","phase":"classification","reason":"multiple-meanings","differing":atoms(&differing)})
+        Problem::Ambiguous {
+            path,
+            differing,
+            observation: w,
+        } => {
+            let mut j = json!({"state":"unresolved","code":"plan-multiple-meanings","phase":"classification","reason":"multiple-meanings","path":path_json(&path),"differing":atoms(&differing)});
+            if let Some(w) = w {
+                j["world"] = observation(&w)?;
+            }
+            j
+        }
+        Problem::ProcessingNoMeaning {
+            path,
+            observation: w,
+        } => {
+            json!({"state":"unresolved","code":"plan-meaning-failure","phase":"processing","reason":"no-meaning","path":path_json(&path),"world":observation(&w)?})
+        }
+        Problem::ProcessingAmbiguous {
+            path,
+            differing,
+            observation: w,
+        } => {
+            json!({"state":"unresolved","code":"plan-multiple-meanings","phase":"processing","reason":"multiple-meanings","path":path_json(&path),"differing":atoms(&differing),"world":observation(&w)?})
         }
         Problem::NoWholeMeaning {
             path,
@@ -145,8 +179,12 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
         } => {
             json!({"state":"unresolved","code":"plan-meaning-failure","phase":"whole-program","reason":"no-meaning","path":path_json(&path),"world":observation(&w)?})
         }
-        Problem::Inconclusive { path, cause } => {
-            json!({"state":"inconclusive","phase":cause.phase,"resource":cause.resource,"path":path_json(&path)})
+        Problem::Undecided {
+            path,
+            question,
+            cause,
+        } => {
+            json!({"state":"inconclusive","question":question,"phase":cause.phase,"resource":cause.resource,"path":path_json(&path)})
         }
         Problem::Blocked {
             path,
@@ -154,6 +192,7 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
             rules,
             reason,
             unsettled,
+            diagnosis,
         } => {
             let mut sources = denotate_ir_text::origins::SourceIndex::new(&p.sources);
             let rules = rules
@@ -174,6 +213,11 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
                         }
                         Unsettled::BothValues => row["reason"] = json!("both-values"),
                         Unsettled::HypothesisChecks => row["reason"] = json!("hypothesis-checks"),
+                        Unsettled::Inconclusive(c) => {
+                            row["reason"] = json!("inconclusive");
+                            row["phase"] = json!(c.phase);
+                            row["resource"] = json!(c.resource);
+                        }
                     }
                     Ok(row)
                 })
@@ -183,7 +227,8 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
                     Blocked::SplitDepth => "split-depth",
                     Blocked::Splits => "splits",
                 },
-                "path":path_json(&path),"facts":atoms(&facts),"rules":rules,"unsettled":unsettled})
+                "path":path_json(&path),"facts":atoms(&facts),"rules":rules,"unsettled":unsettled,
+                "diagnosis":diagnosis.map(|(question, c)| json!({"question":question,"phase":c.phase,"resource":c.resource}))})
         }
     })
 }

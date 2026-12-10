@@ -1,6 +1,8 @@
 //! Experimental plan export. Source IO and origin rendering remain in the frontend.
 #[path = "plan/completion.rs"]
 mod completion;
+#[path = "support/completion_flags.rs"]
+mod completion_flags;
 #[path = "support/sat_policy.rs"]
 mod sat_policy;
 use denotate_check::{Limits, stable_query::QueryLimits};
@@ -9,7 +11,7 @@ use denotate_plan::{Build, Options, Planner, Problem};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
 
-const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...]\n\
+const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none]\n\
   --engine sat (optional; planning always uses SAT)\n\
   --max-atoms N --max-rules N --max-dependencies N --max-work N --timeout-ms N\n\
   --sat-max-solves N --sat-max-refinements N --sat-max-polls N\n\
@@ -20,7 +22,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -28,6 +30,12 @@ struct Args {
     outputs: Vec<String>,
     /// Completion: relations whose facts may be settled under H.
     settles: Vec<String>,
+    /// Completion: the checker's search flags, as `check-den` reads them.
+    completion: completion_flags::CompletionFlags,
+    /// Whether any completion search flag was passed.
+    searches: bool,
+    /// `--sweep-questions` was given (completion only).
+    sweeps: bool,
     limits: Limits,
     options: Options,
     queries: QueryLimits,
@@ -42,6 +50,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         verification: String::new(),
         outputs: vec![],
         settles: vec![],
+        completion: Default::default(),
+        searches: false,
+        sweeps: false,
         limits: Limits::default(),
         options: Options::default(),
         queries: QueryLimits::default(),
@@ -59,6 +70,19 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 Some(denotate_check::CompletionSizes::with_least_analysis());
             continue;
         }
+        let mut flag_value = || {
+            args.next()
+                .ok_or_else(|| format!("Missing value for {arg}\n{USAGE}"))
+        };
+        if completion_flags::apply(
+            &arg,
+            &mut flag_value,
+            &mut result.completion,
+            &mut result.limits,
+        )? {
+            result.searches = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("Missing value for {arg}\n{USAGE}"))?;
@@ -72,6 +96,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "--output" => result.outputs.push(value),
             "--hypothesis-settles" => result.settles.push(value),
+            "--sweep-questions" => {
+                result.options.sweep_questions = match value.as_str() {
+                    "none" => None,
+                    n => Some(number(n)?),
+                };
+                result.sweeps = true;
+            }
             "--max-atoms" => result.limits.max_atoms = number(&value)?,
             "--max-rules" => result.limits.max_rules = number(&value)?,
             "--max-dependencies" => result.limits.max_dependencies = number(&value)?,
@@ -93,7 +124,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     value.parse().map_err(|_| "Invalid propagations")?
             }
             "--max-nodes" => result.options.max_nodes = number(&value)?,
-            "--max-oracle-calls" => result.options.max_oracle_calls = number(&value)?,
+            "--max-oracle-calls" => result.options.max_oracle_calls = Some(number(&value)?),
             "--max-split-depth" => result.options.max_split_depth = number(&value)?,
             "--max-splits" => result.options.max_splits = number(&value)?,
             "--max-split-candidates" => result.options.max_split_candidates = number(&value)?,
@@ -105,6 +136,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if result.verification.is_empty() {
         return Err(USAGE.into());
     }
+    completion_flags::validate(&result.completion, &result.limits, &explicit)?;
     sat_policy::apply(&mut result.limits, &mut result.queries, &explicit);
     sat_policy::checks(&mut result.options.meaning, &explicit);
     Ok(result)
@@ -179,6 +211,14 @@ fn export_inner(p: &LoadedProgram, args: &Args) -> Result<(u8, Value), String> {
             return Err("A completion plan covers the whole program; omit --output".into());
         }
         let mut args = args.clone();
+        let flags = &args.completion;
+        args.options.completion_search = denotate_check::completion_query::CheckOptions {
+            prune: flags.prune,
+            force: flags.force,
+            split_depth: flags.split_depth,
+            split_branches: flags.split_branches,
+            ..Default::default()
+        };
         if !args.settles.is_empty() {
             let mut settles = std::collections::BTreeSet::new();
             for raw in &args.settles {
@@ -189,8 +229,11 @@ fn export_inner(p: &LoadedProgram, args: &Args) -> Result<(u8, Value), String> {
         }
         return completion::export(p, &args, v.id);
     }
-    if !args.settles.is_empty() {
-        return Err("--hypothesis-settles applies to completion verifications".into());
+    if !args.settles.is_empty() || args.searches || args.sweeps {
+        return Err(
+            "--hypothesis-settles, --sweep-questions and --completion-* search flags apply to completion verifications"
+                .into(),
+        );
     }
     let mut outputs = Vec::new();
     for raw in &args.outputs {
@@ -418,7 +461,10 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Value {
 }
 fn main() -> ExitCode {
     if std::env::args().any(|a| a == "--help") {
-        println!("{USAGE}");
+        println!(
+            "{USAGE}\nCompletion search flags, as in check-den:\n{}",
+            completion_flags::HELP
+        );
         return ExitCode::SUCCESS;
     }
     let result = (|| {
@@ -911,6 +957,73 @@ mod completion_tests {
         )
         .unwrap();
         assert!(export(&stable, &args).unwrap_err().contains("completion"));
+    }
+    #[test]
+    fn completion_limits_and_search_flags_agree_with_the_rust_api() {
+        let args = |extra: &[&str]| {
+            let mut a = vec!["root", "--verification", "checks"];
+            a.extend(extra);
+            parse(a.into_iter().map(str::to_owned))
+        };
+        // The default oracle allowance is the planner's own: 4,096 for
+        // completion, 256 for stable, as in the Rust API.
+        let default = args(&[]).unwrap();
+        assert_eq!(default.options.max_oracle_calls, None);
+        assert_eq!(default.options.completion_oracle_calls(), 4096);
+        assert_eq!(default.options.stable_oracle_calls(), 256);
+        assert_eq!(default.options.sweep_questions, Some(16));
+        assert_eq!(
+            args(&["--sweep-questions", "none"])
+                .unwrap()
+                .options
+                .sweep_questions,
+            None
+        );
+        assert_eq!(
+            args(&["--sweep-questions", "4"])
+                .unwrap()
+                .options
+                .sweep_questions,
+            Some(4)
+        );
+        assert!(args(&["--sweep-questions", "x"]).is_err());
+        let explicit = args(&["--max-oracle-calls", "7"]).unwrap();
+        assert_eq!(explicit.options.completion_oracle_calls(), 7);
+        assert_eq!(explicit.options.stable_oracle_calls(), 7);
+        // check-den's flags, defaults and validation.
+        let searched = args(&[
+            "--completion-prune",
+            "--completion-split-depth",
+            "8",
+            "--completion-force",
+        ])
+        .unwrap();
+        assert!(searched.completion.prune && searched.completion.force);
+        assert_eq!(
+            (
+                searched.completion.split_depth,
+                searched.completion.split_branches
+            ),
+            (8, 512)
+        );
+        assert!(
+            args(&["--completion-force"])
+                .err()
+                .unwrap()
+                .contains("split-depth")
+        );
+        assert!(
+            args(&["--completion-probe-work", "1"])
+                .err()
+                .unwrap()
+                .contains("explore")
+        );
+        // They reach the planner's options for a completion verification.
+        let text = format!("input raw();relation h();h():-raw();{V}");
+        let s = SourceFile::new("file:///completion.den", 1, text.as_str());
+        let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
+        let (code, j) = export(&p, &searched).unwrap();
+        assert_eq!(code, 0, "{j}");
     }
     #[test]
     fn completion_refuses_an_output_whose_relation_has_no_tuples() {

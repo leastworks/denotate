@@ -153,6 +153,9 @@ impl Reservations {
             leftover: Duration::ZERO,
         }
     }
+    fn planned(&self, key: &Bucket) -> bool {
+        self.slots.contains_key(key)
+    }
     fn start(&mut self, key: Bucket) -> Duration {
         let slot = self.slots.get_mut(&key).expect("planned pruning scope");
         slot.started = true;
@@ -412,6 +415,18 @@ pub(super) fn view_using(
     } else {
         "property"
     };
+    // A plan question's own scope may need a share no verification query
+    // reserved (no selected decisions): it uses the unpruned reduction.
+    if !cache
+        .lock()
+        .unwrap()
+        .reservations
+        .planned(&(scope, context))
+    {
+        return Ok(View::Reduced(Arc::new(
+            search_free::optional(cone, caller_budget)?.0.cone,
+        )));
+    }
     // H views extend the same frozen scope's W-pruned view. No H proof
     // can enter the W cache or a classification query without H.
     let base_started = Instant::now();

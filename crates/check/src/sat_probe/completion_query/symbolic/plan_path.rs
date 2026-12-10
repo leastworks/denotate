@@ -45,46 +45,70 @@ pub enum PathForced {
     Forced(Vec<(GroundAtom, bool)>),
     Inconclusive(Inconclusive),
 }
+/// How a plan question treats the hypothesis H. An ordinary proof settles a
+/// step without H's cone; a choice under H keeps it for both of its checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanHypothesis {
+    /// R is the question's roots: H's equations enter only through a
+    /// dependency of one of them.
+    Omitted,
+    /// H's equations are in R and its truth is left open (check 2).
+    Unconstrained,
+    /// H's equations are in R and H holds (check 1).
+    Holds,
+}
+impl PlanHypothesis {
+    fn holds(self) -> bool {
+        self == Self::Holds
+    }
+}
 impl Engine {
     /// A permitted assignment whose computation takes the path's outcomes.
     pub fn plan_reachable(&self, path: &PlanPath) -> Result<Search<Observation>> {
         self.scoped().plan_reachable_in(path)
     }
     /// An assignment of W(P) with an interpretation of E(R) in which the
-    /// outcomes and literals hold, with H when `hypothesis`. R is `scope`, the
-    /// atoms of the outcomes and literals, and H when the verification has one.
-    /// A literal may name an input.
+    /// outcomes and literals hold. R is `scope` and the atoms of the outcomes
+    /// and literals, with H as `hypothesis` says. A literal may name an input.
     pub fn plan_exists(
         &self,
         path: &PlanPath,
         scope: &[GroundAtom],
         literals: &[(GroundAtom, bool)],
-        hypothesis: bool,
+        hypothesis: PlanHypothesis,
     ) -> Result<Search<Observation>> {
         self.scoped()
             .plan_exists_in(path, scope, literals, hypothesis)
     }
-    /// An assignment of W(P) with no such interpretation without H: `None`
-    /// proves every assignment of the path has one.
+    /// An assignment of W(P) with no such interpretation, H's truth left
+    /// open: `None` proves every assignment of the path has one. `hypothesis`
+    /// is `Omitted` for an ordinary proof, `Unconstrained` for check 2.
     pub fn plan_total(
         &self,
         path: &PlanPath,
         scope: &[GroundAtom],
         literals: &[(GroundAtom, bool)],
+        hypothesis: PlanHypothesis,
         options: &CheckOptions,
     ) -> Result<Search<Observation>> {
-        self.scoped().plan_total_in(path, scope, literals, options)
+        if hypothesis.holds() {
+            return Err(CheckError::InvalidRequest(
+                "a totality question leaves H's truth open",
+            ));
+        }
+        self.scoped()
+            .plan_total_in(path, scope, literals, hypothesis, options)
     }
     /// The derived `targets` with one value over every assignment of W(P) and
-    /// every interpretation of E(R) with the literals (and H when
-    /// `hypothesis`); R includes the targets. This alone covers only
+    /// every interpretation of E(R) with the literals (H as `hypothesis`
+    /// says); R includes the targets. This alone covers only
     /// assignments that have one: pair it with `plan_total` to cover the path.
     pub fn plan_forced(
         &self,
         path: &PlanPath,
         scope: &[GroundAtom],
         literals: &[(GroundAtom, bool)],
-        hypothesis: bool,
+        hypothesis: PlanHypothesis,
         targets: &[GroundAtom],
     ) -> Result<PathForced> {
         self.scoped()
@@ -217,6 +241,178 @@ impl Engine {
             Ok(s.solve(&[], &pins)?.then(|| s.world()).transpose()?)
         })
     }
+    /// Classification existence on a path: an assignment of W(P) whose
+    /// classification equations have no interpretation (without H). The
+    /// outcomes constrain only the assignment. Like every path question
+    /// here, a direct cover (or pair) search: `max_worlds` bounds it and
+    /// the encoder uses the configured pruning views, but checker splitting
+    /// and forcing do not apply.
+    pub fn plan_classification_gap(
+        &self,
+        path: &PlanPath,
+        options: &CheckOptions,
+    ) -> Result<Search<Observation>> {
+        let this = self.scoped();
+        let (cone, h) = this.classification_parts("plan classification existence")?;
+        this.plan_gap_in(
+            path,
+            "completion plan classification existence",
+            &cone,
+            false,
+            None,
+            h,
+            options,
+        )
+    }
+    /// Classification ambiguity on a path: an assignment of W(P) with two
+    /// H-models of its classification equations that differ on a selected
+    /// decision. Both share the assignment; earlier choices under H do not
+    /// constrain them.
+    pub fn plan_classification_pair(
+        &self,
+        path: &PlanPath,
+    ) -> Result<Search<(Observation, Vec<GroundAtom>)>> {
+        let this = self.scoped();
+        let (cone, _) = this.classification_parts("plan classification ambiguity")?;
+        let members = this.classification.as_ref().unwrap().1.clone();
+        this.plan_pair_in(
+            path,
+            "completion plan classification ambiguity",
+            &cone,
+            Some(&members),
+        )
+    }
+    /// Processing existence on a path: an accepted assignment of W(P) (its
+    /// classification equations have an H-model) with no H-model of the whole
+    /// program. Without H every assignment counts and the whole program is
+    /// asked without H.
+    pub fn plan_processing_gap(
+        &self,
+        path: &PlanPath,
+        options: &CheckOptions,
+    ) -> Result<Search<Observation>> {
+        let this = self.scoped();
+        let cone = this.cone.clone();
+        match this.classification.clone() {
+            Some((classification, _, h)) => this.plan_gap_in(
+                path,
+                "completion plan processing existence",
+                &cone,
+                true,
+                Some(&classification),
+                h,
+                options,
+            ),
+            None => this.plan_gap_in(
+                path,
+                "completion plan processing existence",
+                &cone,
+                false,
+                None,
+                usize::MAX,
+                options,
+            ),
+        }
+    }
+    /// Processing ambiguity on a path: an assignment of W(P) with two
+    /// H-models of the whole program (models without H when there is none)
+    /// that differ on a selected decision.
+    pub fn plan_processing_pair(
+        &self,
+        path: &PlanPath,
+    ) -> Result<Search<(Observation, Vec<GroundAtom>)>> {
+        let this = self.scoped();
+        let cone = this.cone.clone();
+        this.plan_pair_in(path, "completion plan processing ambiguity", &cone, None)
+    }
+
+    fn classification_parts(&self, what: &'static str) -> Result<(Arc<Cone>, usize)> {
+        let _ = what;
+        match &self.classification {
+            Some((c, _, h)) => Ok((c.clone(), *h)),
+            None => Err(CheckError::InvalidRequest(
+                "a classification question requires a hypothesis",
+            )),
+        }
+    }
+    /// An assignment of W(P) (with an H-model of `candidate`, if any) on
+    /// which `target`, with H when `hypothesis`, has no interpretation.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_gap_in(
+        &self,
+        path: &PlanPath,
+        phase: &'static str,
+        target: &Cone,
+        hypothesis: bool,
+        candidate: Option<&Cone>,
+        h: usize,
+        options: &CheckOptions,
+    ) -> Result<Search<Observation>> {
+        self.symbolic_search_in(&path.inputs, phase, 1, |s| {
+            let reach = path_pins(s, path)?;
+            let encoded = s.encode(target, hypothesis)?;
+            let candidate = candidate.map(|c| s.encode(c, true)).transpose()?;
+            let selector = s.gate()?;
+            let mut active = vec![selector];
+            active.extend(candidate.as_ref().map(|c| c.gate));
+            loop {
+                if !s.solve(&active, &reach)? {
+                    return Ok(None);
+                }
+                s.run
+                    .budget
+                    .room(s.stats.rounds, options.max_worlds, phase, "worlds")?;
+                s.stats.rounds += 1;
+                let world = s.world()?;
+                let pins = s.pins(&world)?;
+                if !s.solve(&[encoded.gate], &pins)? {
+                    return Ok(Some(world));
+                }
+                let values = s.values(target, &encoded)?;
+                let cube = cover(
+                    target,
+                    &values,
+                    (hypothesis && h < values.len()).then_some(h),
+                    s.run.budget,
+                )?;
+                s.exclude(selector, &cube)?;
+            }
+        })
+    }
+    /// An assignment of W(P) with two models of `cone` under H that differ
+    /// on a selected decision (inside `members`, if any).
+    fn plan_pair_in(
+        &self,
+        path: &PlanPath,
+        phase: &'static str,
+        cone: &Cone,
+        members: Option<&BTreeSet<GroundAtom>>,
+    ) -> Result<Search<(Observation, Vec<GroundAtom>)>> {
+        let hypothesis = self.classification.is_some();
+        self.symbolic_search_in(&path.inputs, phase, 1, |s| {
+            let pins = path_pins(s, path)?;
+            let a = s.encode(cone, hypothesis)?;
+            let b = s.encode(cone, hypothesis)?;
+            let differ = s.difference_selected(cone, &a, &b, members, true)?;
+            if !s.solve(&[a.gate, b.gate, differ], &pins)? {
+                return Ok(None);
+            }
+            let world = s.world()?;
+            let first = s.values(cone, &a)?;
+            let second = s.values(cone, &b)?;
+            let differing = cone
+                .atoms
+                .iter()
+                .enumerate()
+                .filter(|(i, atom)| {
+                    !cone.input[*i] && first[*i] != second[*i] && self.compared(atom, members)
+                })
+                .map(|(_, atom)| atom.clone())
+                .take(16)
+                .collect();
+            Ok(Some((world, differing)))
+        })
+    }
     fn plan_reachable_in(&self, path: &PlanPath) -> Result<Search<Observation>> {
         self.symbolic_search_in(&path.inputs, "completion plan path", 1, |s| {
             let pins = path_pins(s, path)?;
@@ -228,12 +424,12 @@ impl Engine {
         path: &PlanPath,
         scope: &[GroundAtom],
         literals: &[(GroundAtom, bool)],
-        hypothesis: bool,
+        hypothesis: PlanHypothesis,
     ) -> Result<Search<Observation>> {
         let (cone, assumed) = self.plan_question(path, scope, literals, hypothesis)?;
         self.symbolic_search_in(&path.inputs, "completion plan existence", 1, |s| {
             let mut pins = path_pins(s, path)?;
-            let encoded = s.encode(&cone, hypothesis)?;
+            let encoded = s.encode(&cone, hypothesis.holds())?;
             pins.extend(interpretation_pins(s, &encoded, &assumed));
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
@@ -246,10 +442,11 @@ impl Engine {
         path: &PlanPath,
         scope: &[GroundAtom],
         literals: &[(GroundAtom, bool)],
+        hypothesis: PlanHypothesis,
         options: &CheckOptions,
     ) -> Result<Search<Observation>> {
         let phase = "completion plan totality";
-        let (cone, assumed) = self.plan_question(path, scope, literals, false)?;
+        let (cone, assumed) = self.plan_question(path, scope, literals, hypothesis)?;
         // An input literal constrains the assignment: a cover must keep it
         // even where no producer reads the input.
         let required: Cube = assumed
@@ -290,7 +487,7 @@ impl Engine {
         path: &PlanPath,
         scope: &[GroundAtom],
         literals: &[(GroundAtom, bool)],
-        hypothesis: bool,
+        hypothesis: PlanHypothesis,
         targets: &[GroundAtom],
     ) -> Result<PathForced> {
         let roots: Vec<GroundAtom> = scope.iter().chain(targets).cloned().collect();
@@ -302,7 +499,7 @@ impl Engine {
             .collect();
         let search = self.symbolic_search_in(&path.inputs, "completion plan forcing", 1, |s| {
             let mut pins = path_pins(s, path)?;
-            let encoded = s.encode(&cone, hypothesis)?;
+            let encoded = s.encode(&cone, hypothesis.holds())?;
             pins.extend(interpretation_pins(s, &encoded, &assumed));
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
@@ -349,7 +546,8 @@ impl Engine {
             Search::NotAnalysed => unreachable!(),
         })
     }
-    /// The cone of the scope, the outcomes and the literals (and H), and the
+    /// The cone of the scope, the outcomes and the literals (and H unless
+    /// omitted), and the
     /// literals that must hold in an interpretation: outcomes first. An atom
     /// that sparse grounding omitted is false.
     fn plan_question(
@@ -357,9 +555,9 @@ impl Engine {
         path: &PlanPath,
         scope: &[GroundAtom],
         literals: &[(GroundAtom, bool)],
-        hypothesis: bool,
+        hypothesis: PlanHypothesis,
     ) -> Result<(Cone, Vec<(Option<usize>, bool)>)> {
-        if hypothesis && self.classification.is_none() {
+        if hypothesis != PlanHypothesis::Omitted && self.classification.is_none() {
             return Err(CheckError::InvalidRequest(
                 "a plan question under H requires a hypothesis",
             ));
@@ -379,7 +577,13 @@ impl Engine {
                 roots.push(a.clone());
             }
         }
-        if let Some((c, _, h)) = &self.classification {
+        // An ordinary proof certifies its step on its own cone; a choice
+        // under H keeps H's equations for both checks.
+        if let Some((c, _, h)) = self
+            .classification
+            .as_ref()
+            .filter(|_| hypothesis != PlanHypothesis::Omitted)
+        {
             if let Some(h) = c.atoms.get(*h) {
                 roots.push(h.clone());
             }

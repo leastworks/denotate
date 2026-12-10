@@ -46,7 +46,7 @@ fn an_ambiguous_control_is_refused_with_its_differing_decision() {
         panic!("an ambiguous decision blocks export")
     };
     assert!(
-        matches!(problems.as_slice(), [Problem::Ambiguous { differing }] if !differing.is_empty()),
+        matches!(problems.as_slice(), [Problem::Ambiguous { differing, .. }] if !differing.is_empty()),
         "{problems:#?}"
     );
 }
@@ -94,6 +94,7 @@ fn the_expected_field_pair_settles_a_field_only_with_the_escape() {
             &tagged,
             std::slice::from_ref(&atom),
             &[(atom.clone(), true)],
+            PlanHypothesis::Unconstrained,
             &Default::default(),
         )
         .unwrap()
@@ -118,7 +119,7 @@ fn the_expected_field_pair_settles_a_field_only_with_the_escape() {
             &pinned,
             std::slice::from_ref(&atom),
             &[(atom.clone(), value)],
-            false,
+            PlanHypothesis::Unconstrained,
         )
         .unwrap()
         .decided()
@@ -157,7 +158,12 @@ fn the_expected_field_pair_settles_a_field_only_with_the_escape() {
         };
         let h = ground(&off, "recognized", &[]);
         let off_accepts = e
-            .plan_exists(&off_path, std::slice::from_ref(&h), &[], true)
+            .plan_exists(
+                &off_path,
+                std::slice::from_ref(&h),
+                &[],
+                PlanHypothesis::Holds,
+            )
             .unwrap()
             .decided();
         assert_eq!(verdict == Verdict::Accepted, off_accepts, "{w:?}");
@@ -171,7 +177,7 @@ fn the_expected_field_pair_settles_a_field_only_with_the_escape() {
                 .collect();
             let scope: Vec<GroundAtom> = literals.iter().map(|(a, _)| a.clone()).collect();
             assert!(
-                e.plan_exists(&off_path, &scope, &literals, true)
+                e.plan_exists(&off_path, &scope, &literals, PlanHypothesis::Holds)
                     .unwrap()
                     .decided(),
                 "{w:?}"
@@ -204,7 +210,7 @@ fn a_field_whose_own_value_can_fail_its_format_is_not_settled_true() {
     // With enough calls to reach check 2, the choice is refused.
     let p = loaded(&fixture("valid"));
     let options = Options {
-        max_oracle_calls: 4096,
+        max_oracle_calls: Some(4096),
         ..settling(&p, &["accepted_field"])
     };
     let Build::Problems(problems) = build(&p, &options) else {
@@ -231,6 +237,7 @@ fn a_field_whose_own_value_can_fail_its_format_is_not_settled_true() {
             &PlanPath::default(),
             std::slice::from_ref(&atom),
             &[(atom.clone(), true)],
+            PlanHypothesis::Unconstrained,
             &Default::default(),
         )
         .unwrap()
@@ -252,7 +259,7 @@ fn a_field_whose_own_value_can_fail_its_format_is_not_settled_true() {
                 &pinned,
                 std::slice::from_ref(&atom),
                 &[(atom.clone(), value)],
-                false
+                PlanHypothesis::Unconstrained
             )
             .unwrap()
             .decided(),
@@ -263,7 +270,9 @@ fn a_field_whose_own_value_can_fail_its_format_is_not_settled_true() {
 }
 
 /// The larger controls, reported: `GUARDED_SCHEMA_DEN=path` plans another
-/// program. Prints each outcome and its cost; no plan is required.
+/// program. For the default search and psf (prune, split 8, force), prints
+/// the first witness, cutoff or split with its time, then the outcome. No
+/// plan is required; timing is a measurement, never a threshold.
 #[test]
 #[ignore = "report on the larger guarded-schema controls"]
 fn the_larger_controls_report() {
@@ -283,13 +292,18 @@ fn the_larger_controls_report() {
     };
     for (name, text) in programs {
         let p = loaded(&text);
-        for calls in [256, 4096] {
-            let started = std::time::Instant::now();
+        for (search, split) in [("default", 0), ("psf", 8)] {
             let options = Options {
-                max_oracle_calls: calls,
+                completion_search: CheckOptions {
+                    prune: split > 0,
+                    split_depth: split,
+                    force: split > 0,
+                    ..Default::default()
+                },
                 ..settling(&p, DECISIONS)
             };
-            let built = Planner::prepare(
+            let started = std::time::Instant::now();
+            let (built, events) = Planner::prepare(
                 &p.corpus,
                 &p.domains,
                 &p.keys,
@@ -298,8 +312,13 @@ fn the_larger_controls_report() {
                 Default::default(),
             )
             .unwrap()
-            .build(&options)
+            .build_with_events(&options)
             .unwrap();
+            let useful = events.iter().find(|e| {
+                e.what.starts_with("witness")
+                    || e.what.starts_with("probe cutoff")
+                    || e.what.starts_with("split on")
+            });
             let summary = match &built {
                 Build::Ready(plan) => format!(
                     "ready, {} splits, {} calls",
@@ -313,19 +332,31 @@ fn the_larger_controls_report() {
                             path,
                             facts,
                             unsettled,
+                            diagnosis,
                             ..
                         } => format!(
-                            "blocked at {:?}: {} open; {:?}",
+                            "blocked at {:?}: {} open; {:?}; diagnosis {:?}",
                             path.iter().map(|(a, v)| (label(a), *v)).collect::<Vec<_>>(),
                             facts.len(),
                             unsettled
                                 .iter()
                                 .filter(|(_, w)| !matches!(w, Unsettled::BothValues))
                                 .map(|(f, w)| (
-                                    f.iter().map(label).collect::<Vec<_>>(),
+                                    f.len(),
                                     format!("{w:?}").chars().take(40).collect::<String>()
                                 ))
-                                .collect::<Vec<_>>()
+                                .collect::<Vec<_>>(),
+                            diagnosis.as_ref().map(|(q, c)| (q, c.phase, c.resource))
+                        ),
+                        Problem::Undecided {
+                            path,
+                            question,
+                            cause,
+                        } => format!(
+                            "undecided {question} at {} outcomes: {} {}",
+                            path.len(),
+                            cause.phase,
+                            cause.resource
                         ),
                         other => format!("{other:.200?}"),
                     })
@@ -333,8 +364,17 @@ fn the_larger_controls_report() {
                     .join("; "),
                 other => format!("{other:.300?}"),
             };
+            for e in events
+                .iter()
+                .filter(|e| e.what.starts_with("calls exhausted") || e.what.starts_with("done"))
+            {
+                eprintln!("  {:?} {}", e.at, e.what);
+            }
+            let split = events.iter().find(|e| e.what.starts_with("split on"));
             eprintln!(
-                "GUARDED {name} [{calls} calls]: {:?} {summary:.2000}",
+                "GUARDED {name} [{search}]: first {:?}; first split at {:?}; final after {:?}: {summary:.1500}",
+                useful.map(|e| (&e.what, e.at)),
+                split.map(|e| e.at),
                 started.elapsed()
             );
         }

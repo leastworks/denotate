@@ -640,6 +640,10 @@ impl Engine {
                 "classification totality requires a hypothesis",
             ));
         }
+        // Over all of W the configured search applies, splits included.
+        if path.is_empty() {
+            return this.symbolic_no_meaning(true, true, options, 1);
+        }
         let inputs: RuntimePath = path
             .iter()
             .filter(|(a, _)| this.input_relations.contains(&a.relation))
@@ -772,9 +776,10 @@ impl Engine {
 #[derive(Debug, Clone)]
 pub enum PathAmbiguity {
     /// A confirmed pair; the atoms in which its interpretations differ (inputs
-    /// excluded, in atom order, bounded).
+    /// excluded, in atom order, bounded), and the input assignment both share.
     Pair {
         differing: Vec<GroundAtom>,
+        observation: Observation,
     },
     /// No such pair in the region.
     None,
@@ -792,6 +797,7 @@ impl Engine {
         path: &RuntimePath,
         outputs: Option<&BTreeSet<GroundAtom>>,
         cap: Option<(u64, u64)>,
+        options: &CheckOptions,
     ) -> Result<PathAmbiguity> {
         let scoped = self.scoped();
         let capped;
@@ -810,13 +816,17 @@ impl Engine {
             .filter(|(a, _)| this.input_relations.contains(&a.relation))
             .map(|(a, v)| (a.clone(), *v))
             .collect();
-        let options = CheckOptions::default();
         let search = match outputs {
             None => {
                 if this.classification.is_none() {
                     return Ok(PathAmbiguity::None);
                 }
-                this.symbolic_pair_in(&inputs, true, true, &options, 1)?
+                // Over all of W the configured search applies, splits included.
+                if inputs.is_empty() {
+                    this.symbolic_pair(true, true, options, 1)?
+                } else {
+                    this.symbolic_pair_in(&inputs, true, true, options, 1)?
+                }
             }
             Some(targets) => {
                 let limits = this.shared_limits(1);
@@ -867,12 +877,66 @@ impl Engine {
                     .collect();
                 differing.sort_by_key(|a| !compared(a));
                 differing.truncate(16);
-                PathAmbiguity::Pair { differing }
+                PathAmbiguity::Pair {
+                    differing,
+                    observation: pair.first.observation(),
+                }
             }
             Search::None => PathAmbiguity::None,
             Search::Inconclusive(c) => PathAmbiguity::Inconclusive(c),
             Search::NotAnalysed => unreachable!(),
         })
+    }
+}
+impl Engine {
+    /// This engine set up for one planning invocation with the completion
+    /// search options, as checking sets itself up: the pruning cache when
+    /// `prune`, forcing and a branch report when splitting. Every question
+    /// asked of the result uses that configuration.
+    pub fn planning_configured(&self, options: &CheckOptions) -> Result<Engine> {
+        let mut e = self.clone();
+        e.forcing = options.force && options.split_depth > 0;
+        if options.prune {
+            let mut cache = pruning::Cache::for_engine(self);
+            if options.split_depth > 0 {
+                cache.enable_trials(self);
+                if self.limits.completion_exploration {
+                    cache.readonly = true;
+                }
+            }
+            e.pruning = Some(Arc::new(std::sync::Mutex::new(cache)));
+        }
+        if options.split_depth > 0 || options.force {
+            e.branches = Some(Arc::new(std::sync::Mutex::new(BranchReport::default())));
+        }
+        if options.prune && !(self.limits.completion_exploration && options.split_depth > 0) {
+            if e.classification.is_some() {
+                pruning::prepare(&e, true)?;
+            }
+            pruning::prepare(&e, false)?;
+        }
+        Ok(e)
+    }
+    /// What a configured engine's split searches recorded so far.
+    pub fn planning_branches(&self) -> Option<BranchReport> {
+        self.branches.as_ref().map(|b| b.lock().unwrap().clone())
+    }
+    /// A copy whose questions share at most `solves` solves and stop by
+    /// `until`, inside this engine's own allowance and deadline: a bounded
+    /// probe. Its time cutoff is reported as a deadline of its own phase.
+    pub fn planning_probe(&self, solves: usize, until: std::time::Instant) -> Engine {
+        let mut caps = self.config.clone();
+        caps.max_solves = caps.max_solves.min(solves);
+        let mut e = self.sub_scope(caps);
+        e.limits.run_deadline = Some(match e.limits.run_deadline {
+            Some(d) => d.min(until),
+            None => until,
+        });
+        e
+    }
+    /// This engine's per-question solve allowance.
+    pub fn planning_solves(&self) -> usize {
+        self.config.max_solves
     }
 }
 impl Engine {

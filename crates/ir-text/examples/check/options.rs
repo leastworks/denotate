@@ -8,10 +8,7 @@ pub struct Options {
     pub sat: bool,
     pub sat_query_limits: denotate_check::stable_query::QueryLimits,
     pub sat_check_options: denotate_check::stable_query::CheckOptions,
-    pub completion_prune: bool,
-    pub completion_force: bool,
-    pub completion_split_depth: usize,
-    pub completion_split_branches: usize,
+    pub completion: super::completion_flags::CompletionFlags,
     pub completion_circular_support: bool,
     pub completion_dead_producers: bool,
     pub completion_full_models: bool,
@@ -106,7 +103,9 @@ pub fn help() -> String {
         writeln!(text, "  {flag} N (default {value})").unwrap();
     }
     text.push_str("\nExperimental SAT checking (default engine: bdd):\n  --engine bdd|sat\n  --sat-meaning full|cone|uniqueness|none (default full; uniqueness/none keep exit 2)\n  --sat-split RELATION (optional exactly-one input relation hint)\n  --sat-max-pin-candidates N (default 256; 0 disables)\n  --sat-max-pin-work N (default --max-work)\n  --sat-max-split-candidates N (default 8; 0 disables)\n  --sat-max-split-members N (default 32)\n  --sat-max-split-work N (default --max-work; ranking only)\n  --sat-max-worlds N (default 100000)\n  --sat-max-tuples N (default 5000000)\n  --sat-max-solves N (default 100000)\n  --sat-max-refinements N (default 100000)\n  --sat-max-polls N (default 100000000)\n  --sat-max-conflicts N (default 1000000000)\n  --sat-max-propagations N (default 10000000000)\nSAT checks empty and at_most_one, all fixed obligations, and whole-program meaning (cone: existence plus obligations in their upstream cones).\nOther symbolic obligations and notices are explicitly not analysed.\nCompletion SAT also uses --empty-examples N|all to bound confirmed-failure triage per obligation (all continues until query limits).\n");
-    text.push_str("\nCompletion verifications use --engine sat --sat-meaning full. Rejections are allowed unless no_rejections is selected.\n  --completion-explore (no implicit scheduling slices; invocation timeout and explicit limits still apply)\n  --completion-probe-work N (exploration unsplit probe, default 256000000; 0 skips)\n  --completion-force (opt-in branch constants; requires splits; default off; answers SAT from cached models with a sampled 1% re-solve)\n  --completion-cache-shadow (forcing solves every query; the cache only compares)\n  --completion-full-shortlist (trial every shortlisted split candidate; default stops at the first that cuts in every child)\n  --completion-retire-lift-gates (opt-in: release each cube-lifting gate after use; bounds solve assumptions in long cover loops)\n  --completion-prune (opt-in common-equations pruning; default off)\n  --completion-split-depth N (opt-in input/formula partition depth; default 0/off)\n  --completion-split-branches N (maximum partition leaves per question; default 512)\n  --completion-full-models (explicit full interpretations; default evidence is projected and bounded)\n  --completion-size-lfp (opt-in diagnostic least-fixpoint comparison; off with verbose/JSON alone)\n  --completion-circular-support (opt-in advisory; completion verifications only)\n  --completion-dead-producers (opt-in advisory for dead classification links)\n");
+    text.push_str("\nCompletion verifications use --engine sat --sat-meaning full. Rejections are allowed unless no_rejections is selected.\n");
+    text.push_str(super::completion_flags::HELP);
+    text.push_str("  --completion-full-models (explicit full interpretations; default evidence is projected and bounded)\n  --completion-size-lfp (opt-in diagnostic least-fixpoint comparison; off with verbose/JSON alone)\n  --completion-circular-support (opt-in advisory; completion verifications only)\n  --completion-dead-producers (opt-in advisory for dead classification links)\n");
     text.push_str(
         "\nBDD limits apply per operation/query. SAT CLI defaults use a shared 120000 ms run deadline,\n\
         5000000 atoms, 7000000 rules, 50000000 dependencies and 2000000000 work per operation.\n\
@@ -129,10 +128,7 @@ impl Options {
             sat_query_limits: Default::default(),
             sat_split: None,
             sat_check_options: Default::default(),
-            completion_prune: false,
-            completion_force: false,
-            completion_split_depth: 0,
-            completion_split_branches: 512,
+            completion: Default::default(),
             completion_circular_support: false,
             completion_dead_producers: false,
             completion_full_models: false,
@@ -166,6 +162,17 @@ impl Options {
                 ));
             }
             let mut value = || args.next().ok_or((2, format!("{option} requires a value")));
+            let mut text = || value().map_err(|(_, m)| m);
+            if super::completion_flags::apply(
+                &option,
+                &mut text,
+                &mut options.completion,
+                &mut options.limits,
+            )
+            .map_err(|m| (2, m))?
+            {
+                continue;
+            }
             match option.as_str() {
                 "--engine" => {
                     options.sat = match value()?.as_str() {
@@ -233,32 +240,6 @@ impl Options {
                     }
                 }
                 "--validate-all-assumptions" => options.validate_all_assumptions = true,
-                "--completion-prune" => options.completion_prune = true,
-                "--completion-force" => options.completion_force = true,
-                "--completion-explore" => options.limits.completion_exploration = true,
-                "--completion-cache-shadow" => options.limits.completion_cache_enforce = false,
-                "--completion-full-shortlist" => options.limits.completion_full_shortlist = true,
-                "--completion-retire-lift-gates" => {
-                    options.limits.completion_retire_lift_gates = true
-                }
-                "--completion-probe-work" => {
-                    options.limits.completion_probe_work = value()?.parse().map_err(|_| {
-                        (
-                            2,
-                            "--completion-probe-work requires a nonnegative integer".into(),
-                        )
-                    })?
-                }
-                "--completion-split-depth" | "--completion-split-branches" => {
-                    let n = value()?
-                        .parse::<usize>()
-                        .map_err(|_| (2, format!("{option} requires a nonnegative integer")))?;
-                    if option == "--completion-split-depth" {
-                        options.completion_split_depth = n;
-                    } else {
-                        options.completion_split_branches = n;
-                    }
-                }
                 "--completion-circular-support" => options.completion_circular_support = true,
                 "--completion-full-models" => options.completion_full_models = true,
                 "--completion-dead-producers" => options.completion_dead_producers = true,
@@ -425,18 +406,8 @@ impl Options {
         if options.profile_conditions && options.profile_memory.is_none() {
             return Err((2, "--profile-conditions requires --profile-memory".into()));
         }
-        if options.completion_force && options.completion_split_depth == 0 {
-            return Err((
-                2,
-                "--completion-force requires a positive --completion-split-depth".into(),
-            ));
-        }
-        if seen.contains("--completion-probe-work") && !options.limits.completion_exploration {
-            return Err((
-                2,
-                "--completion-probe-work requires --completion-explore".into(),
-            ));
-        }
+        super::completion_flags::validate(&options.completion, &options.limits, &seen)
+            .map_err(|m| (2, m))?;
         if options.sat {
             super::sat_policy::apply(&mut options.limits, &mut options.sat_query_limits, &seen);
             super::sat_policy::checks(&mut options.sat_check_options, &seen);

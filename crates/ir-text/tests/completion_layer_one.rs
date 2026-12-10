@@ -1,5 +1,5 @@
 //! Layer 1 controls (harness in `layer_one/mod.rs`): descriptor-free plans,
-//! every free variable given, checked against the checker and structurally.
+//! every free variable supplied, checked against the checker and structurally.
 mod layer_one;
 use denotate_plan::{
     Options, Order,
@@ -8,10 +8,10 @@ use denotate_plan::{
 use layer_one::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The stip example: a message slot admitted by a block, a task applying
+/// The slot example: a message slot admitted by a block, a task applying
 /// when it holds yes, and the task's port read into the workspace only where
 /// the task computed it.
-const STIP: &str = "
+const SLOT: &str = "
     sort Element; sort Value; sort Block; sort Task; sort Output;
     relation candidate(element: Element, value: Value);
     relation block_holds(block: Block);
@@ -22,37 +22,37 @@ const STIP: &str = "
     port_candidate(E, V) :- whole_output(_, _, E), candidate(E, V);
     input message_value(element: Element, value: Value) within candidate;
     input field_result(element: Element, value: Value) within port_candidate;
-    relation given(element: Element);
-    given(E) :- block_gives(B, E), block_holds(B);
+    relation expected(element: Element);
+    expected(E) :- block_gives(B, E), block_holds(B);
     relation precondition_holds(task: Task);
     relation task_applies(task: Task);
     task_applies(T) :- block_triggers(B, T), block_holds(B), precondition_holds(T);
     relation computes(element: Element);
     computes(E) :- whole_output(_, T, E), task_applies(T);
     relation element_value(element: Element, value: Value);
-    element_value(E, V) :- given(E), message_value(E, V);
+    element_value(E, V) :- expected(E), message_value(E, V);
     element_value(E, V) :- computes(E), field_result(E, V);
-    const stip_requested, stip_decision: Element;
+    const slot_requested, slot_decision: Element;
     const yes, no, approve, decline: Value;
-    const s_root: Block; const compute_stip: Task; const compute_stip_out: Output;
-    candidate(stip_requested, yes); candidate(stip_requested, no);
-    candidate(stip_decision, approve); candidate(stip_decision, decline);
+    const s_root: Block; const compute_slot: Task; const compute_slot_out: Output;
+    candidate(slot_requested, yes); candidate(slot_requested, no);
+    candidate(slot_decision, approve); candidate(slot_decision, decline);
     block_holds(s_root);
-    block_gives(s_root, stip_requested);
-    block_triggers(s_root, compute_stip);
-    precondition_holds(compute_stip) :- element_value(stip_requested, yes);
-    whole_output(compute_stip_out, compute_stip, stip_decision);
+    block_gives(s_root, slot_requested);
+    block_triggers(s_root, compute_slot);
+    precondition_holds(compute_slot) :- element_value(slot_requested, yes);
+    whole_output(compute_slot_out, compute_slot, slot_decision);
     verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }";
 
 #[test]
 fn a_skipped_writer_leaves_the_workspace_empty_whatever_its_port() {
-    let p = loaded(STIP);
+    let p = loaded(SLOT);
     let plan = ready(&p, &Options::default());
     assert!(validate_all(&p, &plan) > 0);
     // The workspace value waits for computes.
-    let computes = key(&p, "computes", &["stip_decision"]);
+    let computes = key(&p, "computes", &["slot_decision"]);
     for v in ["approve", "decline"] {
-        let id = key(&p, "element_value", &["stip_decision", v]);
+        let id = key(&p, "element_value", &["slot_decision", v]);
         let waits = steps_of(plan.root()).into_iter().any(|s| {
             matches!(s, Step::Compute { fact, prerequisites, .. } if *fact == id && prerequisites.contains(&computes))
         });
@@ -61,7 +61,7 @@ fn a_skipped_writer_leaves_the_workspace_empty_whatever_its_port() {
     let e = prepared(&p);
     let mut skipped = 0;
     for w in permitted(&e) {
-        if w[&ground(&p, "message_value", &["stip_requested", "yes"])] {
+        if w[&ground(&p, "message_value", &["slot_requested", "yes"])] {
             continue;
         }
         skipped += 1;
@@ -72,7 +72,7 @@ fn a_skipped_writer_leaves_the_workspace_empty_whatever_its_port() {
             .collect();
         let run = plan.execute(&inputs, Order::Semantic, 1 << 20).unwrap();
         for v in ["approve", "decline"] {
-            assert!(!run.values[&key(&p, "element_value", &["stip_decision", v])]);
+            assert!(!run.values[&key(&p, "element_value", &["slot_decision", v])]);
         }
     }
     assert!(skipped > 0);
@@ -81,13 +81,13 @@ fn a_skipped_writer_leaves_the_workspace_empty_whatever_its_port() {
 /// k4 and its variants (see completion_recorded.rs), descriptor-free: the
 /// review answer is a free variable read next to its guard.
 const FUNDING: &str = "
-    input mti_200(); input f_carried(); input f_ten(); input review_result();
-    relation f_given(); relation f_readable(); relation f_is_ten();
-    f_readable() :- f_carried(), f_given();
+    input code_200(); input f_carried(); input f_ten(); input review_result();
+    relation f_expected(); relation f_readable(); relation f_is_ten();
+    f_readable() :- f_carried(), f_expected();
     f_is_ten() :- f_readable(), f_ten();
-    relation funding(); funding() :- mti_200(), f_is_ten();
-    relation auth(); auth() :- !mti_200();
-    f_given() :- funding();
+    relation funding(); funding() :- code_200(), f_is_ten();
+    relation auth(); auth() :- !code_200();
+    f_expected() :- funding();
     relation leaf(); leaf() :- funding(); leaf() :- auth();
     relation review_applies(); review_applies() :- funding();
     relation outcome(); outcome() :- review_applies(), review_result();
@@ -105,14 +105,14 @@ fn controls() -> Vec<(&'static str, String, &'static str, &'static [&'static str
     let third = k4b
         .replace(
             "relation leaf();",
-            "input g(); relation third(); third() :- mti_200(), g(); relation leaf(); leaf() :- third();",
+            "input g(); relation third(); third() :- code_200(), g(); relation leaf(); leaf() :- third();",
         )
-        .replace("funding() :- mti_200(), f_is_ten();", "funding() :- mti_200(), !g(), f_is_ten();");
+        .replace("funding() :- code_200(), f_is_ten();", "funding() :- code_200(), !g(), f_is_ten();");
     vec![
-        ("k4", FUNDING.to_owned(), "outcome", &["f_given"]),
-        ("k4b direct", k4b, "outcome", &["f_given"]),
-        ("k4b indirect", k4b_indirect, "outcome", &["f_given"]),
-        ("third 200 schema", third, "outcome", &["f_given"]),
+        ("k4", FUNDING.to_owned(), "outcome", &["f_expected"]),
+        ("k4b direct", k4b, "outcome", &["f_expected"]),
+        ("k4b indirect", k4b_indirect, "outcome", &["f_expected"]),
+        ("third 200 schema", third, "outcome", &["f_expected"]),
         (
             "two admissions",
             "input ten(); input review_result();
@@ -198,7 +198,7 @@ fn slots(text: &str, flags: &[&str]) -> String {
 /// The controls under v8: raw message flags guard their cycles directly, so
 /// no settled derived fact separates the runs; with slot reading rules each
 /// flag is read through a derived fact and the plan is complete. The k4
-/// family's slots cover only the MTI flag: its field flags stay raw and guard
+/// family's slots cover only the code flag: its field flags stay raw and guard
 /// the admission (fully slotted Funding is the next test).
 const BLOCKED_WITH_RAW_FLAGS: &[&str] = &[
     "k4",
@@ -220,10 +220,10 @@ fn descriptor_free_controls_keep_layer_one() {
     let mut failures = vec![];
     let mut all = controls();
     let flags: BTreeMap<&str, &[&str]> = BTreeMap::from([
-        ("k4", &["mti_200"][..]),
-        ("k4b direct", &["mti_200"][..]),
-        ("k4b indirect", &["mti_200"][..]),
-        ("third 200 schema", &["mti_200", "g"][..]),
+        ("k4", &["code_200"][..]),
+        ("k4b direct", &["code_200"][..]),
+        ("k4b indirect", &["code_200"][..]),
+        ("third 200 schema", &["code_200", "g"][..]),
         ("two admissions", &["ten"][..]),
         ("provisional false under negation", &["x", "y", "z"][..]),
         (
@@ -274,9 +274,9 @@ fn funding_keeps_its_admission_when_the_wire_observations_have_slots() {
         "leaf() :- funding();",
         "leaf() :- funding(), review_applies(), review_result();",
     );
-    let p = loaded(&slots(&text, &["mti_200", "f_carried", "f_ten"]));
+    let p = loaded(&slots(&text, &["code_200", "f_carried", "f_ten"]));
     let options = Options {
-        hypothesis_settles: Some(BTreeSet::from([key(&p, "f_given", &[]).relation])),
+        hypothesis_settles: Some(BTreeSet::from([key(&p, "f_expected", &[]).relation])),
         ..Options::default()
     };
     let plan = ready(&p, &options);

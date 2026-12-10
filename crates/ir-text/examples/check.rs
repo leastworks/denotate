@@ -1,4 +1,6 @@
 //! Load a den.root closure and execute its explicit verifications.
+#[path = "support/completion_flags.rs"]
+mod completion_flags;
 #[path = "support/sat_policy.rs"]
 mod sat_policy;
 use denotate_check::{
@@ -344,10 +346,13 @@ fn check_program(
         sat_query_limits,
         sat_split,
         mut sat_check_options,
-        completion_prune,
-        completion_force,
-        completion_split_depth,
-        completion_split_branches,
+        completion:
+            completion_flags::CompletionFlags {
+                prune: completion_prune,
+                force: completion_force,
+                split_depth: completion_split_depth,
+                split_branches: completion_split_branches,
+            },
         completion_circular_support,
         completion_dead_producers,
         completion_full_models,

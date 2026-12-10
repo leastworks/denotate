@@ -17,6 +17,9 @@ mod runner;
 mod tests;
 // Reuse CLI limit validation and defaults; no second limit policy.
 #[allow(dead_code)]
+#[path = "support/completion_flags.rs"]
+mod completion_flags;
+#[allow(dead_code)]
 #[path = "support/sat_policy.rs"]
 mod sat_policy;
 type Failure = (u8, String);

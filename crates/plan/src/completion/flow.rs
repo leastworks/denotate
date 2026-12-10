@@ -1,12 +1,14 @@
 //! One planner loop (plan 010): a whole-program plan for one verification.
 //! On each path the loop settles derived facts from their rules once the
-//! facts those rules test are settled, proves constants with H unconstrained,
+//! facts those rules test are settled, proves constants on their own cones,
 //! settles designated facts under H (checks 1 and 2), and otherwise branches
 //! on a settled derived fact. Free inputs are read, never branched on. Arms
 //! that settle the same stuck facts join, and the rest is planned once.
 use super::*;
 use crate::build::{Work, room};
-use denotate_check::completion_query::{PathForced, PathFormula, PathTerm, PlanPath, Search};
+use denotate_check::completion_query::{
+    PathForced, PathFormula, PathTerm, PlanHypothesis, PlanPath, Search,
+};
 use denotate_check::{Inconclusive, Polarity};
 use denotate_ir::RuleKey;
 use std::rc::Rc;
@@ -27,8 +29,8 @@ pub enum Step {
         definition: Expression,
         sources: BTreeSet<RuleKey>,
     },
-    /// A value proved for every run reaching this step: with H unconstrained,
-    /// or directly under H for a designated fact (`hypothesis`).
+    /// A value proved for every run reaching this step: on its own cone, or
+    /// directly under H for a designated fact (`hypothesis`).
     Settle {
         fact: AtomKey,
         value: bool,
@@ -162,6 +164,8 @@ pub enum Problem {
         reason: Blocked,
         /// Why proofs could not settle groups of these facts on the path.
         unsettled: Vec<(Vec<AtomKey>, Unsettled)>,
+        /// A processing question that was cut off on this path.
+        diagnosis: Option<(&'static str, Inconclusive)>,
     },
     /// A run on this complete path whose computed values contradict the
     /// whole program's equations (accepted, or without a hypothesis).
@@ -169,18 +173,45 @@ pub enum Problem {
         path: PathFacts,
         observation: denotate_check::Observation,
     },
-    Inconclusive {
+    /// A question this path needed was cut off by its limit.
+    Undecided {
         path: PathFacts,
+        question: &'static str,
         cause: Inconclusive,
     },
-    /// A permitted assignment whose classification equations have no
-    /// interpretation.
-    NoMeaning(denotate_check::Observation),
-    /// A permitted assignment with two interpretations under H that differ on
-    /// a selected decision; `differing` names facts where they differ.
-    Ambiguous {
-        differing: Vec<AtomKey>,
+    /// A permitted assignment reaching the path whose classification
+    /// equations have no interpretation.
+    NoMeaning {
+        path: PathFacts,
+        observation: denotate_check::Observation,
     },
+    /// Two interpretations under H of one assignment reaching the path differ
+    /// on a selected decision; `differing` names facts where they differ.
+    Ambiguous {
+        path: PathFacts,
+        differing: Vec<AtomKey>,
+        observation: Option<denotate_check::Observation>,
+    },
+    /// An accepted assignment reaching this blocked path with no model of the
+    /// whole program under H (without H: no model at all).
+    ProcessingNoMeaning {
+        path: PathFacts,
+        observation: denotate_check::Observation,
+    },
+    /// Two whole-program models under H of one assignment reaching this
+    /// blocked path that differ on a selected decision.
+    ProcessingAmbiguous {
+        path: PathFacts,
+        differing: Vec<AtomKey>,
+        observation: denotate_check::Observation,
+    },
+}
+/// A step of the build, timed from its start (a measurement, never a test
+/// threshold).
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub at: std::time::Duration,
+    pub what: String,
 }
 /// Why a proof left a group of facts open on a path.
 #[derive(Debug, Clone)]
@@ -191,6 +222,8 @@ pub enum Unsettled {
     BothValues,
     /// The designated facts failed check 1 or check 2 under H.
     HypothesisChecks,
+    /// The proof question was cut off by its limit.
+    Inconclusive(Inconclusive),
 }
 #[derive(Debug)]
 pub enum Build {
@@ -243,6 +276,41 @@ struct State {
     acceptance_asked: bool,
     /// Rejection is established on H's cone for every run of the path.
     rejected: bool,
+    /// Classification existence and ambiguity are answered for every
+    /// assignment of the path (region by region, through joins).
+    certified: bool,
+    /// Classification existence is proved for every assignment reaching this
+    /// path: a check 2 here or on an ancestor found an interpretation in a
+    /// scope holding H's equations, or every arm of a join was covered.
+    existence: bool,
+    /// The last sweep of optional proofs stopped at its budget.
+    paused: bool,
+    /// Open facts when a split by rules alone was last sought and none found.
+    structural_none: Option<usize>,
+    /// Literals under H with a check 2 counterexample on this path. Later
+    /// choices only add constraints, so they stay refused; a new arm starts
+    /// afresh.
+    refused: BTreeSet<(A, bool)>,
+    /// Literals under H attempted since S last grew (`order.len()`): check 1
+    /// disagreed or a check was cut off. Check 1's scope grows with S, so
+    /// they are asked again once S does.
+    attempted: BTreeMap<(A, bool), usize>,
+    /// The discovery's candidates under H, for the S (`order.len()`) they
+    /// were found in.
+    discovered: Option<(usize, Vec<(GroundAtom, bool)>)>,
+}
+/// What taking a split leaves: a joined path to continue, or the arms'
+/// finished block (`None`: a problem was recorded).
+enum Taken {
+    Continue(State, Vec<Step>),
+    Done(Option<Block>),
+}
+/// The classification questions on a path's assignments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Certified {
+    Yes,
+    Finding,
+    Undecided,
 }
 struct Arm {
     state: State,
@@ -262,6 +330,29 @@ struct Flow<'e> {
     splits: usize,
     problems: Vec<Problem>,
     omitted: usize,
+    /// Classification questions answered for every permitted assignment.
+    existence_known: bool,
+    ambiguity_known: bool,
+    start: Instant,
+    events: &'e mut Vec<Event>,
+    /// Checker questions asked, by kind.
+    asked: BTreeMap<&'static str, usize>,
+    /// The path being planned and the last question asked, for a limit.
+    at: PathFacts,
+    last: &'static str,
+    deferred_noted: bool,
+    /// Calls made when the current sweep of optional proofs began.
+    sweep: usize,
+    /// A taken split's arms finish their proofs without yielding.
+    finishing: bool,
+    /// Proof questions by kind and literal, with the path of each ask: the
+    /// work repeated across paths, for the scheduling comparison.
+    ledger: BTreeMap<(&'static str, Vec<(AtomKey, Option<bool>)>), Vec<(PathFacts, bool)>>,
+    /// Propagating a split candidate's trial arm.
+    trial: bool,
+    /// Classification existence questions answered by earlier evidence, by
+    /// source.
+    reused: BTreeMap<&'static str, usize>,
 }
 
 impl Planner<'_> {
@@ -269,14 +360,22 @@ impl Planner<'_> {
     /// the program; no output list is needed. Facts of the relations in
     /// `options.hypothesis_settles` may be settled under H.
     pub fn build(&self, options: &Options) -> Result<Build> {
-        match self.build_inner(options) {
-            Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
-                Ok(Build::Inconclusive(e))
-            }
-            other => other,
-        }
+        Ok(self.build_with_events(options)?.0)
     }
-    fn build_inner(&self, options: &Options) -> Result<Build> {
+    /// As `build`, with the timed steps of the build: probe answers and
+    /// cutoffs, splits, witnesses and undecided questions, in order.
+    pub fn build_with_events(&self, options: &Options) -> Result<(Build, Vec<Event>)> {
+        let mut events = vec![];
+        let build = match self.build_inner(options, &mut events) {
+            Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
+                Build::Inconclusive(e)
+            }
+            other => other?,
+        };
+        Ok((build, events))
+    }
+    fn build_inner(&self, options: &Options, events: &mut Vec<Event>) -> Result<Build> {
+        let start = Instant::now();
         let engine = match q::Engine::prepare_for_planning(
             self.corpus,
             &self.domains,
@@ -387,6 +486,10 @@ impl Planner<'_> {
             }
         }
         let hypothesis = hypothesis.map(|h| index[&h]);
+        let engine = engine.planning_configured(&q::CheckOptions {
+            max_worlds: options.meaning.max_worlds,
+            ..options.completion_search.clone()
+        })?;
         let mut flow = Flow {
             engine: &engine,
             options,
@@ -399,17 +502,33 @@ impl Planner<'_> {
             splits: 0,
             problems: vec![],
             omitted: 0,
+            existence_known: hypothesis.is_none(),
+            ambiguity_known: hypothesis.is_none(),
+            start,
+            events,
+            asked: BTreeMap::new(),
+            at: vec![],
+            last: "preparation",
+            deferred_noted: false,
+            sweep: 0,
+            finishing: false,
+            ledger: BTreeMap::new(),
+            trial: false,
+            reused: BTreeMap::new(),
         };
-        if let Err(cause) = flow.classification()? {
-            flow.record(Problem::Inconclusive {
-                path: vec![],
-                cause,
-            });
+        if let Err(e) = flow.probe() {
+            return flow.stopped(e);
         }
         if !flow.problems.is_empty() {
             return Ok(Build::Problems(flow.problems));
         }
-        let root = flow.plan(flow.entry(), vec![], 0)?;
+        let root = match flow.plan(flow.entry(), vec![], 0) {
+            Ok(root) => root,
+            Err(e) => return flow.stopped(e),
+        };
+        let asked = format!("done: {:?}", flow.asked);
+        flow.event(asked);
+        flow.repeats();
         if !flow.problems.is_empty() {
             return Ok(Build::Problems(flow.problems));
         }
@@ -463,6 +582,13 @@ impl Flow<'_> {
             failed: BTreeMap::new(),
             acceptance_asked: false,
             rejected: false,
+            certified: false,
+            existence: false,
+            paused: false,
+            structural_none: None,
+            refused: BTreeSet::new(),
+            attempted: BTreeMap::new(),
+            discovered: None,
         };
         for (a, f) in self.facts.iter().enumerate() {
             if f.input {
@@ -477,27 +603,37 @@ impl Flow<'_> {
     /// The loop on one path. `None`: a problem was recorded.
     fn plan(&mut self, mut s: State, mut steps: Vec<Step>, depth: usize) -> Result<Option<Block>> {
         loop {
+            self.at = self.path_facts(&s);
             if let Err(cause) = self.propagate(&mut s, &mut steps)? {
-                self.record(Problem::Inconclusive {
+                let cause = self.soft(cause)?;
+                self.record(Problem::Undecided {
                     path: self.path_facts(&s),
+                    question: "settlement",
                     cause,
                 });
                 return Ok(None);
             }
             if s.open == 0 && !self.rejected(&s) {
-                if let Err(cause) = self.whole_program(&s)? {
-                    self.record(Problem::Inconclusive {
-                        path: self.path_facts(&s),
-                        cause,
-                    });
-                    return Ok(None);
-                }
+                let traced = match self.whole_program(&s)? {
+                    Ok(traced) => traced,
+                    Err(cause) => {
+                        let cause = self.soft(cause)?;
+                        self.record(Problem::Undecided {
+                            path: self.path_facts(&s),
+                            question: "whole-program equations",
+                            cause,
+                        });
+                        return Ok(None);
+                    }
+                };
+                self.certify(&s, false, traced)?;
                 return Ok(Some(Block {
                     steps,
                     end: End::Complete,
                 }));
             }
             if self.rejected(&s) {
+                self.obligations(&s)?;
                 return Ok(Some(Block {
                     steps,
                     end: End::Rejected,
@@ -510,69 +646,156 @@ impl Flow<'_> {
             } else {
                 None
             };
+            // A paused sweep: a split whose arm settles facts by rules alone
+            // first; otherwise the proofs resume.
+            if s.paused {
+                if limit.is_some() || s.structural_none == Some(s.open) {
+                    continue;
+                }
+                match self.structural(&s)? {
+                    Some(split) => match self.take(s, steps, split, depth)? {
+                        Taken::Continue(next, more) => {
+                            s = next;
+                            steps = more;
+                            continue;
+                        }
+                        Taken::Done(block) => return Ok(block),
+                    },
+                    None => {
+                        s.structural_none = Some(s.open);
+                        continue;
+                    }
+                }
+            }
             let chosen = match limit {
                 Some(_) => None,
                 None => match self.choose(&s)? {
                     Ok(c) => c,
                     Err(cause) => {
-                        self.record(Problem::Inconclusive {
+                        let cause = self.soft(cause)?;
+                        self.record(Problem::Undecided {
                             path: self.path_facts(&s),
+                            question: "split trial",
                             cause,
                         });
                         return Ok(None);
                     }
                 },
             };
-            let Some((on, arms)) = chosen else {
-                self.blocked(&s, limit.unwrap_or(Blocked::NoSplit));
+            let Some(split) = chosen else {
+                self.blocked(&s, limit.unwrap_or(Blocked::NoSplit))?;
                 return Ok(None);
             };
-            self.splits += 1;
-            let feasible: Vec<&Arm> = arms.iter().flatten().collect();
-            let rejects = feasible.iter().any(|a| self.rejected(&a.state));
-            let mut joined: Option<BTreeSet<A>> = None;
-            for a in &feasible {
-                joined = Some(match joined {
-                    None => a.settled.clone(),
-                    Some(j) => j.intersection(&a.settled).copied().collect(),
-                });
+            match self.take(s, steps, split, depth)? {
+                Taken::Continue(next, more) => {
+                    s = next;
+                    steps = more;
+                }
+                Taken::Done(block) => return Ok(block),
             }
-            // Only the stuck cycles' facts join; what they feed is planned once
-            // after the join.
-            let cyclic = self.cyclic(&s)?;
-            let joined: BTreeSet<A> = joined
-                .unwrap_or_default()
-                .intersection(&cyclic)
-                .copied()
-                .collect();
-            if !rejects && !joined.is_empty() {
-                self.join(&mut s, &mut steps, on, arms, &joined)?;
-                continue;
-            }
-            let [t, f] = arms;
-            let mut blocks = [None, None];
-            let mut ok = true;
-            for (slot, arm) in blocks.iter_mut().zip([t, f]) {
-                if let Some(arm) = arm {
-                    match self.plan(arm.state, arm.steps, depth + 1)? {
-                        Some(b) => *slot = Some(Box::new(b)),
-                        None => ok = false,
-                    }
+        }
+    }
+    /// Take a split: join its arms when they settle the same stuck cycle,
+    /// otherwise plan each feasible arm on its own.
+    fn take(
+        &mut self,
+        mut s: State,
+        mut steps: Vec<Step>,
+        (on, mut arms): (A, [Option<Arm>; 2]),
+        depth: usize,
+    ) -> Result<Taken> {
+        // A trial arm stops at its sweep budget. Once its split is taken, it
+        // finishes its proofs, so the join sees what each arm settles.
+        for arm in arms.iter_mut().flatten() {
+            if arm.state.paused {
+                self.at = self.path_facts(&arm.state);
+                self.finishing = true;
+                let finished = self.propagate(&mut arm.state, &mut arm.steps);
+                self.finishing = false;
+                if let Err(cause) = finished? {
+                    self.soft(cause)?;
                 }
             }
-            if !ok {
-                return Ok(None);
-            }
-            let [when_true, when_false] = blocks;
-            return Ok(Some(Block {
-                steps,
-                end: End::Branch {
-                    on: self.facts[on].key.clone(),
-                    when_true,
-                    when_false,
-                },
-            }));
+            arm.settled = arm.state.order[s.order.len()..].iter().copied().collect();
         }
+        if self.splits == 0 {
+            let (mut computed, mut proved, mut under_h) = (0, 0, 0);
+            for step in &steps {
+                match step {
+                    Step::Compute { .. } => computed += 1,
+                    Step::Settle {
+                        hypothesis: true, ..
+                    } => under_h += 1,
+                    Step::Settle { .. } => proved += 1,
+                    Step::Join { .. } => {}
+                }
+            }
+            self.event(format!(
+                "settled before the first split: {} ({computed} by rules, {proved} by proof, {under_h} under H; {} open)",
+                computed + proved + under_h,
+                s.open
+            ));
+        }
+        self.splits += 1;
+        let label = format!("split on {:?}", self.facts[on].key.relation);
+        self.event(label);
+        let feasible: Vec<&Arm> = arms.iter().flatten().collect();
+        let rejects = feasible.iter().any(|a| self.rejected(&a.state));
+        let mut joined: Option<BTreeSet<A>> = None;
+        for a in &feasible {
+            joined = Some(match joined {
+                None => a.settled.clone(),
+                Some(j) => j.intersection(&a.settled).copied().collect(),
+            });
+        }
+        // Only the stuck cycles' facts join; what they feed is planned once
+        // after the join.
+        let cyclic = self.cyclic(&s)?;
+        let joined: BTreeSet<A> = joined
+            .unwrap_or_default()
+            .intersection(&cyclic)
+            .copied()
+            .collect();
+        if !rejects && !joined.is_empty() {
+            // Certification keeps the arms' input regions apart while
+            // execution shares the continuation: the continuation is
+            // certified only if every feasible arm is.
+            if !s.certified {
+                let mut all = true;
+                for arm in arms.iter().flatten() {
+                    all &= self.certify(&arm.state, true, false)? == Certified::Yes;
+                }
+                s.certified = all;
+            }
+            // Existence evidence combines over the arms: the continuation
+            // is covered only if every feasible arm is.
+            s.existence |= arms.iter().flatten().all(|a| a.state.existence);
+            self.join(&mut s, &mut steps, on, arms, &joined)?;
+            return Ok(Taken::Continue(s, steps));
+        }
+        let [t, f] = arms;
+        let mut blocks = [None, None];
+        let mut ok = true;
+        for (slot, arm) in blocks.iter_mut().zip([t, f]) {
+            if let Some(arm) = arm {
+                match self.plan(arm.state, arm.steps, depth + 1)? {
+                    Some(b) => *slot = Some(Box::new(b)),
+                    None => ok = false,
+                }
+            }
+        }
+        if !ok {
+            return Ok(Taken::Done(None));
+        }
+        let [when_true, when_false] = blocks;
+        Ok(Taken::Done(Some(Block {
+            steps,
+            end: End::Branch {
+                on: self.facts[on].key.clone(),
+                when_true,
+                when_false,
+            },
+        })))
     }
     fn rejected(&self, s: &State) -> bool {
         s.rejected
@@ -580,7 +803,7 @@ impl Flow<'_> {
     /// On a complete path, every run the plan accepts (every run without a
     /// hypothesis) must satisfy the whole program's equations with the values
     /// it computes.
-    fn whole_program(&mut self, s: &State) -> Result<std::result::Result<(), Inconclusive>> {
+    fn whole_program(&mut self, s: &State) -> Result<std::result::Result<bool, Inconclusive>> {
         let mut path = self.path(s)?;
         let mut computed = vec![];
         for &a in &s.order {
@@ -591,53 +814,319 @@ impl Flow<'_> {
             ));
         }
         path.computed = computed;
-        self.call()?;
+        self.call("plan_violation")?;
         match self
             .engine
             .plan_violation(&path, self.hypothesis.is_some())?
         {
-            Search::None => {}
-            Search::Exists(observation) => self.record(Problem::NoWholeMeaning {
-                path: self.path_facts(s),
-                observation,
-            }),
-            Search::Inconclusive(c) => return Ok(Err(c)),
-            Search::NotAnalysed => unreachable!(),
-        }
-        Ok(Ok(()))
-    }
-    /// Classification no-meaning and ambiguity block export: asked once, over
-    /// every permitted assignment.
-    fn classification(&mut self) -> Result<std::result::Result<(), Inconclusive>> {
-        if self.hypothesis.is_none() {
-            return Ok(Ok(()));
-        }
-        self.call()?;
-        match self
-            .engine
-            .planning_classification_total(&q::RuntimePath::new(), &self.check_options())?
-        {
-            Search::None => {}
-            Search::Exists(w) => self.record(Problem::NoMeaning(w)),
-            Search::Inconclusive(c) => return Ok(Err(c)),
-            Search::NotAnalysed => unreachable!(),
-        }
-        self.call()?;
-        match self
-            .engine
-            .planning_ambiguity(&q::RuntimePath::new(), None, None)?
-        {
-            q::PathAmbiguity::None => {}
-            q::PathAmbiguity::Pair { differing } => {
-                let differing = differing
-                    .iter()
-                    .filter_map(|a| self.index.get(a).map(|i| self.facts[*i].key.clone()))
-                    .collect();
-                self.record(Problem::Ambiguous { differing })
+            Search::None => Ok(Ok(true)),
+            Search::Exists(observation) => {
+                self.record(Problem::NoWholeMeaning {
+                    path: self.path_facts(s),
+                    observation,
+                });
+                Ok(Ok(false))
             }
-            q::PathAmbiguity::Inconclusive(c) => return Ok(Err(c)),
+            Search::Inconclusive(c) => Ok(Err(c)),
+            Search::NotAnalysed => unreachable!(),
         }
-        Ok(Ok(()))
+    }
+    fn event(&mut self, what: String) {
+        self.events.push(Event {
+            at: self.start.elapsed(),
+            what,
+        });
+    }
+    /// A cutoff of an optional question leaves it open; the invocation's own
+    /// deadline stops the build.
+    fn soft(&self, cause: Inconclusive) -> Result<Inconclusive> {
+        if self.invocation_over() {
+            return Err(CheckError::deadline(
+                "plan construction",
+                self.work.limits.timeout,
+            ));
+        }
+        Ok(cause)
+    }
+    /// The engine for an optional question (a settlement proof, a check
+    /// under H, rejection, reachability, processing diagnosis): a share of the
+    /// time left, so one expensive question cannot spend the invocation. Its
+    /// cutoff leaves the question open.
+    fn optional(&self) -> q::Engine {
+        let time = (self.remaining() / 16).min(std::time::Duration::from_secs(2));
+        self.engine
+            .planning_probe(usize::MAX, Instant::now() + time)
+    }
+    /// Time left before the invocation's own deadline.
+    fn remaining(&self) -> std::time::Duration {
+        let limits = self.work.limits;
+        let local = limits.timeout.saturating_sub(self.work.start.elapsed());
+        match limits.run_deadline {
+            Some(d) => local.min(d.saturating_duration_since(Instant::now())),
+            None => local,
+        }
+    }
+    fn invocation_over(&self) -> bool {
+        self.remaining().is_zero()
+    }
+    /// A limit of the invocation (its deadline or a plan allowance) stops the
+    /// build: the operation and path it stopped are reported with every
+    /// finding so far.
+    fn stopped(&mut self, error: CheckError) -> Result<Build> {
+        let (phase, resource, details) = match error {
+            CheckError::Deadline { phase, details } => (phase, "deadline", details),
+            CheckError::LimitExceeded {
+                phase,
+                resource,
+                details,
+            } => (phase, resource, details),
+            other => return Err(other),
+        };
+        self.event(format!(
+            "stopped: {} by {resource}; asked {:?}",
+            self.last, self.asked
+        ));
+        self.repeats();
+        let p = Problem::Undecided {
+            path: self.at.clone(),
+            question: self.last,
+            cause: Inconclusive {
+                phase,
+                resource,
+                details,
+            },
+        };
+        self.record(p);
+        Ok(Build::Problems(std::mem::take(&mut self.problems)))
+    }
+    fn differing(&self, atoms: &[GroundAtom]) -> Vec<AtomKey> {
+        atoms
+            .iter()
+            .filter_map(|a| self.index.get(a).map(|i| self.facts[*i].key.clone()))
+            .collect()
+    }
+    /// The classification questions over every permitted assignment, on a
+    /// small share of the solve allowance. A witness is reported at once; a
+    /// conclusive answer covers every path; a cutoff leaves the question to
+    /// each complete or rejecting path, on the assignments reaching it.
+    fn probe(&mut self) -> Result<()> {
+        if self.hypothesis.is_none() {
+            return Ok(());
+        }
+        // A share of the solves and of the time left, each capped, so the
+        // planner keeps time to split whatever the runaway guards allow.
+        let solves = self
+            .options
+            .classification_probe
+            .unwrap_or((self.engine.planning_solves() / 8).clamp(1, 1024));
+        if solves == 0 {
+            self.event("probe skipped".into());
+            return Ok(());
+        }
+        let time = (self.remaining() / 8).min(std::time::Duration::from_secs(5));
+        let probe = self.engine.planning_probe(solves, Instant::now() + time);
+        let options = self.check_options();
+        self.call("planning_classification_total")?;
+        match probe.planning_classification_total(&q::RuntimePath::new(), &options)? {
+            Search::None => self.existence_known = true,
+            Search::Exists(observation) => {
+                self.event("witness: classification no-meaning".into());
+                self.record(Problem::NoMeaning {
+                    path: vec![],
+                    observation,
+                });
+                return Ok(());
+            }
+            // A probe cutoff, its own time share included, leaves the
+            // question to the paths.
+            Search::Inconclusive(c) => {
+                let c = self.soft(c)?;
+                self.event(format!(
+                    "probe cutoff: classification existence ({} {})",
+                    c.phase, c.resource
+                ));
+            }
+            Search::NotAnalysed => unreachable!(),
+        }
+        self.searched("classification existence");
+        self.call("planning_ambiguity")?;
+        match probe.planning_ambiguity(&q::RuntimePath::new(), None, None, &options)? {
+            q::PathAmbiguity::None => self.ambiguity_known = true,
+            q::PathAmbiguity::Pair {
+                differing,
+                observation,
+            } => {
+                self.event("witness: classification ambiguity".into());
+                let differing = self.differing(&differing);
+                self.record(Problem::Ambiguous {
+                    path: vec![],
+                    differing,
+                    observation: Some(observation),
+                });
+            }
+            q::PathAmbiguity::Inconclusive(c) => {
+                let c = self.soft(c)?;
+                self.event(format!(
+                    "probe cutoff: classification ambiguity ({} {})",
+                    c.phase, c.resource
+                ));
+            }
+        }
+        self.searched("classification ambiguity");
+        Ok(())
+    }
+    /// What the configured split search recorded, after a question.
+    fn searched(&mut self, question: &str) {
+        if let Some(r) = self.engine.planning_branches() {
+            self.event(format!(
+                "checker splits after {question}: {} splits, {} leaves, {} records",
+                r.splits,
+                r.leaves,
+                r.records.len() + r.omitted_records
+            ));
+        }
+    }
+    /// The classification questions a probe left open, on the assignments
+    /// reaching this complete, rejecting or blocked path. Whether a witness
+    /// was found.
+    fn obligations(&mut self, s: &State) -> Result<Certified> {
+        self.certify(s, false, false)
+    }
+    /// The classification questions on a path. `provisional`: a cutoff is
+    /// not recorded, since later paths can still cover these assignments.
+    /// `traced`: a complete leaf whose whole-program check passed, so its
+    /// values are an interpretation on every run where it computes H true.
+    /// Existence is asked only where no such evidence covers the path.
+    fn certify(&mut self, s: &State, provisional: bool, traced: bool) -> Result<Certified> {
+        let before = self.witnesses();
+        let undecided = self.undecided();
+        let mut open = false;
+        let h = self.hypothesis.map(|h| (h, s.known[h]));
+        // Without H, the trace covers every run; with H only those it
+        // computes accepted, so a mixed leaf leaves its rejected runs.
+        let (covered, remainder) = match h {
+            _ if self.existence_known => (Some("root"), None),
+            _ if s.existence => (Some("check 2"), None),
+            None if traced => (Some("trace"), None),
+            Some((_, Some(Known::Constant(true)))) if traced => (Some("trace"), None),
+            Some((h, Some(Known::Computed))) if traced => (None, Some(h)),
+            _ => (None, None),
+        };
+        if s.certified {
+            return Ok(Certified::Yes);
+        }
+        if let Some(source) = covered.filter(|s| *s != "root") {
+            *self.reused.entry(source).or_default() += 1;
+        }
+        if covered.is_some() && (self.ambiguity_known || s.rejected) {
+            return Ok(Certified::Yes);
+        }
+        let path = self.path(s)?;
+        let options = self.check_options();
+        if !self.deferred_noted {
+            self.deferred_noted = true;
+            self.event(format!(
+                "deferred questions: direct cover and pair search, max_worlds {}, pruning views as configured; no checker split or force",
+                options.max_worlds
+            ));
+        }
+        if covered.is_none() {
+            // A mixed leaf: only the runs it computes rejected remain.
+            let gap = match remainder {
+                Some(h) => {
+                    *self.reused.entry("trace, rejected runs asked").or_default() += 1;
+                    if self.facts[h].input {
+                        let mut rest = path.clone();
+                        rest.inputs.insert(self.facts[h].ground.clone(), false);
+                        rest
+                    } else {
+                        let mut rest = s.clone();
+                        rest.outcomes.push((h, false));
+                        self.path(&rest)?
+                    }
+                }
+                None => path.clone(),
+            };
+            self.call("plan_classification_gap")?;
+            match self.engine.plan_classification_gap(&gap, &options)? {
+                Search::None => {}
+                Search::Exists(observation) => {
+                    self.event("witness: classification no-meaning on a path".into());
+                    self.record(Problem::NoMeaning {
+                        path: self.path_facts(s),
+                        observation,
+                    });
+                }
+                Search::Inconclusive(c) if provisional => {
+                    self.soft(c)?;
+                    self.event("pending: classification existence".into());
+                    open = true;
+                }
+                Search::Inconclusive(c) => {
+                    let cause = self.soft(c)?;
+                    self.event("undecided: classification existence".into());
+                    self.record(Problem::Undecided {
+                        path: self.path_facts(s),
+                        question: "classification existence",
+                        cause,
+                    });
+                }
+                Search::NotAnalysed => unreachable!(),
+            }
+        }
+        // A rejecting path has no interpretation with H to compare.
+        if !self.ambiguity_known && !s.rejected {
+            self.at = self.path_facts(s);
+            self.call("plan_classification_pair")?;
+            match self.engine.plan_classification_pair(&path)? {
+                Search::None => {}
+                Search::Exists((observation, differing)) => {
+                    self.event("witness: classification ambiguity on a path".into());
+                    let differing = self.differing(&differing);
+                    self.record(Problem::Ambiguous {
+                        path: self.path_facts(s),
+                        differing,
+                        observation: Some(observation),
+                    });
+                }
+                Search::Inconclusive(c) if provisional => {
+                    self.soft(c)?;
+                    self.event("pending: classification ambiguity".into());
+                    open = true;
+                }
+                Search::Inconclusive(c) => {
+                    let cause = self.soft(c)?;
+                    self.event("undecided: classification ambiguity".into());
+                    self.record(Problem::Undecided {
+                        path: self.path_facts(s),
+                        question: "classification ambiguity",
+                        cause,
+                    });
+                }
+                Search::NotAnalysed => unreachable!(),
+            }
+        }
+        Ok(if self.witnesses() > before {
+            Certified::Finding
+        } else if open || self.undecided() > undecided {
+            Certified::Undecided
+        } else {
+            Certified::Yes
+        })
+    }
+    fn undecided(&self) -> usize {
+        self.problems
+            .iter()
+            .filter(|p| matches!(p, Problem::Undecided { .. }))
+            .count()
+            + self.omitted
+    }
+    fn witnesses(&self) -> usize {
+        self.problems
+            .iter()
+            .filter(|p| matches!(p, Problem::NoMeaning { .. } | Problem::Ambiguous { .. }))
+            .count()
+            + self.omitted
     }
     /// H on its own classification cone, once per path: no run with an
     /// interpretation making H true establishes rejection; none making it
@@ -656,15 +1145,20 @@ impl Flow<'_> {
             if !value && s.known[h].is_some() {
                 break;
             }
-            self.call()?;
-            match self.engine.plan_hypothesis(&path, value)? {
+            self.call("plan_hypothesis")?;
+            match self.optional().plan_hypothesis(&path, value)? {
                 Search::None if value => {
                     s.rejected = true;
                     break;
                 }
                 Search::None => self.settle_proved(s, h, true, false, steps),
                 Search::Exists(_) => {}
-                Search::Inconclusive(c) => return Ok(Err(c)),
+                // Not established here: the path continues, and its end
+                // answers for the assignments reaching it.
+                Search::Inconclusive(c) => {
+                    self.soft(c)?;
+                    break;
+                }
                 Search::NotAnalysed => unreachable!(),
             }
         }
@@ -677,7 +1171,55 @@ impl Flow<'_> {
             self.omitted += 1;
         }
     }
-    fn blocked(&mut self, s: &State, reason: Blocked) {
+    /// A path that cannot settle every fact. Where it may accept, the
+    /// checker's processing questions come first: an accepted assignment
+    /// with no whole-program model, or two models differing on a selected
+    /// decision, is the finding; otherwise the blocking facts and rules.
+    fn blocked(&mut self, s: &State, reason: Blocked) -> Result<()> {
+        // A classification failure on the arm is the finding.
+        if self.obligations(s)? == Certified::Finding {
+            return Ok(());
+        }
+        let mut diagnosis = None;
+        if !s.rejected {
+            let path = self.path(s)?;
+            let options = self.check_options();
+            self.call("plan_processing_gap")?;
+            match self.optional().plan_processing_gap(&path, &options)? {
+                Search::Exists(observation) => {
+                    self.event("witness: processing no-meaning".into());
+                    self.record(Problem::ProcessingNoMeaning {
+                        path: self.path_facts(s),
+                        observation,
+                    });
+                    return Ok(());
+                }
+                Search::None => {}
+                Search::Inconclusive(c) => {
+                    diagnosis = Some(("processing existence", self.soft(c)?));
+                }
+                Search::NotAnalysed => unreachable!(),
+            }
+            self.call("plan_processing_pair")?;
+            match self.optional().plan_processing_pair(&path)? {
+                Search::Exists((observation, differing)) => {
+                    self.event("witness: processing ambiguity".into());
+                    let differing = self.differing(&differing);
+                    self.record(Problem::ProcessingAmbiguous {
+                        path: self.path_facts(s),
+                        differing,
+                        observation,
+                    });
+                    return Ok(());
+                }
+                Search::None => {}
+                Search::Inconclusive(c) => {
+                    let c = self.soft(c)?;
+                    diagnosis.get_or_insert(("processing ambiguity", c));
+                }
+                Search::NotAnalysed => unreachable!(),
+            }
+        }
         let open: Vec<A> = (0..self.facts.len())
             .filter(|a| !self.facts[*a].input && s.known[*a].is_none())
             .collect();
@@ -708,8 +1250,10 @@ impl Flow<'_> {
             rules,
             reason,
             unsettled,
+            diagnosis,
         };
         self.record(p);
+        Ok(())
     }
     fn path_facts(&self, s: &State) -> PathFacts {
         s.outcomes
@@ -722,13 +1266,15 @@ impl Flow<'_> {
             .any(|(b, p)| matches!(s.known[*b], Some(Known::Constant(v)) if v != *p))
     }
 
-    /// Rules, then proofs with H unconstrained, then settling under H, until
+    /// Rules, then ordinary proofs, then settling under H, until
     /// nothing more settles. `Err`: a checker question was cut off.
     fn propagate(
         &mut self,
         s: &mut State,
         steps: &mut Vec<Step>,
     ) -> Result<std::result::Result<(), Inconclusive>> {
+        self.sweep = self.calls;
+        s.paused = false;
         loop {
             self.evaluate(s, steps)?;
             if s.open == 0 {
@@ -746,13 +1292,23 @@ impl Flow<'_> {
                 // A proof of H may have made rule bodies ready.
                 continue;
             }
+            // A sweep of optional proofs gets a fixed number of questions,
+            // then gives a split by rules alone its turn.
+            if self.swept() {
+                s.paused = true;
+                return Ok(Ok(()));
+            }
             match self.prove(s, steps)? {
                 Ok(true) => continue,
+                // The pass stopped at the sweep budget with components left.
+                Ok(false) if s.paused => return Ok(Ok(())),
                 Ok(false) => {}
                 Err(c) => return Ok(Err(c)),
             }
             match self.settle_under_hypothesis(s, steps)? {
                 Ok(true) => continue,
+                // Stopped at the sweep budget with candidates left.
+                Ok(false) if s.paused => return Ok(Ok(())),
                 Ok(false) => return Ok(Ok(())),
                 Err(c) => return Ok(Err(c)),
             }
@@ -1001,11 +1557,13 @@ impl Flow<'_> {
         }
         Ok(out)
     }
-    /// Proofs with H unconstrained, one open component at a time. For every
-    /// run of the path, E(R) with the outcomes and choices under H has an
+    /// Ordinary proofs, one open component at a time. For every run of the
+    /// path, E(R) with the outcomes and choices under H has an
     /// interpretation, and all of them agree on the forced facts. R is the
-    /// component, the outcomes, the choices and H (the checker adds the rest).
-    /// H itself is checked separately on its classification cone.
+    /// component, the outcomes and the choices, without H's cone unless they
+    /// depend on it: a local proof certifies the step, while classification
+    /// existence and ambiguity are certified on each path. H itself is
+    /// checked separately on its classification cone.
     fn prove(
         &mut self,
         s: &mut State,
@@ -1026,22 +1584,36 @@ impl Flow<'_> {
         // with two values there has two values in its own scope too: only
         // components holding a forced fact are asked on their own.
         let all = self.grounds(&groups.concat());
-        self.call()?;
-        let discovered: Option<BTreeSet<A>> = match self
-            .engine
-            .plan_forced(&path, &all, &assumed, false, &all)?
-        {
+        self.call("plan_forced")?;
+        let discovered: Option<BTreeSet<A>> = match self.optional().plan_forced(
+            &path,
+            &all,
+            &assumed,
+            PlanHypothesis::Omitted,
+            &all,
+        )? {
             PathForced::Forced(f) => Some(
                 f.iter()
                     .map(|(a, _)| self.index(a))
                     .collect::<Result<_>>()?,
             ),
-            // No run has an interpretation of every open fact together:
-            // nothing follows for one component.
+            // No run has an interpretation of every open fact together, or
+            // the question was cut off: nothing follows for one component.
             PathForced::Empty => None,
-            PathForced::Inconclusive(c) => return Ok(Err(c)),
+            PathForced::Inconclusive(c) => {
+                self.soft(c)?;
+                None
+            }
         };
+        let mut progress = false;
         for key in groups {
+            if key.iter().any(|a| s.known[*a].is_some()) {
+                continue;
+            }
+            if self.swept() {
+                s.paused = !progress;
+                break;
+            }
             if discovered
                 .as_ref()
                 .is_some_and(|d| !key.iter().any(|a| d.contains(a)))
@@ -1050,55 +1622,76 @@ impl Flow<'_> {
                 continue;
             }
             let targets = self.grounds(&key);
-            self.call()?;
-            let forced = match self
-                .engine
-                .plan_forced(&path, &targets, &assumed, false, &targets)?
-            {
+            self.asked_about("plan_forced", key.iter().map(|a| (*a, None)).collect());
+            self.call("plan_forced")?;
+            let forced = match self.optional().plan_forced(
+                &path,
+                &targets,
+                &assumed,
+                PlanHypothesis::Omitted,
+                &targets,
+            )? {
                 PathForced::Forced(f) => f,
                 PathForced::Empty => vec![],
-                PathForced::Inconclusive(c) => return Ok(Err(c)),
+                // The fact stays open; another split may still settle it.
+                PathForced::Inconclusive(c) => {
+                    let c = self.soft(c)?;
+                    s.failed.insert(key, Unsettled::Inconclusive(c));
+                    continue;
+                }
             };
             if forced.is_empty() {
                 // Both values, or no run with an interpretation: the totality
                 // question below names such a run.
-                self.call()?;
-                let why = match self.engine.plan_total(
+                self.asked_about("plan_total", key.iter().map(|a| (*a, None)).collect());
+                self.call("plan_total")?;
+                let why = match self.optional().plan_total(
                     &path,
                     &targets,
                     &assumed,
+                    PlanHypothesis::Omitted,
                     &self.check_options(),
                 )? {
                     Search::Exists(w) => Unsettled::NoInterpretation(w),
                     Search::None => Unsettled::BothValues,
-                    Search::Inconclusive(c) => return Ok(Err(c)),
+                    Search::Inconclusive(c) => Unsettled::Inconclusive(self.soft(c)?),
                     Search::NotAnalysed => unreachable!(),
                 };
                 s.failed.insert(key, why);
                 continue;
             }
-            self.call()?;
-            match self
-                .engine
-                .plan_total(&path, &targets, &assumed, &self.check_options())?
-            {
+            self.asked_about("plan_total", key.iter().map(|a| (*a, None)).collect());
+            self.call("plan_total")?;
+            match self.optional().plan_total(
+                &path,
+                &targets,
+                &assumed,
+                PlanHypothesis::Omitted,
+                &self.check_options(),
+            )? {
                 Search::None => {}
                 Search::Exists(w) => {
                     s.failed.insert(key, Unsettled::NoInterpretation(w));
                     continue;
                 }
-                Search::Inconclusive(c) => return Ok(Err(c)),
+                Search::Inconclusive(c) => {
+                    let c = self.soft(c)?;
+                    s.failed.insert(key, Unsettled::Inconclusive(c));
+                    continue;
+                }
                 Search::NotAnalysed => unreachable!(),
             }
+            // Settled facts are implied by the path and its choices, so the
+            // other components' proofs in this pass stay valid.
             for (atom, value) in forced {
                 let a = self.index(&atom)?;
                 if s.known[a].is_none() {
                     self.settle_proved(s, a, value, false, steps);
                 }
             }
-            return Ok(Ok(true));
+            progress = true;
         }
-        Ok(Ok(false))
+        Ok(Ok(progress))
     }
     /// Checks 1 and 2 of the design for the open designated facts.
     fn settle_under_hypothesis(
@@ -1115,51 +1708,109 @@ impl Flow<'_> {
         if open.is_empty() || s.failed.contains_key(&[vec![h], open.clone()].concat()) {
             return Ok(Ok(false));
         }
+        if self.swept() {
+            s.paused = true;
+            return Ok(Ok(false));
+        }
         let path = self.path(s)?;
-        let targets: Vec<GroundAtom> = open.iter().map(|a| self.facts[*a].ground.clone()).collect();
         // Discovery: the values every H-model on the path gives these facts
         // together. A candidate is installed only after both checks pass in
         // its own scope, one literal at a time, so each recorded proof is
-        // exactly the one validated.
-        self.call()?;
-        let candidates =
-            match self
-                .engine
-                .plan_forced(&path, &[], &self.literals(&s.assumed), true, &targets)?
-            {
-                PathForced::Forced(f) => f,
-                PathForced::Empty => vec![],
-                PathForced::Inconclusive(c) => return Ok(Err(c)),
-            };
+        // exactly the one validated. A sweep resumed in the same S reuses it.
+        let context = s.order.len();
+        let candidates = match &s.discovered {
+            Some((at, found)) if *at == context => found.clone(),
+            _ => {
+                let targets: Vec<GroundAtom> =
+                    open.iter().map(|a| self.facts[*a].ground.clone()).collect();
+                self.call("plan_forced")?;
+                let found = match self.optional().plan_forced(
+                    &path,
+                    &[],
+                    &self.literals(&s.assumed),
+                    PlanHypothesis::Holds,
+                    &targets,
+                )? {
+                    PathForced::Forced(f) => f,
+                    PathForced::Empty => vec![],
+                    PathForced::Inconclusive(c) => {
+                        let c = self.soft(c)?;
+                        s.failed
+                            .insert([vec![h], open].concat(), Unsettled::Inconclusive(c));
+                        return Ok(Ok(false));
+                    }
+                };
+                s.discovered = Some((context, found.clone()));
+                found
+            }
+        };
         let mut installed = false;
         for (atom, value) in candidates {
+            let a = self.index(&atom)?;
+            // A check 2 counterexample stands on this path; a check 1
+            // disagreement or a cutoff stands until S grows.
+            if s.known[a].is_some()
+                || s.refused.contains(&(a, value))
+                || s.attempted.get(&(a, value)) == Some(&s.order.len())
+            {
+                continue;
+            }
+            // The sweep budget: yield to a split by rules alone, and resume
+            // with the candidates left.
+            if self.swept() {
+                s.paused = true;
+                return Ok(Ok(installed));
+            }
             let assumed = self.literals(&s.assumed);
             let scope = std::slice::from_ref(&atom);
             // Check 1: some run of the path has an H-model, and all give L.
-            self.call()?;
-            match self
-                .engine
-                .plan_forced(&path, scope, &assumed, true, scope)?
-            {
+            self.asked_about("check 1", vec![(a, Some(value))]);
+            self.call("plan_forced")?;
+            match self.optional().plan_forced(
+                &path,
+                scope,
+                &assumed,
+                PlanHypothesis::Holds,
+                scope,
+            )? {
                 PathForced::Forced(f) if f.contains(&(atom.clone(), value)) => {}
-                PathForced::Forced(_) | PathForced::Empty => continue,
-                PathForced::Inconclusive(c) => return Ok(Err(c)),
+                PathForced::Forced(_) | PathForced::Empty => {
+                    s.attempted.insert((a, value), s.order.len());
+                    continue;
+                }
+                PathForced::Inconclusive(c) => {
+                    self.soft(c)?;
+                    s.attempted.insert((a, value), s.order.len());
+                    continue;
+                }
             }
-            // Check 2: with H unconstrained, every run of the path has an
-            // interpretation with the earlier choices and L.
+            // Check 2: with H's equations but its truth open, every run of
+            // the path has an interpretation with the earlier choices and L.
             let mut literals = assumed;
             literals.push((atom.clone(), value));
-            self.call()?;
-            match self
-                .engine
-                .plan_total(&path, scope, &literals, &self.check_options())?
-            {
-                Search::None => {}
-                Search::Exists(_) => continue,
-                Search::Inconclusive(c) => return Ok(Err(c)),
+            self.asked_about("check 2", vec![(a, Some(value))]);
+            self.call("plan_total")?;
+            match self.optional().plan_total(
+                &path,
+                scope,
+                &literals,
+                PlanHypothesis::Unconstrained,
+                &self.check_options(),
+            )? {
+                // Every run of the path has an interpretation holding H's
+                // equations: classification existence on the path.
+                Search::None => s.existence = true,
+                Search::Exists(_) => {
+                    s.refused.insert((a, value));
+                    continue;
+                }
+                Search::Inconclusive(c) => {
+                    self.soft(c)?;
+                    s.attempted.insert((a, value), s.order.len());
+                    continue;
+                }
                 Search::NotAnalysed => unreachable!(),
             }
-            let a = self.index(&atom)?;
             self.settle_proved(s, a, value, true, steps);
             installed = true;
         }
@@ -1169,15 +1820,84 @@ impl Flow<'_> {
         }
         Ok(Ok(installed))
     }
+    /// One search configuration for every checker question of the build.
     fn check_options(&self) -> q::CheckOptions {
         q::CheckOptions {
             max_worlds: self.options.meaning.max_worlds,
-            ..Default::default()
+            ..self.options.completion_search.clone()
         }
     }
-    fn call(&mut self) -> Result<()> {
-        room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
+    /// The current sweep of optional proofs has used its questions.
+    fn swept(&self) -> bool {
+        // A deterministic budget in questions, not time; `None` settles first.
+        !self.finishing
+            && self
+                .options
+                .sweep_questions
+                .is_some_and(|n| self.calls - self.sweep >= n)
+    }
+    /// Record a proof question about `literal` on the current path.
+    fn asked_about(&mut self, question: &'static str, literal: Vec<(A, Option<bool>)>) {
+        let literal = literal
+            .into_iter()
+            .map(|(a, v)| (self.facts[a].key.clone(), v))
+            .collect();
+        self.ledger
+            .entry((question, literal))
+            .or_default()
+            .push((self.at.clone(), self.trial));
+    }
+    /// Proof questions asked again: on the same path (a resumed sweep or a
+    /// trial), or on paths neither of which extends the other (sibling arms,
+    /// whose path constraints differ).
+    fn repeats(&mut self) {
+        let count = |trials: bool| {
+            let (mut asks, mut same, mut literals, mut sibling) = (0, 0, 0, 0);
+            for asked in self.ledger.values() {
+                let paths: Vec<&PathFacts> = asked
+                    .iter()
+                    .filter(|(_, trial)| trials || !trial)
+                    .map(|(p, _)| p)
+                    .collect();
+                asks += paths.len();
+                let distinct: BTreeSet<BTreeSet<(AtomKey, bool)>> =
+                    paths.iter().map(|p| p.iter().cloned().collect()).collect();
+                same += paths.len() - distinct.len();
+                let apart = distinct
+                    .iter()
+                    .filter(|p| distinct.iter().any(|q| !p.is_subset(q) && !q.is_subset(p)))
+                    .count();
+                if apart > 0 {
+                    literals += 1;
+                    sibling += apart - 1;
+                }
+            }
+            format!(
+                "{asks} asked; {same} repeated on the same path; {literals} literals asked on sibling paths, {sibling} extra asks there"
+            )
+        };
+        let (all, planned) = (count(true), count(false));
+        self.event(format!(
+            "proof questions about {} literals: {all}; outside split trials: {planned}",
+            self.ledger.len()
+        ));
+        self.event(format!(
+            "classification existence from earlier evidence: {:?}",
+            self.reused
+        ));
+    }
+    fn call(&mut self, question: &'static str) -> Result<()> {
+        self.last = question;
+        if let Err(e) = room(
+            self.calls,
+            self.options.completion_oracle_calls(),
+            "oracle calls",
+        ) {
+            self.event(format!("calls exhausted: {:?}", self.asked));
+            return Err(e);
+        }
         self.calls += 1;
+        *self.asked.entry(question).or_default() += 1;
         Ok(())
     }
     fn index(&self, atom: &GroundAtom) -> Result<A> {
@@ -1199,6 +1919,8 @@ impl Flow<'_> {
     }
     /// The checker's view of this path: the computation of each outcome.
     fn path(&mut self, s: &State) -> Result<PlanPath> {
+        // The path of the question about to be asked, for a limit.
+        self.at = self.path_facts(s);
         let mut needed = BTreeSet::new();
         let mut pending: Vec<A> = s.outcomes.iter().map(|(a, _)| *a).collect();
         while let Some(a) = pending.pop() {
@@ -1267,6 +1989,64 @@ impl Flow<'_> {
         &mut self,
         s: &State,
     ) -> Result<std::result::Result<Option<(A, [Option<Arm>; 2])>, Inconclusive>> {
+        let candidates = self.candidates(s)?;
+
+        // Cheap first: a candidate whose arms settle something by rules
+        // alone, asking the checker nothing, is tried before the others.
+        let mut structural = vec![];
+        let mut rest = vec![];
+        for c in candidates {
+            let mut settles = true;
+            for value in [true, false] {
+                let mut t = s.clone();
+                t.known[c] = Some(Known::Constant(value));
+                let before = t.open;
+                self.evaluate(&mut t, &mut vec![])?;
+                settles &= t.open < before;
+            }
+            if settles {
+                structural.push(c);
+            } else {
+                rest.push(c);
+            }
+        }
+        let mut fallback = None;
+        for c in structural.into_iter().chain(rest) {
+            let mut arms = [None, None];
+            let mut progress = [false, false];
+            for (i, value) in [true, false].into_iter().enumerate() {
+                self.trial = true;
+                let tried = self.arm(s, c, value);
+                self.trial = false;
+                match tried? {
+                    Ok(Some(arm)) => {
+                        progress[i] = !arm.settled.is_empty() || self.rejected(&arm.state);
+                        arms[i] = Some(arm);
+                    }
+                    Ok(None) => progress[i] = true,
+                    Err(cause) => return Ok(Err(cause)),
+                }
+            }
+            if arms.iter().all(Option::is_none) {
+                continue;
+            }
+            if progress.iter().all(|p| *p) {
+                return Ok(Ok(Some((c, arms))));
+            }
+            if fallback.is_none()
+                && arms
+                    .iter()
+                    .flatten()
+                    .any(|a| !a.settled.is_empty() || self.rejected(&a.state))
+            {
+                fallback = Some((c, arms));
+            }
+        }
+        Ok(Ok(fallback))
+    }
+    /// Settled derived facts that may split the open ones: those their live
+    /// rules test, then H, then the rest of their cone.
+    fn candidates(&mut self, s: &State) -> Result<Vec<A>> {
         let open: Vec<A> = (0..self.facts.len())
             .filter(|a| !self.facts[*a].input && s.known[*a].is_none())
             .collect();
@@ -1310,36 +2090,60 @@ impl Flow<'_> {
         }
         self.work.tick(visited.len())?;
         candidates.truncate(self.options.max_split_candidates);
-        let mut fallback = None;
-        for c in candidates {
-            let mut arms = [None, None];
-            let mut progress = [false, false];
-            for (i, value) in [true, false].into_iter().enumerate() {
-                match self.arm(s, c, value)? {
-                    Ok(Some(arm)) => {
-                        progress[i] = !arm.settled.is_empty() || self.rejected(&arm.state);
-                        arms[i] = Some(arm);
-                    }
-                    Ok(None) => progress[i] = true,
-                    Err(cause) => return Ok(Err(cause)),
-                }
+        Ok(candidates)
+    }
+    /// A split whose arm settles facts by rules alone, asking the checker
+    /// only whether each arm is reachable: one-sided progress suffices, and
+    /// every feasible arm is planned.
+    fn structural(&mut self, s: &State) -> Result<Option<(A, [Option<Arm>; 2])>> {
+        for c in self.candidates(s)? {
+            let mut trials = vec![];
+            for value in [true, false] {
+                let mut t = s.clone();
+                t.known[c] = Some(Known::Constant(value));
+                t.outcomes.push((c, value));
+                t.failed.clear();
+                t.refused.clear();
+                t.attempted.clear();
+                t.discovered = None;
+                t.acceptance_asked = false;
+                t.paused = false;
+                t.structural_none = None;
+                let mut steps = vec![];
+                self.evaluate(&mut t, &mut steps)?;
+                trials.push((t, steps));
             }
-            if arms.iter().all(Option::is_none) {
+            if trials.iter().all(|(t, _)| t.open == s.open) {
                 continue;
             }
-            if progress.iter().all(|p| *p) {
-                return Ok(Ok(Some((c, arms))));
+            let mut arms = [None, None];
+            for (slot, (state, steps)) in arms.iter_mut().zip(trials) {
+                let path = self.path(&state)?;
+                self.call("plan_reachable")?;
+                let reachable = match self.optional().plan_reachable(&path)? {
+                    Search::None => false,
+                    Search::Exists(_) => true,
+                    // Unreachable only when no permitted assignment takes it.
+                    Search::Inconclusive(c) => {
+                        self.soft(c)?;
+                        true
+                    }
+                    Search::NotAnalysed => unreachable!(),
+                };
+                if reachable {
+                    let settled = state.order[s.order.len()..].iter().copied().collect();
+                    *slot = Some(Arm {
+                        state,
+                        steps,
+                        settled,
+                    });
+                }
             }
-            if fallback.is_none()
-                && arms
-                    .iter()
-                    .flatten()
-                    .any(|a| !a.settled.is_empty() || self.rejected(&a.state))
-            {
-                fallback = Some((c, arms));
+            if arms.iter().flatten().any(|a| a.state.open < s.open) {
+                return Ok(Some((c, arms)));
             }
         }
-        Ok(Ok(fallback))
+        Ok(None)
     }
     /// The arm `c = value` of this path, propagated; `None` if no permitted
     /// assignment reaches it.
@@ -1353,13 +2157,20 @@ impl Flow<'_> {
         state.known[c] = Some(Known::Constant(value));
         state.outcomes.push((c, value));
         state.failed.clear();
+        state.refused.clear();
+        state.attempted.clear();
+        state.discovered = None;
         state.acceptance_asked = false;
+        self.at = self.path_facts(&state);
         let path = self.path(&state)?;
-        self.call()?;
-        match self.engine.plan_reachable(&path)? {
+        self.call("plan_reachable")?;
+        match self.optional().plan_reachable(&path)? {
             Search::Exists(_) => {}
             Search::None => return Ok(Ok(None)),
-            Search::Inconclusive(cause) => return Ok(Err(cause)),
+            // Unreachable only when no permitted assignment takes it.
+            Search::Inconclusive(cause) => {
+                self.soft(cause)?;
+            }
             Search::NotAnalysed => unreachable!(),
         }
         let mut steps = vec![];

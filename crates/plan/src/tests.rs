@@ -169,7 +169,7 @@ fn unique_negative_cycle_extracts_values_without_unnecessary_plan_branches() {
         ready(p.build(&outputs(&[a, b]), &Options::default()).unwrap())
     );
     let opts = Options {
-        max_oracle_calls: 0,
+        max_oracle_calls: Some(0),
         ..Options::default()
     };
     assert!(matches!(
@@ -860,7 +860,7 @@ fn preparation_settles_an_output_in_a_dead_cycle_before_planning() {
     let k = keys(&c);
     let mut options = Options::default();
     options.meaning.max_worlds = 0;
-    options.max_oracle_calls = 0;
+    options.max_oracle_calls = Some(0);
     let mut planner = planner(&c, &k, v);
     let plan = ready(planner.build(&outputs(&[p, q]), &options).unwrap());
     assert!(
@@ -1203,10 +1203,13 @@ fn completion_outcome_invariant(
     let mut worlds = vec![];
     let mut no_meaning = false;
     let mut no_whole = false;
+    let mut processing_ambiguous = false;
     for w in 0..4usize {
         let mut models = vec![];
         let mut meaning = false;
         let mut whole_with_h = false;
+        // Whole-program H-models, on the selected decisions.
+        let mut whole_decisions = BTreeSet::new();
         for d in 0..8usize {
             let value = |r: RelationId| match all.iter().position(|x| *x == r).unwrap() {
                 0 => w & 1 != 0,
@@ -1228,6 +1231,9 @@ fn completion_outcome_invariant(
             };
             meaning |= scoped(&class);
             whole_with_h |= value(h) && scoped(&whole);
+            if value(h) && scoped(&whole) {
+                whole_decisions.insert([a, b, h].map(|r| (!decide_h || r == h).then(|| value(r))));
+            }
             if value(h) && scoped(&class) {
                 models.push((
                     // Decision values: only atoms of C(H) count.
@@ -1239,6 +1245,7 @@ fn completion_outcome_invariant(
         let accepts = !models.is_empty();
         no_meaning |= !meaning;
         no_whole |= accepts && !whole_with_h;
+        processing_ambiguous |= whole_decisions.len() > 1;
         let unique = decisions.is_some() || models.windows(2).all(|m| m[0].0 == m[1].0);
         let outputs: BTreeSet<bool> = models.iter().filter_map(|m| m.1).collect();
         worlds.push((w, accepts, unique, outputs));
@@ -1300,12 +1307,20 @@ fn completion_outcome_invariant(
         CBuild::Problems(problems) => {
             for p in problems {
                 match p {
-                    CProblem::NoMeaning(_) => {
+                    CProblem::NoMeaning { .. } => {
                         assert!(no_meaning, "{label}: false no-meaning, rules {rules:?}")
                     }
                     CProblem::Ambiguous { .. } => assert!(
                         worlds.iter().any(|(_, _, unique, _)| !unique),
                         "{label}: false ambiguity, rules {rules:?}"
+                    ),
+                    CProblem::ProcessingNoMeaning { .. } => assert!(
+                        no_whole,
+                        "{label}: false processing no-meaning, rules {rules:?}"
+                    ),
+                    CProblem::ProcessingAmbiguous { .. } => assert!(
+                        processing_ambiguous,
+                        "{label}: false processing ambiguity, rules {rules:?}"
                     ),
                     CProblem::NoWholeMeaning { .. } => {
                         assert!(

@@ -13,7 +13,7 @@ use std::{
 };
 mod flow;
 pub use flow::{
-    Block, Blocked, Build, End, Execution, Outcome, Plan, Problem, Proof, Step, Unsettled,
+    Block, Blocked, Build, End, Event, Execution, Outcome, Plan, Problem, Proof, Step, Unsettled,
 };
 type Result<T> = std::result::Result<T, CheckError>;
 

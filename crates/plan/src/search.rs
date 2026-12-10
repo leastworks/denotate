@@ -71,7 +71,11 @@ impl<'a, 'b> Search<'a, 'b> {
         }
     }
     fn call(&mut self) -> Result<()> {
-        room(self.calls, self.options.max_oracle_calls, "oracle calls")?;
+        room(
+            self.calls,
+            self.options.stable_oracle_calls(),
+            "oracle calls",
+        )?;
         self.calls += 1;
         self.budget.tick(1)?;
         Ok(())
@@ -131,7 +135,7 @@ impl<'a, 'b> Search<'a, 'b> {
         // proven expression. This is deterministic greedy minimization, not minimum size.
         for k in support.clone() {
             if self.trials >= self.options.max_support_trials
-                || self.calls >= self.options.max_oracle_calls
+                || self.calls >= self.options.stable_oracle_calls()
             {
                 break;
             }
@@ -383,7 +387,7 @@ impl<'a, 'b> Search<'a, 'b> {
                 if self.tasks.by_result.contains_key(k) {
                     continue;
                 }
-                if self.calls >= self.options.max_oracle_calls {
+                if self.calls >= self.options.stable_oracle_calls() {
                     break;
                 }
                 let support = self.support(k, &available)?;
@@ -558,11 +562,11 @@ impl<'a, 'b> Search<'a, 'b> {
             if let Some(e) = exhausted {
                 return Err(Failure::Oracle(e));
             }
-            if self.calls >= self.options.max_oracle_calls {
+            if self.calls >= self.options.stable_oracle_calls() {
                 return Err(CheckError::limit(
                     "plan construction",
                     "oracle calls",
-                    self.options.max_oracle_calls,
+                    self.options.stable_oracle_calls(),
                     Some(self.calls + 1),
                 )
                 .into());

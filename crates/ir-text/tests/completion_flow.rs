@@ -117,6 +117,7 @@ fn a_self_supporting_fact_blocks_the_plan_with_its_rule() {
                     rules,
                     reason,
                     unsettled,
+                    ..
                 },
             ] = problems.as_slice()
             else {
@@ -153,6 +154,7 @@ fn a_self_loop_on_a_continuing_arm_names_that_arm_and_its_rule() {
             rules,
             reason,
             unsettled,
+            ..
         },
     ] = problems.as_slice()
     else {
@@ -521,12 +523,11 @@ fn an_accepted_interpretation_without_a_whole_program_extension_blocks_export() 
          verification v { semantics: completion; hypothesis: h;
                           decisions: []; assumptions: []; obligations: []; }",
     );
-    let h = key(&p, "h", &[]);
+    // h = true is accepted, and downstream has no value there: the blocked
+    // path reports that accepted input.
     match build(&p, &Options::default()) {
         Build::Problems(problems) => assert!(
-            problems
-                .iter()
-                .any(|p| matches!(p, Problem::Blocked { facts, .. } if facts.contains(&h))),
+            matches!(problems.as_slice(), [Problem::ProcessingNoMeaning { .. }]),
             "{problems:#?}"
         ),
         Build::Ready(plan) => panic!("{}", outline(plan.root())),
@@ -643,7 +644,7 @@ fn a_proven_rejection_ends_the_arm_without_further_proofs() {
                           decisions: []; assumptions: []; obligations: []; }}"
     ));
     let options = Options {
-        max_oracle_calls: 4,
+        max_oracle_calls: Some(4),
         ..Options::default()
     };
     let plan = ready(&p, &options);
@@ -659,7 +660,13 @@ fn totality_keeps_an_input_literal_of_the_query() {
     );
     let e = prepared(&p);
     let total = |literals: &[(GroundAtom, bool)]| match e
-        .plan_total(&PlanPath::default(), &[], literals, &Default::default())
+        .plan_total(
+            &PlanPath::default(),
+            &[],
+            literals,
+            PlanHypothesis::Omitted,
+            &Default::default(),
+        )
         .unwrap()
     {
         Search::None => true,
@@ -687,7 +694,7 @@ fn an_unconditionally_true_hypothesis_is_proved_on_its_own_cone() {
                 &PlanPath::default(),
                 &[h.clone()],
                 &[(h.clone(), sign)],
-                false,
+                PlanHypothesis::Omitted,
             )
             .unwrap();
         assert_eq!(answer.decided(), expected, "{answer:?}");
@@ -707,7 +714,13 @@ fn forcing_keeps_the_definitions_of_its_targets() {
     let e = prepared(&p);
     let obs = ground(&p, "observed", &[]);
     let result = e
-        .plan_forced(&PlanPath::default(), &[], &[], false, &[obs])
+        .plan_forced(
+            &PlanPath::default(),
+            &[],
+            &[],
+            PlanHypothesis::Omitted,
+            &[obs],
+        )
         .unwrap();
     assert!(
         matches!(result,PathForced::Forced(ref l) if l.is_empty()),
@@ -818,7 +831,7 @@ fn a_discarded_candidate_cannot_justify_another_choice() {
             &PlanPath::default(),
             &[ground(&p, "a", &[])],
             &[(ground(&p, "a", &[]), false)],
-            true
+            PlanHypothesis::Holds
         )
         .unwrap()
         .decided()
@@ -939,7 +952,13 @@ fn totality_agrees_with_enumeration_on_small_programs() {
                 literals.iter().map(|(x, v)| (atom(*x), *v)).collect();
             let scope_atoms: Vec<GroundAtom> = scope.iter().map(|x| atom(*x)).collect();
             match e
-                .plan_total(&path, &scope_atoms, &query, &Default::default())
+                .plan_total(
+                    &path,
+                    &scope_atoms,
+                    &query,
+                    PlanHypothesis::Omitted,
+                    &Default::default(),
+                )
                 .unwrap()
             {
                 Search::None => {
@@ -1022,5 +1041,139 @@ fn the_node_budget_covers_every_step_of_the_tree() {
             fits,
             "{max_nodes}"
         );
+    }
+}
+
+#[test]
+fn an_ordinary_proof_settles_on_its_own_cone() {
+    // c is total and forced true on its own cone. H's cone has no
+    // interpretation when x is false: with H's equations in scope, c's
+    // totality failed there. The local proof settles c; classification
+    // no-meaning still blocks export.
+    let p = loaded(
+        "input x();
+         relation bad(); bad() :- !x(), !bad();
+         relation h(); h() :- x(), !bad();
+         relation c(); c() :- c(); c() :- !c();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let c = ground(&p, "c", &[]);
+    let total = |hypothesis| {
+        e.plan_total(
+            &PlanPath::default(),
+            std::slice::from_ref(&c),
+            &[(c.clone(), true)],
+            hypothesis,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    assert!(matches!(total(PlanHypothesis::Omitted), Search::None));
+    assert!(matches!(
+        total(PlanHypothesis::Unconstrained),
+        Search::Exists(_)
+    ));
+    let options = Options {
+        classification_probe: Some(0),
+        ..Default::default()
+    };
+    let Build::Problems(problems) = build(&p, &options) else {
+        panic!("classification no-meaning must block export")
+    };
+    assert!(
+        problems
+            .iter()
+            .any(|p| matches!(p, Problem::NoMeaning { .. })),
+        "{problems:#?}"
+    );
+    let ck = key(&p, "c", &[]);
+    assert!(
+        !problems
+            .iter()
+            .any(|p| matches!(p, Problem::Blocked { unsettled, .. }
+            if unsettled.iter().any(|(facts, _)| facts.contains(&ck)))),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn an_ordinary_proof_keeps_the_cone_of_h_it_depends_on() {
+    // d reads H, so its cone holds bad: without x there is no
+    // interpretation, so on every interpreted run d is true.
+    let p = loaded(
+        "input x();
+         relation bad(); bad() :- !x(), !bad();
+         relation h(); h() :- x(), !bad();
+         relation d(); d() :- h();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let d = ground(&p, "d", &[]);
+    let forced = e
+        .plan_forced(
+            &PlanPath::default(),
+            &[],
+            &[],
+            PlanHypothesis::Omitted,
+            std::slice::from_ref(&d),
+        )
+        .unwrap();
+    assert!(
+        matches!(&forced, PathForced::Forced(f) if f == &[(d.clone(), true)]),
+        "{forced:?}"
+    );
+}
+
+#[test]
+fn check_2_keeps_the_equations_of_h() {
+    // Under H, a is true (h needs k and a). With k false and a true, odd has
+    // no interpretation: an equation found only in H's cone refuses the
+    // choice, although a's own cone is total.
+    let p = loaded(
+        "input k();
+         relation a(); a() :- a();
+         relation odd(); odd() :- !k(), a(), !odd();
+         relation h(); h() :- k(), a(); h() :- odd();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let a = ground(&p, "a", &[]);
+    let total = |hypothesis| {
+        e.plan_total(
+            &PlanPath::default(),
+            std::slice::from_ref(&a),
+            &[(a.clone(), true)],
+            hypothesis,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    assert!(matches!(total(PlanHypothesis::Omitted), Search::None));
+    assert!(matches!(
+        total(PlanHypothesis::Unconstrained),
+        Search::Exists(_)
+    ));
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([key(&p, "a", &[]).relation])),
+        ..Default::default()
+    };
+    let ak = key(&p, "a", &[]);
+    match build(&p, &options) {
+        Build::Ready(plan) => {
+            assert!(
+                !steps_of(plan.root()).iter().any(|s| matches!(s,
+                    Step::Settle { fact, hypothesis: true, .. } if *fact == ak)),
+                "{}",
+                outline(plan.root())
+            );
+            validate_all(&p, &plan);
+        }
+        Build::Problems(problems) => assert!(
+            problems.iter().any(|p| matches!(p, Problem::Blocked { unsettled, .. }
+                if unsettled.iter().any(|(facts, why)| facts.contains(&ak) && matches!(why, Unsettled::HypothesisChecks)))),
+            "{problems:#?}"
+        ),
+        other => panic!("{other:?}"),
     }
 }

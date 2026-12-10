@@ -16,7 +16,10 @@ pub struct Output {
 #[derive(Debug, Clone)]
 pub struct Options {
     pub max_nodes: usize,
-    pub max_oracle_calls: usize,
+    /// Checker questions one build may ask. `None`: the planner's default,
+    /// 256 for stable plans and 4,096 for completion plans; an explicit
+    /// value always wins.
+    pub max_oracle_calls: Option<usize>,
     pub max_split_depth: usize,
     pub max_splits: usize,
     pub max_split_candidates: usize,
@@ -35,12 +38,36 @@ pub struct Options {
     /// Legacy v7 free-input split switch. The v8 planner branches only on
     /// settled derived facts, for either value of this switch.
     pub gated_splits: bool,
+    /// Completion plans: the checker's search configuration (prune, split
+    /// depth and branches, force) for every applicable checker question of
+    /// one build. Exploration and the invocation deadline come from the
+    /// planner's `Limits`.
+    pub completion_search: denotate_check::completion_query::CheckOptions,
+    /// Completion plans: solves for the root classification probe. `None`:
+    /// an eighth of the per-question allowance; `Some(0)` skips the probe, so
+    /// every path answers for its own assignments.
+    pub classification_probe: Option<usize>,
+    /// Completion plans, an experiment ([010]): checker questions a sweep of
+    /// optional proofs asks before a split by rules alone gets a turn.
+    /// `None` settles first: the sweep runs until nothing more settles.
+    pub sweep_questions: Option<usize>,
+}
+impl Options {
+    pub const STABLE_ORACLE_CALLS: usize = 256;
+    pub const COMPLETION_ORACLE_CALLS: usize = 4096;
+    pub fn stable_oracle_calls(&self) -> usize {
+        self.max_oracle_calls.unwrap_or(Self::STABLE_ORACLE_CALLS)
+    }
+    pub fn completion_oracle_calls(&self) -> usize {
+        self.max_oracle_calls
+            .unwrap_or(Self::COMPLETION_ORACLE_CALLS)
+    }
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
             max_nodes: 100_000,
-            max_oracle_calls: 256,
+            max_oracle_calls: None,
             max_split_depth: 16,
             max_splits: 128,
             max_split_candidates: 256,
@@ -52,6 +79,9 @@ impl Default for Options {
             local_split_work: 1 << 16,
             hypothesis_settles: None,
             gated_splits: false,
+            completion_search: Default::default(),
+            classification_probe: None,
+            sweep_questions: Some(16),
         }
     }
 }

@@ -202,13 +202,17 @@ pub fn validate(
             let h = program.atoms[h].clone();
             if !decided(
                 "classification existence",
-                e.plan_exists(&path, &[h.clone()], &[], false).unwrap(),
+                e.plan_exists(&path, &[h.clone()], &[], PlanHypothesis::Omitted)
+                    .unwrap(),
             )? {
                 return Err("exported over classification no-meaning".into());
             }
-            match e.planning_ambiguity(observation, None, None).unwrap() {
+            match e
+                .planning_ambiguity(observation, None, None, &Default::default())
+                .unwrap()
+            {
                 PathAmbiguity::None => {}
-                PathAmbiguity::Pair { differing } => {
+                PathAmbiguity::Pair { differing, .. } => {
                     return Err(format!("exported over an ambiguity in {differing:?}"));
                 }
                 PathAmbiguity::Inconclusive(c) => {
@@ -218,7 +222,11 @@ pub fn validate(
                     ));
                 }
             }
-            if decided("acceptance", e.plan_exists(&path, &[h], &[], true).unwrap())? {
+            if decided(
+                "acceptance",
+                e.plan_exists(&path, &[h], &[], PlanHypothesis::Holds)
+                    .unwrap(),
+            )? {
                 Verdict::Accepted
             } else {
                 Verdict::Rejected
@@ -244,7 +252,9 @@ pub fn validate(
             .iter()
             .map(|(k, v)| (program.atoms[k].clone(), *v))
             .collect();
-        let sat = |on: &PlanPath, value: Option<bool>, hypothesis: bool| {
+        // The proof's own scope: an ordinary proof on its cone, check 1 with
+        // H holding, check 2 with H's equations and its truth open.
+        let sat = |on: &PlanPath, value: Option<bool>, hypothesis: PlanHypothesis| {
             let mut literals = context.clone();
             literals.extend(value.map(|v| (fact.clone(), v)));
             match e
@@ -260,14 +270,14 @@ pub fn validate(
         let valid = if proof.hypothesis {
             // An H witness on a different assignment must execute the same
             // proof site. These exhaustive controls have small input domains.
-            let mut witnessed = sat(&path, None, true)?;
+            let mut witnessed = sat(&path, None, PlanHypothesis::Holds)?;
             if !witnessed {
                 for w in observations(e) {
                     let other = PlanPath {
                         inputs: w,
                         ..Default::default()
                     };
-                    if sat(&other, None, true)?
+                    if sat(&other, None, PlanHypothesis::Holds)?
                         && run(&other.inputs, Order::Semantic)?.proofs.contains(proof)
                     {
                         witnessed = true;
@@ -276,10 +286,11 @@ pub fn validate(
                 }
             }
             witnessed
-                && !sat(&path, Some(!proof.value), true)?
-                && sat(&path, Some(proof.value), false)?
+                && !sat(&path, Some(!proof.value), PlanHypothesis::Holds)?
+                && sat(&path, Some(proof.value), PlanHypothesis::Unconstrained)?
         } else {
-            sat(&path, None, false)? && !sat(&path, Some(!proof.value), false)?
+            sat(&path, None, PlanHypothesis::Omitted)?
+                && !sat(&path, Some(!proof.value), PlanHypothesis::Omitted)?
         };
         if !valid {
             return Err(format!("unjustified proof {label} = {}", proof.value));
@@ -318,7 +329,8 @@ pub fn validate(
         let scope: Vec<GroundAtom> = literals.iter().map(|(a, _)| a.clone()).collect();
         if !decided(
             "whole-program interpretation",
-            e.plan_exists(&path, &scope, &literals, false).unwrap(),
+            e.plan_exists(&path, &scope, &literals, PlanHypothesis::Omitted)
+                .unwrap(),
         )? {
             return Err("the run's values have no whole-program interpretation".into());
         }
