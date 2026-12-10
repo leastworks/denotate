@@ -297,6 +297,9 @@ struct State {
     /// Literals settled directly under H on this path.
     assumed: Vec<(A, bool)>,
     open: usize,
+    /// Facts settled on this path: by rules (joins included), by proof, and
+    /// directly under H.
+    settled_by: [usize; 3],
     /// Proof scopes that failed on this path's outcomes and choices, and why.
     failed: BTreeMap<Vec<A>, Unsettled>,
     /// Whether the path's acceptance was asked; the answer depends only on
@@ -384,6 +387,8 @@ struct Flow<'e> {
     /// Classification existence questions answered by earlier evidence, by
     /// source.
     reused: BTreeMap<&'static str, usize>,
+    /// The path being planned and its progress, for a stop.
+    frontier: String,
 }
 
 impl Planner<'_> {
@@ -546,14 +551,17 @@ impl Planner<'_> {
             ledger: BTreeMap::new(),
             trial: false,
             reused: BTreeMap::new(),
+            frontier: String::new(),
         };
+        let entry = flow.entry();
+        flow.mark(&entry);
         if let Err(e) = flow.probe() {
             return flow.stopped(e);
         }
         if !flow.problems.is_empty() {
             return Ok(Build::Problems(flow.problems));
         }
-        let root = match flow.plan(flow.entry(), vec![], 0) {
+        let root = match flow.plan(entry, vec![], 0) {
             Ok(root) => root,
             Err(e) => return flow.stopped(e),
         };
@@ -610,6 +618,7 @@ impl Flow<'_> {
             outcomes: vec![],
             assumed: vec![],
             open: 0,
+            settled_by: [0; 3],
             failed: BTreeMap::new(),
             acceptance_asked: false,
             rejected: false,
@@ -635,8 +644,10 @@ impl Flow<'_> {
     /// The loop on one path. `None`: a problem was recorded.
     fn plan(&mut self, mut s: State, mut steps: Vec<Step>, depth: usize) -> Result<Option<Block>> {
         loop {
-            self.at = self.path_facts(&s);
-            if let Err(cause) = self.propagate(&mut s, &mut steps)? {
+            self.mark(&s);
+            let propagated = self.propagate(&mut s, &mut steps)?;
+            self.mark(&s);
+            if let Err(cause) = propagated {
                 let cause = self.soft(cause)?;
                 self.record(Problem::Undecided {
                     path: self.path_facts(&s),
@@ -658,6 +669,8 @@ impl Flow<'_> {
                         return Ok(None);
                     }
                 };
+                let done = format!("complete {}: {}", self.path_label(&s), self.progress(&s));
+                self.event(done);
                 self.certify(&s, false, traced)?;
                 return Ok(Some(Block {
                     steps,
@@ -665,6 +678,8 @@ impl Flow<'_> {
                 }));
             }
             if self.rejected(&s) {
+                let done = format!("rejected {}: {}", self.path_label(&s), self.progress(&s));
+                self.event(done);
                 self.obligations(&s)?;
                 return Ok(Some(Block {
                     steps,
@@ -715,6 +730,8 @@ impl Flow<'_> {
                 },
             };
             let Some(split) = chosen else {
+                let done = format!("blocked {}: {}", self.path_label(&s), self.progress(&s));
+                self.event(done);
                 self.blocked(&s, limit.unwrap_or(Blocked::NoSplit))?;
                 return Ok(None);
             };
@@ -740,7 +757,7 @@ impl Flow<'_> {
         // finishes its proofs, so the join sees what each arm settles.
         for arm in arms.iter_mut().flatten() {
             if arm.state.paused {
-                self.at = self.path_facts(&arm.state);
+                self.mark(&arm.state);
                 self.finishing = true;
                 let finished = self.propagate(&mut arm.state, &mut arm.steps);
                 self.finishing = false;
@@ -769,7 +786,19 @@ impl Flow<'_> {
             ));
         }
         self.splits += 1;
-        let label = format!("split on {:?}", self.facts[on].key.relation);
+        let arm = |a: &Option<Arm>| match a {
+            None => "infeasible".to_string(),
+            Some(a) if a.state.rejected => format!("{} (rejected)", a.state.open),
+            Some(a) => a.state.open.to_string(),
+        };
+        let label = format!(
+            "split on {} at {}: open {} -> arms {} / {}",
+            self.label(&self.facts[on].key),
+            self.path_label(&s),
+            s.open,
+            arm(&arms[0]),
+            arm(&arms[1])
+        );
         self.event(label);
         let feasible: Vec<&Arm> = arms.iter().flatten().collect();
         let rejects = feasible.iter().any(|a| self.rejected(&a.state));
@@ -846,7 +875,7 @@ impl Flow<'_> {
             ));
         }
         path.computed = computed;
-        self.call("plan_violation")?;
+        self.ask("plan_violation", s)?;
         match self
             .engine
             .plan_violation(&path, self.hypothesis.is_some())?
@@ -899,6 +928,46 @@ impl Flow<'_> {
             .map(|a| self.facts[*a].key.clone())
             .collect()
     }
+    /// Progress on a path in facts: settled by kind, and still open.
+    fn progress(&self, s: &State) -> String {
+        let [rules, proof, h] = s.settled_by;
+        format!(
+            "settled {} of {} (rules {rules}, proof {proof}, under H {h}); open {}",
+            rules + proof + h,
+            rules + proof + h + s.open,
+            s.open
+        )
+    }
+    /// A path's branch outcomes, readably.
+    fn path_label(&self, s: &State) -> String {
+        let outcomes: Vec<String> = s
+            .outcomes
+            .iter()
+            .map(|(a, v)| format!("{} = {v}", self.label(&self.facts[*a].key)))
+            .collect();
+        format!("[{}]", outcomes.join(", "))
+    }
+    /// Record where planning is, for a stop.
+    fn mark(&mut self, s: &State) {
+        let at = self.path_facts(s);
+        self.snapshot(at, s);
+    }
+    /// The path of the question about to be asked and the path's progress
+    /// at that moment, together: the stop event and the structured finding
+    /// read the same snapshot.
+    fn snapshot(&mut self, at: PathFacts, s: &State) {
+        let outcomes: Vec<String> = at
+            .iter()
+            .map(|(k, v)| format!("{} = {v}", self.label(k)))
+            .collect();
+        self.frontier = format!("[{}]: {}", outcomes.join(", "), self.progress(s));
+        self.at = at;
+    }
+    /// Ask a checker question about `s`'s path.
+    fn ask(&mut self, question: &'static str, s: &State) -> Result<()> {
+        self.mark(s);
+        self.call(question)
+    }
     /// A readable name for an event: `relation(arguments)`.
     fn label(&self, key: &AtomKey) -> String {
         let relation = match &key.relation {
@@ -908,7 +977,17 @@ impl Flow<'_> {
         if key.arguments.is_empty() {
             relation
         } else {
-            let args: Vec<&str> = key.arguments.iter().map(|c| c.name.as_ref()).collect();
+            // A constant's name may be its encoded [namespace, name].
+            let args: Vec<String> = key
+                .arguments
+                .iter()
+                .map(|c| {
+                    serde_json::from_str::<Vec<String>>(&c.name)
+                        .ok()
+                        .and_then(|parts| parts.last().cloned())
+                        .unwrap_or_else(|| c.name.to_string())
+                })
+                .collect();
             format!("{relation}({})", args.join(", "))
         }
     }
@@ -978,8 +1057,8 @@ impl Flow<'_> {
             other => return Err(other),
         };
         self.event(format!(
-            "stopped: {} by {resource}; asked {:?}",
-            self.last, self.asked
+            "stopped: {} by {resource} at {}; asked {:?}",
+            self.last, self.frontier, self.asked
         ));
         self.repeats();
         let p = Problem::Undecided {
@@ -1081,9 +1160,7 @@ impl Flow<'_> {
             ));
         }
     }
-    /// The classification questions a probe left open, on the assignments
-    /// reaching this complete, rejecting or blocked path. Whether a witness
-    /// was found.
+    /// Certify the assignments that reach a rejection terminal.
     fn obligations(&mut self, s: &State) -> Result<Certified> {
         self.certify(s, false, false)
     }
@@ -1127,6 +1204,10 @@ impl Flow<'_> {
         }
         if covered.is_none() {
             // A mixed leaf: only the runs it computes rejected remain.
+            let mut gap_at = self.path_facts(s);
+            if let Some(h) = remainder {
+                gap_at.push((self.facts[h].key.clone(), false));
+            }
             let gap = match remainder {
                 Some(h) => {
                     *self.reused.entry("trace, rejected runs asked").or_default() += 1;
@@ -1142,6 +1223,7 @@ impl Flow<'_> {
                 }
                 None => path.clone(),
             };
+            self.snapshot(gap_at, s);
             self.call("plan_classification_gap")?;
             match self.engine.plan_classification_gap(&gap, &options)? {
                 Search::None => {}
@@ -1171,8 +1253,7 @@ impl Flow<'_> {
         }
         // A rejecting path has no interpretation with H to compare.
         if !self.ambiguity_known && !s.rejected {
-            self.at = self.path_facts(s);
-            self.call("plan_classification_pair")?;
+            self.ask("plan_classification_pair", s)?;
             match self.engine.plan_classification_pair(&path)? {
                 Search::None => {}
                 Search::Exists((observation, differing)) => {
@@ -1240,7 +1321,7 @@ impl Flow<'_> {
             if !value && s.known[h].is_some() {
                 break;
             }
-            self.call("plan_hypothesis")?;
+            self.ask("plan_hypothesis", s)?;
             match self.optional().plan_hypothesis(&path, value)? {
                 Search::None if value => {
                     s.rejected = true;
@@ -1271,48 +1352,28 @@ impl Flow<'_> {
     /// with no whole-program model, or two models differing on a selected
     /// decision, is the finding; otherwise the blocking facts and rules.
     fn blocked(&mut self, s: &State, reason: Blocked) -> Result<()> {
-        // A classification failure on the arm is the finding.
-        if self.obligations(s)? == Certified::Finding {
-            return Ok(());
-        }
+        // No classification question here: export is already impossible,
+        // and the block report comes first (010).
         let mut diagnosis = None;
+        // An invocation limit during the diagnosis still reports the block,
+        // with the cut-off question, before the build stops.
+        let mut stop = None;
         if !s.rejected {
-            let path = self.path(s)?;
-            let options = self.check_options();
-            self.call("plan_processing_gap")?;
-            match self.optional().plan_processing_gap(&path, &options)? {
-                Search::Exists(observation) => {
-                    self.event("witness: processing no-meaning".into());
-                    self.record(Problem::ProcessingNoMeaning {
-                        path: self.path_facts(s),
-                        observation,
-                    });
-                    return Ok(());
-                }
-                Search::None => {}
-                Search::Inconclusive(c) => {
-                    diagnosis = Some(("processing existence", self.soft(c)?));
-                }
-                Search::NotAnalysed => unreachable!(),
-            }
-            self.call("plan_processing_pair")?;
-            match self.optional().plan_processing_pair(&path)? {
-                Search::Exists((observation, differing)) => {
-                    self.event("witness: processing ambiguity".into());
-                    let differing = self.differing(&differing);
-                    self.record(Problem::ProcessingAmbiguous {
-                        path: self.path_facts(s),
-                        differing,
-                        observation,
-                    });
-                    return Ok(());
-                }
-                Search::None => {}
-                Search::Inconclusive(c) => {
-                    let c = self.soft(c)?;
-                    diagnosis.get_or_insert(("processing ambiguity", c));
-                }
-                Search::NotAnalysed => unreachable!(),
+            match self.processing(s, &mut diagnosis) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => match cutoff(&e) {
+                    Some(cause) => {
+                        let question = match self.last {
+                            "plan_processing_gap" => "processing existence",
+                            "plan_processing_pair" => "processing ambiguity",
+                            other => other,
+                        };
+                        diagnosis.get_or_insert((question, cause));
+                        stop = Some(e);
+                    }
+                    None => return Err(e),
+                },
             }
         }
         let open: Vec<A> = (0..self.facts.len())
@@ -1348,7 +1409,56 @@ impl Flow<'_> {
             diagnosis,
         };
         self.record(p);
-        Ok(())
+        match stop {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    /// The processing questions on a blocked path that may accept: `true`
+    /// when a witness was recorded. A cutoff becomes the diagnosis.
+    fn processing(
+        &mut self,
+        s: &State,
+        diagnosis: &mut Option<(&'static str, Inconclusive)>,
+    ) -> Result<bool> {
+        let path = self.path(s)?;
+        let options = self.check_options();
+        self.ask("plan_processing_gap", s)?;
+        match self.optional().plan_processing_gap(&path, &options)? {
+            Search::Exists(observation) => {
+                self.event("witness: processing no-meaning".into());
+                self.record(Problem::ProcessingNoMeaning {
+                    path: self.path_facts(s),
+                    observation,
+                });
+                return Ok(true);
+            }
+            Search::None => {}
+            Search::Inconclusive(c) => {
+                *diagnosis = Some(("processing existence", self.soft(c)?));
+            }
+            Search::NotAnalysed => unreachable!(),
+        }
+        self.ask("plan_processing_pair", s)?;
+        match self.optional().plan_processing_pair(&path)? {
+            Search::Exists((observation, differing)) => {
+                self.event("witness: processing ambiguity".into());
+                let differing = self.differing(&differing);
+                self.record(Problem::ProcessingAmbiguous {
+                    path: self.path_facts(s),
+                    differing,
+                    observation,
+                });
+                return Ok(true);
+            }
+            Search::None => {}
+            Search::Inconclusive(c) => {
+                let c = self.soft(c)?;
+                diagnosis.get_or_insert(("processing ambiguity", c));
+            }
+            Search::NotAnalysed => unreachable!(),
+        }
+        Ok(false)
     }
     fn path_facts(&self, s: &State) -> PathFacts {
         s.outcomes
@@ -1508,6 +1618,7 @@ impl Flow<'_> {
         s.formula[a] = Some(Rc::new(F::Or(formula)));
         s.order.push(a);
         s.open -= 1;
+        s.settled_by[0] += 1;
         steps.push(Step::Compute {
             fact: self.facts[a].key.clone(),
             expression: Expression { nodes: terms, root },
@@ -1534,6 +1645,7 @@ impl Flow<'_> {
         s.formula[a] = Some(Rc::new(F::Const(value)));
         s.order.push(a);
         s.open -= 1;
+        s.settled_by[0] += 1;
         steps.push(Step::Compute {
             fact: self.facts[a].key.clone(),
             expression: Expression {
@@ -1559,6 +1671,7 @@ impl Flow<'_> {
         s.formula[a] = Some(Rc::new(F::Const(value)));
         s.order.push(a);
         s.open -= 1;
+        s.settled_by[if hypothesis { 2 } else { 1 }] += 1;
         if hypothesis {
             s.assumed.push((a, value));
             s.failed.clear();
@@ -1681,7 +1794,7 @@ impl Flow<'_> {
         // with two values there has two values in its own scope too: only
         // components holding a forced fact are asked on their own.
         let all = self.grounds(&groups.concat());
-        self.call("plan_forced")?;
+        self.ask("plan_forced", s)?;
         let discovered: Option<BTreeSet<A>> = match self.optional().plan_forced(
             &path,
             &all,
@@ -1719,8 +1832,8 @@ impl Flow<'_> {
                 continue;
             }
             let targets = self.grounds(&key);
+            self.ask("plan_forced", s)?;
             self.asked_about("plan_forced", key.iter().map(|a| (*a, None)).collect());
-            self.call("plan_forced")?;
             let forced = match self.optional().plan_forced(
                 &path,
                 &targets,
@@ -1740,8 +1853,8 @@ impl Flow<'_> {
             if forced.is_empty() {
                 // Both values, or no run with an interpretation: the totality
                 // question below names such a run.
+                self.ask("plan_total", s)?;
                 self.asked_about("plan_total", key.iter().map(|a| (*a, None)).collect());
-                self.call("plan_total")?;
                 let why = match self.optional().plan_total(
                     &path,
                     &targets,
@@ -1757,8 +1870,8 @@ impl Flow<'_> {
                 s.failed.insert(key, why);
                 continue;
             }
+            self.ask("plan_total", s)?;
             self.asked_about("plan_total", key.iter().map(|a| (*a, None)).collect());
-            self.call("plan_total")?;
             match self.optional().plan_total(
                 &path,
                 &targets,
@@ -1820,7 +1933,7 @@ impl Flow<'_> {
             _ => {
                 let targets: Vec<GroundAtom> =
                     open.iter().map(|a| self.facts[*a].ground.clone()).collect();
-                self.call("plan_forced")?;
+                self.ask("plan_forced", s)?;
                 let found = match self.optional().plan_forced(
                     &path,
                     &[],
@@ -1861,8 +1974,8 @@ impl Flow<'_> {
             let assumed = self.literals(&s.assumed);
             let scope = std::slice::from_ref(&atom);
             // Check 1: some run of the path has an H-model, and all give L.
+            self.ask("plan_forced", s)?;
             self.asked_about("check 1", vec![(a, Some(value))]);
-            self.call("plan_forced")?;
             match self.optional().plan_forced(
                 &path,
                 scope,
@@ -1893,8 +2006,8 @@ impl Flow<'_> {
             // the path has an interpretation with the earlier choices and L.
             let mut literals = assumed;
             literals.push((atom.clone(), value));
+            self.ask("plan_total", s)?;
             self.asked_about("check 2", vec![(a, Some(value))]);
-            self.call("plan_total")?;
             match self.optional().plan_total(
                 &path,
                 scope,
@@ -2085,8 +2198,6 @@ impl Flow<'_> {
     }
     /// The checker's view of this path: the computation of each outcome.
     fn path(&mut self, s: &State) -> Result<PlanPath> {
-        // The path of the question about to be asked, for a limit.
-        self.at = self.path_facts(s);
         let mut needed = BTreeSet::new();
         let mut pending: Vec<A> = s.outcomes.iter().map(|(a, _)| *a).collect();
         while let Some(a) = pending.pop() {
@@ -2285,7 +2396,7 @@ impl Flow<'_> {
             let mut arms = [None, None];
             for (slot, (state, steps)) in arms.iter_mut().zip(trials) {
                 let path = self.path(&state)?;
-                self.call("plan_reachable")?;
+                self.ask("plan_reachable", &state)?;
                 let reachable = match self.optional().plan_reachable(&path)? {
                     Search::None => false,
                     Search::Exists(_) => true,
@@ -2327,9 +2438,8 @@ impl Flow<'_> {
         state.attempted.clear();
         state.discovered = None;
         state.acceptance_asked = false;
-        self.at = self.path_facts(&state);
         let path = self.path(&state)?;
-        self.call("plan_reachable")?;
+        self.ask("plan_reachable", &state)?;
         match self.optional().plan_reachable(&path)? {
             Search::Exists(_) => {}
             Search::None => return Ok(Ok(None)),
@@ -2433,6 +2543,7 @@ impl Flow<'_> {
             s.formula[*a] = Some(f);
             s.order.push(*a);
             s.open -= 1;
+            s.settled_by[0] += 1;
         }
         let [when_true, when_false] = arm_steps;
         steps.push(Step::Join {
@@ -2519,6 +2630,26 @@ fn constants(s: &State, body: &[(A, bool)]) -> BTreeSet<A> {
         .filter(|(b, _)| matches!(s.known[*b], Some(Known::Constant(_))))
         .map(|(b, _)| *b)
         .collect()
+}
+/// An invocation limit as a cutoff cause; `None` for any other error.
+fn cutoff(e: &CheckError) -> Option<Inconclusive> {
+    match e {
+        CheckError::Deadline { phase, details } => Some(Inconclusive {
+            phase,
+            resource: "deadline",
+            details: details.clone(),
+        }),
+        CheckError::LimitExceeded {
+            phase,
+            resource,
+            details,
+        } => Some(Inconclusive {
+            phase,
+            resource,
+            details: details.clone(),
+        }),
+        _ => None,
+    }
 }
 fn reads_of(f: &Rc<F>, out: &mut Vec<A>) {
     match &**f {

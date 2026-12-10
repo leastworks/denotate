@@ -1055,8 +1055,8 @@ fn the_node_budget_covers_every_step_of_the_tree() {
 fn an_ordinary_proof_settles_on_its_own_cone() {
     // c is total and forced true on its own cone. H's cone has no
     // interpretation when x is false: with H's equations in scope, c's
-    // totality failed there. The local proof settles c; classification
-    // no-meaning still blocks export.
+    // totality failed there. The local proof settles c; the no-meaning input
+    // still blocks export.
     let p = loaded(
         "input x();
          relation bad(); bad() :- !x(), !bad();
@@ -1088,10 +1088,16 @@ fn an_ordinary_proof_settles_on_its_own_cone() {
     let Build::Problems(problems) = build(&p, &options) else {
         panic!("classification no-meaning must block export")
     };
+    // A blocked path asks no classification question; the input without a
+    // meaning shows in the block itself: bad has no interpretation there.
+    let bad = key(&p, "bad", &[]);
+    let x = ground(&p, "x", &[]);
     assert!(
         problems
             .iter()
-            .any(|p| matches!(p, Problem::NoMeaning { .. })),
+            .any(|p| matches!(p, Problem::Blocked { unsettled, .. }
+            if unsettled.iter().any(|(facts, why)| facts.contains(&bad)
+                && matches!(why, Unsettled::NoInterpretation(w) if w.absent.contains(&x))))),
         "{problems:#?}"
     );
     let ck = key(&p, "c", &[]);

@@ -2,8 +2,7 @@
 //! share of the solve allowance reports a witness at once; on a cutoff the
 //! loop splits on settled facts and each path answers classification
 //! existence and ambiguity for the assignments reaching it. A blocked path
-//! first asks the classification and processing questions; export needs every
-//! reachable path covered.
+//! goes straight to processing diagnosis and reports the blocking facts.
 mod layer_one;
 use denotate_check::{Limits, completion_query::*};
 use denotate_ir_text::LoadedProgram;
@@ -492,9 +491,8 @@ fn settling_under_h_yields_to_a_split_within_the_allowance() {
         ..Default::default()
     };
     let (_, events) = built(&p, &options, Default::default());
-    let g = format!("{:?}", key(&p, "g", &[]).relation);
     assert!(
-        events.iter().any(|e| e.what == format!("split on {g}")),
+        events.iter().any(|e| e.what.starts_with("split on g at ")),
         "{events:?}"
     );
 }
@@ -773,5 +771,101 @@ fn a_trusted_choice_still_needs_check_1() {
         problems.iter().any(|p| matches!(p, Problem::Blocked { facts, unsettled, .. }
             if facts.contains(&a) && unsettled.iter().any(|(_, why)| matches!(why, Unsettled::HypothesisChecks(r) if r.is_empty())))),
         "{problems:#?}\n{events:?}"
+    );
+}
+
+#[test]
+fn events_report_progress_in_facts() {
+    // GATED: a split on g settles the cycle on each arm and joins; the split
+    // and the end report settled and open facts.
+    let p = loaded(&format!("{GATED} {V}"));
+    let (build, events) = built(&p, &deferred(), Default::default());
+    assert!(matches!(build, Build::Ready(_)), "{build:#?}");
+    let split = events
+        .iter()
+        .find(|e| e.what.starts_with("split on g at []: open "))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert!(split.what.contains(" -> arms "), "{split:?}");
+    let ends: Vec<&str> = events
+        .iter()
+        .map(|e| e.what.as_str())
+        .filter(|w| w.starts_with("complete [") || w.starts_with("rejected ["))
+        .collect();
+    assert!(!ends.is_empty(), "{events:?}");
+    for end in ends {
+        assert!(
+            end.contains(": settled ") && end.ends_with("; open 0"),
+            "{end}"
+        );
+    }
+    // A stop names the path and its progress.
+    let options = Options {
+        max_oracle_calls: Some(1),
+        ..deferred()
+    };
+    let (_, events) = built(&p, &options, Default::default());
+    let stop = events
+        .iter()
+        .find(|e| e.what.starts_with("stopped:"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert!(stop.what.contains(" at []: settled "), "{stop:?}");
+}
+
+#[test]
+fn a_stop_reports_its_own_question_and_current_progress() {
+    let stop = |events: &[Event]| -> String {
+        events
+            .iter()
+            .find(|e| e.what.starts_with("stopped:"))
+            .unwrap_or_else(|| panic!("{events:?}"))
+            .what
+            .clone()
+    };
+    // A mixed leaf asks existence on its h = false runs, then ambiguity on
+    // the whole leaf: each stop names its own question's path.
+    let p = loaded(&format!("input x(); relation h(); h() :- x(); {V}"));
+    let h = key(&p, "h", &[]);
+    for (cap, question, path, at) in [
+        (
+            1,
+            "plan_classification_gap",
+            vec![(h.clone(), false)],
+            "at [h = false]: ",
+        ),
+        (2, "plan_classification_pair", vec![], "at []: "),
+    ] {
+        let options = Options {
+            max_oracle_calls: Some(cap),
+            ..deferred()
+        };
+        let (build, events) = built(&p, &options, Default::default());
+        let Build::Problems(problems) = build else {
+            panic!("{build:#?}")
+        };
+        assert!(
+            matches!(problems.last(), Some(Problem::Undecided { question: q, path: found, .. })
+                if *q == question && *found == path),
+            "{cap}: {problems:#?}"
+        );
+        let stop = stop(&events);
+        assert!(stop.contains(at), "{cap}: {stop}");
+    }
+    // Four facts proved one by one: the stop counts every proof so far.
+    let mut source = format!("relation h(); h(); {V}");
+    for i in 0..4 {
+        source.push_str(&format!(
+            " relation p{i}(); p{i}() :- p{i}(); p{i}() :- !p{i}();"
+        ));
+    }
+    let p = loaded(&source);
+    let options = Options {
+        max_oracle_calls: Some(8),
+        ..deferred()
+    };
+    let (_, events) = built(&p, &options, Default::default());
+    let stop = stop(&events);
+    assert!(
+        stop.contains("settled 4 of 5 (rules 1, proof 3, under H 0); open 1"),
+        "{stop}"
     );
 }

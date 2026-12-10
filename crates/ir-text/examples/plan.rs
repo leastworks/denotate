@@ -923,6 +923,77 @@ mod completion_tests {
         assert_eq!(j["plan"]["end"]["kind"], "complete");
     }
     #[test]
+    fn a_stop_reports_its_own_path_and_keeps_a_found_block() {
+        let run = |text: &str, cap: usize| {
+            let s = SourceFile::new("file:///stop.den", 1, text);
+            let p = load(&ProgramMembership::single("plan", [s.uri.clone()]), &[s]).unwrap();
+            let cap = cap.to_string();
+            let a = [
+                "root",
+                "--verification",
+                "checks",
+                "--max-oracle-calls",
+                &cap,
+            ];
+            export(&p, &parse(a.into_iter().map(str::to_owned)).unwrap())
+                .unwrap()
+                .1
+        };
+        let stop = |j: &Value| -> Option<String> {
+            j["events"]
+                .as_array()?
+                .iter()
+                .filter_map(|e| e["what"].as_str())
+                .find(|w| w.starts_with("stopped:"))
+                .map(str::to_owned)
+        };
+        // The stop event's path is the stopped question's path.
+        let gated = format!(
+            "input x();relation ga();ga():-x();relation a();relation b();a():-ga(),!b();b():-!ga(),!a();relation h();h():-a();h():-b();{V}"
+        );
+        let mut on_arm = 0;
+        for cap in 1..16 {
+            let j = run(&gated, cap);
+            let Some(event) = stop(&j) else { continue };
+            let undecided = j["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["state"] == "inconclusive")
+                .unwrap_or_else(|| panic!("{j}"));
+            let outcomes: Vec<String> = undecided["path"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| format!("{} = {}", name(&o["atom"]), o["value"]))
+                .collect();
+            let at = format!(" at [{}]: ", outcomes.join(", "));
+            assert!(event.contains(&at), "cap {cap}: {at} in {event}");
+            on_arm += usize::from(!outcomes.is_empty());
+        }
+        assert!(on_arm > 0, "some cap stops on an arm");
+        // A block found before the diagnosis is cut off is still reported.
+        let unread = format!("relation h();h();relation d();d():-d();{V}");
+        let mut cut = 0;
+        for cap in 1..16 {
+            let j = run(&unread, cap);
+            let Some(event) = stop(&j) else { continue };
+            if !event.contains("plan_processing") {
+                continue;
+            }
+            cut += 1;
+            let blocked = j["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["reason"] == "no-split")
+                .unwrap_or_else(|| panic!("cap {cap}: {j}"));
+            assert_eq!(name(&blocked["facts"][0]), "d", "{j}");
+            assert_eq!(blocked["diagnosis"]["resource"], "oracle calls", "{j}");
+        }
+        assert!(cut > 0, "some cap stops the blocked diagnosis");
+    }
+    #[test]
     fn lowering_diagnostics_name_their_evidence() {
         let run = |text: String, extra: &[&str]| {
             let s = SourceFile::new("file:///lowering.den", 1, text.as_str());
