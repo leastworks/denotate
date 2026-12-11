@@ -60,6 +60,13 @@ pub struct Options {
     /// joins included) and literal; a cutoff leaves the candidate unverified
     /// and uninstalled.
     pub validate_lowering: bool,
+    /// Completion plans: the widest difference clause of the shared ordinary
+    /// discovery (standing targets per question).
+    pub discovery_width: usize,
+    /// Completion plans: compare every settled fact's equation in the
+    /// accepted-trace check, the reference for the reduced check that
+    /// compares only facts not computed from their own rules.
+    pub full_trace: bool,
 }
 impl Options {
     pub const STABLE_ORACLE_CALLS: usize = 256;
@@ -92,6 +99,8 @@ impl Default for Options {
             classification_probe: None,
             sweep_questions: Some(16),
             validate_lowering: false,
+            discovery_width: 2000,
+            full_trace: false,
         }
     }
 }

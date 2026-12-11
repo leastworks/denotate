@@ -1037,7 +1037,8 @@ fn shared_discovery_is_asked_once_per_path_and_choices() {
         .filter(|e| e.what.starts_with("discovery at []"))
         .count();
     assert_eq!(discoveries, 1, "{events:?}");
-    assert!(asked(&events, "plan_forced") > 24, "{events:?}");
+    assert_eq!(asked(&events, "plan_forced (discovery)"), 1, "{events:?}");
+    assert_eq!(asked(&events, "plan_forced"), 24, "{events:?}");
 }
 
 #[test]

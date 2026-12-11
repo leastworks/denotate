@@ -1451,3 +1451,339 @@ fn a_totality_cover_keeps_a_carried_choice_on_its_side_of_the_guard() {
         }
     }
 }
+
+/// Compared and total equations from a build's trace-check events.
+fn trace_counts(events: &[denotate_plan::completion::Event]) -> Vec<(usize, usize)> {
+    events
+        .iter()
+        .filter_map(|e| {
+            let w = e.what.strip_prefix("trace check at ")?;
+            let w = &w[w.find("]: ")? + 3..];
+            let mut n = w
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|t| !t.is_empty());
+            Some((n.next()?.parse().ok()?, n.next()?.parse().ok()?))
+        })
+        .collect()
+}
+fn built_with_events(
+    p: &LoadedProgram,
+    options: &Options,
+) -> (Build, Vec<denotate_plan::completion::Event>) {
+    denotate_plan::completion::Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &denotate_check::Limits::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .build_with_events(options)
+    .unwrap()
+}
+
+#[test]
+fn the_reduced_trace_check_agrees_with_the_full_one() {
+    let v = "verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }";
+    let pure = format!("input x(); relation r(); r() :- x(); relation h(); h() :- r(); {v}");
+    let proved = format!(
+        "relation h(); h() :- h(); h() :- !h(); input x(); relation r(); r() :- h(), x(); {v}"
+    );
+    let enabled = format!(
+        "input enabled(); relation expected(); expected() :- enabled(), expected(); relation h(); h() :- expected(); {v}"
+    );
+    let never = format!(
+        "input x(); relation k(); k() :- x(), !x(); relation p(); relation q(); p() :- k(), !q(); q() :- !k(), !p();
+         relation h(); h() :- p(); h() :- q(); {v}"
+    );
+    let cases: Vec<(&str, String, Options)> = vec![
+        ("pure rule computation", pure, Options::default()),
+        ("H proved", proved, Options::default()),
+        ("trusted choice", enabled.clone(), Options::default()),
+        (
+            "one-sided fix",
+            never,
+            Options {
+                sweep_questions: Some(1),
+                ..Options::default()
+            },
+        ),
+        (
+            "join with choices on its arms",
+            joined_choices("a() :- a();"),
+            Options::default(),
+        ),
+    ];
+    for (name, text, options) in cases {
+        let p = loaded(&text);
+        let settles = |p: &LoadedProgram| match name {
+            "trusted choice" => Some(BTreeSet::from([key(p, "expected", &[]).relation])),
+            "join with choices on its arms" => Some(BTreeSet::from([
+                key(p, "a", &[]).relation,
+                key(p, "b", &[]).relation,
+            ])),
+            _ => None,
+        };
+        let mut outcomes = vec![];
+        let mut counts = vec![];
+        for full_trace in [false, true] {
+            let options = Options {
+                full_trace,
+                hypothesis_settles: settles(&p),
+                ..options.clone()
+            };
+            let (build, events) = built_with_events(&p, &options);
+            counts.push(trace_counts(&events));
+            outcomes.push(match build {
+                Build::Ready(plan) => {
+                    // No mismatch on any accepted run: the strict replay
+                    // compares every equation on every permitted input.
+                    validate_all(&p, &plan);
+                    "ready".to_string()
+                }
+                Build::Problems(problems) => {
+                    for q in &problems {
+                        // A returned witness breaks an equation on replay.
+                        if let Problem::TraceViolation { facts, .. } = q {
+                            assert!(!facts.is_empty(), "{name}: {problems:#?}");
+                        }
+                    }
+                    format!(
+                        "{:?}",
+                        problems
+                            .iter()
+                            .map(std::mem::discriminant)
+                            .collect::<Vec<_>>()
+                    )
+                }
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(outcomes[0], outcomes[1], "{name}");
+        // The reduced check compares no more equations than the full one.
+        for (reduced, full) in counts[0].iter().zip(&counts[1]) {
+            assert!(
+                reduced.0 <= full.0 && reduced.1 == full.1,
+                "{name}: {counts:?}"
+            );
+        }
+        if name == "pure rule computation" {
+            assert_eq!(counts[0], vec![(0, 2)], "{name}");
+        }
+    }
+}
+
+#[test]
+fn reduced_trace_preserves_each_accepted_mismatch_on_a_mixed_leaf() {
+    let p = loaded(
+        "input side(); input tag(); input raw();
+         relation g(); g() :- side(); relation available(); available() :- raw();
+         relation expected(); expected() :- available(), expected();
+         relation h(); h() :- tag(), expected(); relation output(); output() :- h();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let atom = |name| ground(&p, name, &[]);
+    let single = |term| PathFormula {
+        nodes: vec![term],
+        root: 0,
+    };
+    // A trusted choice sets expected to true. Its original equation reads
+    // available, which must be encoded even in the reduced check. The
+    // downstream output, computed from its rules, can be omitted.
+    let reduced = PlanPath {
+        computed: vec![
+            (atom("g"), single(PathTerm::Read(atom("side")))),
+            (atom("available"), single(PathTerm::Read(atom("raw")))),
+            (atom("expected"), single(PathTerm::Constant(true))),
+            (
+                atom("h"),
+                PathFormula {
+                    nodes: vec![
+                        PathTerm::Read(atom("tag")),
+                        PathTerm::Read(atom("expected")),
+                        PathTerm::And(vec![0, 1]),
+                    ],
+                    root: 2,
+                },
+            ),
+        ],
+        outcomes: vec![(atom("g"), true)],
+        ..Default::default()
+    };
+    let mut full = reduced.clone();
+    full.computed
+        .push((atom("output"), single(PathTerm::Read(atom("h")))));
+    let worlds = permitted(&e);
+    assert_eq!(worlds.len(), 8);
+    for inputs in worlds {
+        let mut reduced = reduced.clone();
+        reduced.inputs = inputs.clone();
+        full.inputs = inputs.clone();
+        for accepted in [false, true] {
+            let mismatch = inputs[&atom("side")]
+                && !inputs[&atom("raw")]
+                && (!accepted || inputs[&atom("tag")]);
+            for answer in [
+                e.plan_violation(&full, accepted).unwrap(),
+                e.plan_violation_of(&reduced, accepted, &[atom("expected")])
+                    .unwrap(),
+            ] {
+                match answer {
+                    Search::Exists(w) => {
+                        assert!(mismatch, "{inputs:?}, accepted={accepted}");
+                        for (a, value) in &inputs {
+                            assert_eq!(w.present.contains(a), *value);
+                        }
+                    }
+                    Search::None => assert!(!mismatch, "{inputs:?}, accepted={accepted}"),
+                    other => panic!("undecided trace check: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// gc breaks the cycle p/q on both arms; gf settles ten readers of the open
+/// self-loop r on each arm, none of them cyclic.
+fn cycle_or_fan_out(with_cycle: bool) -> String {
+    let mut text =
+        String::from("input x(); input y(); relation gf(); gf() :- y(); relation r(); r() :- r();");
+    for i in 0..10 {
+        text.push_str(&format!(
+            " relation e{i}(); e{i}() :- gf(), r(); relation f{i}(); f{i}() :- !gf(), r();"
+        ));
+    }
+    if with_cycle {
+        text.push_str(
+            " relation gc(); gc() :- x(); relation p(); relation q(); p() :- gc(), !q(); q() :- !gc(), !p();",
+        );
+    }
+    text.push_str(
+        " relation h(); h() :- r(); verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    text
+}
+
+#[test]
+fn splits_are_ranked_by_the_cycle_facts_they_settle() {
+    // gf settles twenty facts, gc four; gc settles cycle facts on both arms
+    // and comes first.
+    let p = loaded(&cycle_or_fan_out(true));
+    let (_, events) = built_with_events(&p, &Options::default());
+    let split = events
+        .iter()
+        .find(|e| e.what.starts_with("split on"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert!(split.what.starts_with("split on gc at []"), "{split:?}");
+    assert!(split.what.contains("cycle gain 2 / 2"), "{split:?}");
+    // With no cycle to gain, the all-fact score still chooses.
+    let p = loaded(&cycle_or_fan_out(false));
+    let (_, events) = built_with_events(&p, &Options::default());
+    let split = events
+        .iter()
+        .find(|e| e.what.starts_with("split on"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert!(split.what.starts_with("split on gf at []"), "{split:?}");
+    assert!(split.what.contains("cycle gain 0 / 0"), "{split:?}");
+}
+
+#[test]
+fn a_fixed_outcome_can_change_discovery_on_the_same_permitted_inputs() {
+    // b = b varies in its own scope. z = !z && !b can only be false,
+    // so the plan computes g = false on both inputs. This fix alone
+    // settles neither b nor p by rules. With g's cone, b is forced true
+    // by z's equation, and the rule for p is then false.
+    let p = loaded(
+        "input i(); relation b(); b() :- b(); relation z(); z() :- !z(), !b();
+         relation g(); g() :- z(); g() :- i(), !i();
+         relation p(); p() :- !g(), p(), !b();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let options = Options {
+        sweep_questions: Some(1),
+        ..Default::default()
+    };
+    let (build, events) = built_with_events(&p, &options);
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("fixed g = false at []"))
+    );
+    assert_eq!(validate_all(&p, &plan), 2);
+}
+
+#[test]
+fn chunked_discovery_keeps_what_it_concluded() {
+    // f is forced true (f = f ∨ ¬f), v and w follow free inputs.
+    let p = loaded(
+        "input x(); input y();
+         relation f(); f() :- f(); f() :- !f();
+         relation v(); v() :- x(); relation w(); w() :- y();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let engine = prepared(&p);
+    let targets: Vec<GroundAtom> = ["f", "v", "w"].iter().map(|n| ground(&p, n, &[])).collect();
+    let path = PlanPath::default();
+    let discover = |e: &denotate_check::completion_query::Engine, width| {
+        e.plan_discovery(
+            &path,
+            &targets,
+            &[],
+            PlanHypothesis::Omitted,
+            &targets,
+            width,
+        )
+        .unwrap()
+    };
+    // Completed: any width agrees with unchunked forcing.
+    let PathForced::Forced(forced) = engine
+        .plan_forced(&path, &targets, &[], PlanHypothesis::Omitted, &targets)
+        .unwrap()
+    else {
+        panic!("forcing")
+    };
+    for width in [1, 2, 2000] {
+        let d = discover(&engine, width);
+        assert!(
+            d.cutoff.is_none() && d.unanswered.is_empty() && !d.empty,
+            "{d:?}"
+        );
+        let agreed: BTreeSet<_> = d.agreed.iter().cloned().collect();
+        assert_eq!(agreed, forced.iter().cloned().collect(), "{width}");
+        let varies: BTreeSet<_> = d.varies.iter().cloned().collect();
+        assert_eq!(
+            varies,
+            BTreeSet::from([targets[1].clone(), targets[2].clone()])
+        );
+        assert!(d.widest <= width);
+    }
+    let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // Cut before the first model: nothing is concluded.
+    let d = discover(&engine.planning_probe(0, far), 1);
+    assert!(
+        d.cutoff.is_some() && d.varies.is_empty() && d.agreed.is_empty(),
+        "{d:?}"
+    );
+    assert_eq!(d.unanswered.len(), 3, "{d:?}");
+    let expired = engine.planning_probe(usize::MAX, std::time::Instant::now());
+    let d = discover(&expired, 1);
+    assert_eq!(d.cutoff.map(|c| c.resource), Some("deadline"));
+    assert_eq!(d.unanswered, targets);
+    // Cut after partial progress: the UNSAT chunk {f} is agreed, a later
+    // chunk's differing model shows variation, and the rest is unanswered.
+    let d = discover(&engine.planning_probe(3, far), 1);
+    assert!(d.cutoff.is_some(), "{d:?}");
+    assert_eq!(d.agreed, vec![(targets[0].clone(), true)], "{d:?}");
+    assert!(d.varies.contains(&targets[1]), "{d:?}");
+    let concluded: BTreeSet<_> = d.varies.iter().chain(&d.unanswered).cloned().collect();
+    assert_eq!(
+        concluded,
+        BTreeSet::from([targets[1].clone(), targets[2].clone()]),
+        "{d:?}"
+    );
+}

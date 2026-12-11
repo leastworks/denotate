@@ -50,6 +50,25 @@ pub enum PathForced {
     Forced(Vec<(GroundAtom, bool)>),
     Inconclusive(Inconclusive),
 }
+/// What a chunked discovery learned about its targets. Each conclusion is
+/// kept when the question is cut off.
+#[derive(Debug, Clone, Default)]
+pub struct Discovery {
+    /// Targets two interpretations of the scope disagree on.
+    pub varies: Vec<GroundAtom>,
+    /// Targets with one value in every interpretation of this scope: a
+    /// tested chunk had no differing model.
+    pub agreed: Vec<(GroundAtom, bool)>,
+    /// Targets neither shown to vary nor tested when the question stopped.
+    pub unanswered: Vec<GroundAtom>,
+    /// No assignment of W(P) has an interpretation: nothing is learned.
+    pub empty: bool,
+    /// The limit that stopped the question, if any.
+    pub cutoff: Option<Inconclusive>,
+    /// Difference questions asked, and the widest difference clause.
+    pub rounds: usize,
+    pub widest: usize,
+}
 /// How a plan question treats the hypothesis H. An ordinary proof settles a
 /// step without H's cone; a choice under H keeps it for both of its checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +139,22 @@ impl Engine {
             .plan_forced_in(path, scope, literals, hypothesis, targets)
     }
 
+    /// Like `plan_forced`, in chunks: each difference question covers at most
+    /// `width` standing targets. A differing model shows every target it
+    /// disagrees on varies; a chunk with no differing model is agreed in this
+    /// scope. Conclusions so far survive a cutoff.
+    pub fn plan_discovery(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: PlanHypothesis,
+        targets: &[GroundAtom],
+        width: usize,
+    ) -> Result<Discovery> {
+        self.scoped()
+            .plan_discovery_in(path, scope, literals, hypothesis, targets, width.max(1))
+    }
     /// An assignment of W(P) whose classification equations E({H}) have an
     /// interpretation with H = `value`. With classification existence on W,
     /// `None` for true establishes rejection on the path, and `None` for
@@ -157,10 +192,26 @@ impl Engine {
     /// run's values satisfy the whole program's equations. Every derived fact
     /// a computed fact's rules read must itself be computed.
     pub fn plan_violation(&self, path: &PlanPath, accepted: bool) -> Result<Search<Observation>> {
-        self.scoped().plan_violation_in(path, accepted)
+        self.scoped().plan_violation_in(path, accepted, None)
+    }
+    /// `plan_violation` comparing only the equations of `heads`; every value
+    /// they read must still be computed in `path.computed`. The other
+    /// computed facts are values only, never compared.
+    pub fn plan_violation_of(
+        &self,
+        path: &PlanPath,
+        accepted: bool,
+        heads: &[GroundAtom],
+    ) -> Result<Search<Observation>> {
+        self.scoped().plan_violation_in(path, accepted, Some(heads))
     }
 
-    fn plan_violation_in(&self, path: &PlanPath, accepted: bool) -> Result<Search<Observation>> {
+    fn plan_violation_in(
+        &self,
+        path: &PlanPath,
+        accepted: bool,
+        heads: Option<&[GroundAtom]>,
+    ) -> Result<Search<Observation>> {
         let h = match &self.classification {
             // H omitted by sparse grounding is false: no run is accepted.
             Some((c, _, h)) if accepted => match c.atoms.get(*h) {
@@ -198,8 +249,22 @@ impl Engine {
                 rules.entry(r.head).or_default().push(n);
             }
             let mut mismatches = vec![];
-            for (atom, value) in &defined {
-                let Some(&i) = self.program.atom_index.get(*atom) else {
+            let compared: Vec<(&GroundAtom, Lit)> = match heads {
+                None => defined.iter().map(|(a, l)| (*a, *l)).collect(),
+                Some(heads) => heads
+                    .iter()
+                    .map(|a| {
+                        Ok((
+                            a,
+                            *defined.get(a).ok_or(CheckError::InvalidRequest(
+                                "a compared head has no computation",
+                            ))?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?,
+            };
+            for (atom, value) in compared {
+                let Some(&i) = self.program.atom_index.get(atom) else {
                     continue;
                 };
                 let definition = if let Some(v) = cone.fixed[i] {
@@ -234,8 +299,8 @@ impl Engine {
                         s.run.cnf.or(&bodies, s.run.budget)?
                     }
                 };
-                let high = s.run.cnf.and(&[*value, !definition], s.run.budget)?;
-                let low = s.run.cnf.and(&[!*value, definition], s.run.budget)?;
+                let high = s.run.cnf.and(&[value, !definition], s.run.budget)?;
+                let low = s.run.cnf.and(&[!value, definition], s.run.budget)?;
                 mismatches.extend([high, low]);
             }
             if mismatches.is_empty() {
@@ -537,6 +602,108 @@ impl Engine {
             }
         }
         Ok(inputs.into_iter().collect())
+    }
+    fn plan_discovery_in(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: PlanHypothesis,
+        targets: &[GroundAtom],
+        width: usize,
+    ) -> Result<Discovery> {
+        let phase = "completion plan discovery";
+        let roots: Vec<GroundAtom> = scope.iter().chain(targets).cloned().collect();
+        let candidates: Vec<usize> = targets
+            .iter()
+            .filter(|a| !self.input_relations.contains(&a.relation))
+            .filter_map(|a| self.program.atom_index.get(a).copied())
+            .collect();
+        // Kept outside the search so a cutoff keeps what was concluded.
+        let mut started = false;
+        let mut standing: Vec<(usize, bool)> = vec![];
+        let mut varies: Vec<usize> = vec![];
+        let mut agreed: Vec<(usize, bool)> = vec![];
+        let (mut rounds, mut widest) = (0, 0);
+        let search = self.symbolic_search_in(&path.inputs, phase, 1, |s| {
+            let (cone, assumed) = self.plan_question(path, &roots, literals, hypothesis)?;
+            let mut pins = path_pins(s, path)?;
+            let encoded = s.encode(&cone, hypothesis.holds())?;
+            pins.extend(interpretation_pins(s, &encoded, &assumed));
+            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
+            if !s.solve(&[encoded.gate], &pins)? {
+                return Ok(None);
+            }
+            let values = s.values(&cone, &encoded)?;
+            standing = candidates.iter().map(|i| (*i, values[*i])).collect();
+            started = true;
+            while !standing.is_empty() {
+                // Leave room for the gate literal. If even one target cannot
+                // fit, clause() reports the ordinary cumulative CNF cutoff.
+                let available = s
+                    .run
+                    .budget
+                    .limits
+                    .max_dependencies
+                    .saturating_sub(s.run.cnf.literals)
+                    .saturating_sub(1);
+                let count = standing.len().min(width).min(available.max(1));
+                s.run.budget.charge(count, phase)?;
+                let differs = s.gate()?;
+                s.run.cnf.gate = Some(differs);
+                let clause = standing[..count]
+                    .iter()
+                    .map(|(i, v)| {
+                        let l = encoded.encoding.vars[*i];
+                        if *v { !l } else { l }
+                    })
+                    .collect();
+                s.run.cnf.clause(clause, s.run.budget)?;
+                s.run.cnf.gate = None;
+                rounds += 1;
+                widest = widest.max(count);
+                let found = s.solve(&[encoded.gate, differs], &pins)?;
+                if found {
+                    // Every standing target this model disagrees on varies.
+                    s.run.budget.charge(standing.len(), phase)?;
+                    let values = s.values(&cone, &encoded)?;
+                    standing.retain(|(i, v)| {
+                        let same = values[*i] == *v;
+                        if !same {
+                            varies.push(*i);
+                        }
+                        same
+                    });
+                } else {
+                    // No interpretation differs on this chunk: agreed here.
+                    agreed.extend(standing.drain(..count));
+                }
+                s.retire(differs)?;
+            }
+            Ok(Some(()))
+        })?;
+        let name = |i: usize| self.cone.atoms[i].clone();
+        let mut out = Discovery {
+            varies: varies.iter().map(|i| name(*i)).collect(),
+            agreed: agreed.iter().map(|(i, v)| (name(*i), *v)).collect(),
+            rounds,
+            widest,
+            ..Default::default()
+        };
+        match search {
+            Search::Exists(()) => {}
+            Search::None => out.empty = true,
+            Search::Inconclusive(c) => {
+                out.unanswered = if started {
+                    standing.iter().map(|(i, _)| name(*i)).collect()
+                } else {
+                    candidates.iter().map(|i| name(*i)).collect()
+                };
+                out.cutoff = Some(c);
+            }
+            Search::NotAnalysed => unreachable!(),
+        }
+        Ok(out)
     }
     fn plan_forced_in(
         &self,

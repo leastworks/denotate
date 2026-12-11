@@ -316,6 +316,11 @@ struct State {
     outcomes: Vec<(A, bool)>,
     /// Literals settled directly under H on this path.
     assumed: Vec<(A, bool)>,
+    /// Settled facts whose equations the accepted-trace check must compare:
+    /// proof installations (H and choices under H included) and joined
+    /// facts. A fact computed from its own rules on the plan's values
+    /// satisfies its equation by construction.
+    checked: BTreeSet<A>,
     /// Choices under H made on a join's arm and carried into its
     /// continuation, as `(fact, value, guard, guard value)`: the fact has
     /// the value on the runs that took that arm.
@@ -350,8 +355,9 @@ struct State {
     /// path's diagnosis; at most eight.
     refusals: Vec<Refusal>,
     /// The shared ordinary discovery for this path and choices (outcomes
-    /// and choices under H, by count): the facts it found forced, or `None`
-    /// when it was cut off or found no run. Asked once per path and choices.
+    /// and choices under H, by count): the facts it showed to vary, kept on
+    /// a cutoff, or `None` when it found no run. Asked once per path and
+    /// choices.
     ordinary_discovery: Option<((usize, usize), Option<BTreeSet<A>>)>,
     /// The discovery's candidates under H, for the S (`order.len()`) they
     /// were found in.
@@ -671,6 +677,7 @@ impl Flow<'_> {
             outcomes: vec![],
             assumed: vec![],
             guarded: vec![],
+            checked: BTreeSet::new(),
             open: 0,
             settled_by: [0; 3],
             failed: BTreeMap::new(),
@@ -826,20 +833,10 @@ impl Flow<'_> {
                 self.path_label(&s)
             ));
             steps.extend(arm.steps);
-            // The same assignments reach the path. A new choice under H in
-            // the trial can make an earlier failed proof succeed.
-            let mut next = arm.state;
-            if next.assumed.len() == s.assumed.len() {
-                for (k, why) in std::mem::take(&mut s.failed) {
-                    next.failed.entry(k).or_insert(why);
-                }
-                if let Some((at, found)) = s.ordinary_discovery.take() {
-                    if at == s.context() {
-                        next.ordinary_discovery = Some((next.context(), found));
-                    }
-                }
-            }
-            return Ok(Taken::Continue(next, steps));
+            // The inputs are unchanged, but the fixed outcome and its equations
+            // now constrain interpretations. Keep the feasible arm's proof
+            // results under that constraint.
+            return Ok(Taken::Continue(arm.state, steps));
         }
         // A trial arm stops at its sweep budget. Once its split is taken, it
         // finishes its proofs, so the join sees what each arm settles.
@@ -886,13 +883,22 @@ impl Flow<'_> {
             ),
             Some(a) => format!("{} (gain {})", a.state.open, s.open - a.state.open),
         };
+        let cyclic = self.cyclic(&s)?;
+        let cycle = |a: &Option<Arm>| {
+            a.as_ref().map_or(0, |a| {
+                a.settled.iter().filter(|f| cyclic.contains(f)).count()
+            })
+        };
         let label = format!(
-            "split on {} at {}: open {} -> arms {} / {}",
+            "split on {} at {}: open {} -> arms {} / {}; cycle gain {} / {} of {}",
             self.label(&self.facts[on].key),
             self.path_label(&s),
             s.open,
             arm(&arms[0]),
-            arm(&arms[1])
+            arm(&arms[1]),
+            cycle(&arms[0]),
+            cycle(&arms[1]),
+            cyclic.len()
         );
         self.event(label);
         let feasible: Vec<&Arm> = arms.iter().flatten().collect();
@@ -906,7 +912,6 @@ impl Flow<'_> {
         }
         // Only the stuck cycles' facts join; what they feed is planned once
         // after the join.
-        let cyclic = self.cyclic(&s)?;
         let joined: BTreeSet<A> = joined
             .unwrap_or_default()
             .intersection(&cyclic)
@@ -963,20 +968,65 @@ impl Flow<'_> {
     /// it computes.
     fn whole_program(&mut self, s: &State) -> Result<std::result::Result<bool, Inconclusive>> {
         let mut path = self.path(s)?;
+        let accepted = self.hypothesis.is_some();
+        // The heads whose equations are compared, and the plan formulas
+        // their comparison reads: each head's value and every operand of its
+        // original equation, the path's outcomes, carried guards and
+        // computed acceptance, through the formulas those values read.
+        let heads: Vec<A> = s
+            .order
+            .iter()
+            .copied()
+            .filter(|a| self.options.full_trace || s.checked.contains(a))
+            .collect();
+        let mut needed = BTreeSet::new();
+        let mut pending: Vec<A> = heads.clone();
+        for &a in &heads {
+            for (body, _) in &self.facts[a].rules {
+                pending.extend(body.iter().map(|(b, _)| *b));
+            }
+        }
+        pending.extend(s.outcomes.iter().map(|(a, _)| *a));
+        pending.extend(s.guarded.iter().map(|(_, _, g, _)| *g));
+        pending.extend(self.hypothesis.filter(|_| accepted));
+        while let Some(a) = pending.pop() {
+            self.work.tick(1)?;
+            if self.facts[a].input || !needed.insert(a) {
+                continue;
+            }
+            if let Some(f) = &s.formula[a] {
+                reads_of(f, &mut pending);
+            }
+        }
         let mut computed = vec![];
-        for &a in &s.order {
+        for &a in s.order.iter().filter(|a| needed.contains(a)) {
             self.work.tick(1)?;
             computed.push((
                 self.facts[a].ground.clone(),
                 self.path_formula(s.formula[a].as_ref().unwrap()),
             ));
         }
+        self.event(format!(
+            "trace check at {}: {} of {} equations compared, {} of {} formulas encoded",
+            self.path_label(s),
+            heads.len(),
+            s.order.len(),
+            computed.len(),
+            s.order.len()
+        ));
         path.computed = computed;
+        let heads: Vec<GroundAtom> = heads
+            .iter()
+            .map(|a| self.facts[*a].ground.clone())
+            .collect();
         self.ask("plan_violation", s)?;
-        match self
-            .engine
-            .plan_violation(&path, self.hypothesis.is_some())?
-        {
+        let engine = self.bounded();
+        let answer = if self.options.full_trace {
+            engine.plan_violation(&path, accepted)?
+        } else {
+            engine.plan_violation_of(&path, accepted, &heads)?
+        };
+        match answer {
             Search::None => Ok(Ok(true)),
             Search::Exists(observation) => {
                 let facts = self.violated(s, &observation);
@@ -1152,6 +1202,13 @@ impl Flow<'_> {
         let time = (self.remaining() / 16).min(std::time::Duration::from_secs(2));
         self.engine
             .planning_probe(usize::MAX, Instant::now() + time)
+    }
+    /// The engine for a required question (the accepted-trace check, the
+    /// final certification): the rest of the invocation's time, so the
+    /// question cannot outlive the invocation's deadline.
+    fn bounded(&self) -> q::Engine {
+        self.engine
+            .planning_probe(usize::MAX, Instant::now() + self.remaining())
     }
     /// Time left before the invocation's own deadline.
     fn remaining(&self) -> std::time::Duration {
@@ -1372,14 +1429,14 @@ impl Flow<'_> {
             };
             let answer = self.call(call).and_then(|()| match o.owed {
                 Owed::Existence => Ok(
-                    match self.engine.plan_classification_gap(&o.path, &options)? {
+                    match self.bounded().plan_classification_gap(&o.path, &options)? {
                         Search::None => Search::None,
                         Search::Exists(w) => Search::Exists((w, None)),
                         Search::Inconclusive(c) => Search::Inconclusive(c),
                         Search::NotAnalysed => Search::NotAnalysed,
                     },
                 ),
-                Owed::Ambiguity => Ok(match self.engine.plan_classification_pair(&o.path)? {
+                Owed::Ambiguity => Ok(match self.bounded().plan_classification_pair(&o.path)? {
                     Search::None => Search::None,
                     Search::Exists((w, d)) => Search::Exists((w, Some(d))),
                     Search::Inconclusive(c) => Search::Inconclusive(c),
@@ -1840,6 +1897,7 @@ impl Flow<'_> {
         s.order.push(a);
         s.open -= 1;
         s.settled_by[if hypothesis { 2 } else { 1 }] += 1;
+        s.checked.insert(a);
         if hypothesis {
             s.assumed.push((a, value));
             s.failed.clear();
@@ -1957,49 +2015,60 @@ impl Flow<'_> {
         let assumed = self.literals(&s.assumed);
         // Discovery over every open fact at once. Each interpretation of that
         // larger scope restricts to one of a component's own scope, so a fact
-        // with two values there has two values in its own scope too: only
-        // components holding a forced fact are asked on their own. It is
-        // asked once per path and choices, with its own share of the time;
-        // a cutoff falls back to asking each component.
+        // with two values there has two values in its own scope too: a
+        // component is skipped only when all its facts are shown to vary.
+        // Agreed and unanswered facts are asked on their own. Discovery is
+        // asked in bounded chunks, once per path and choices, with its own
+        // share of the time; what it concluded survives a cutoff.
         let context = s.context();
-        let discovered = match &s.ordinary_discovery {
-            Some((at, found)) if *at == context => found.clone(),
+        let varies = match &s.ordinary_discovery {
+            Some((at, varies)) if *at == context => varies.clone(),
             _ => {
                 let all = self.grounds(&groups.concat());
-                self.ask("plan_forced", s)?;
+                self.ask("plan_forced (discovery)", s)?;
                 let started = Instant::now();
-                let found: Option<BTreeSet<A>> = match self.discovery().plan_forced(
+                let found = self.discovery().plan_discovery(
                     &path,
                     &all,
                     &assumed,
                     PlanHypothesis::Omitted,
                     &all,
-                )? {
-                    PathForced::Forced(f) => Some(
-                        f.iter()
-                            .map(|(a, _)| self.index(a))
-                            .collect::<Result<_>>()?,
-                    ),
-                    // No run has an interpretation of every open fact
-                    // together: nothing follows for one component.
-                    PathForced::Empty => None,
-                    PathForced::Inconclusive(c) => {
-                        self.soft(c)?;
-                        None
+                    self.options.discovery_width,
+                )?;
+                let cause = match &found.cutoff {
+                    Some(c) => {
+                        self.soft(c.clone())?;
+                        format!("; stopped by {}", c.resource)
                     }
+                    None => String::new(),
                 };
                 self.event(format!(
-                    "discovery at {}: {} open facts, {} in {:.2}s",
+                    "discovery at {}: {} open facts: {} vary, {} agreed, {} unanswered{} in {:.2}s ({} rounds, widest {}{cause})",
                     self.path_label(s),
                     all.len(),
-                    match &found {
-                        Some(f) => format!("{} forced", f.len()),
-                        None => "none usable".into(),
-                    },
-                    started.elapsed().as_secs_f64()
+                    found.varies.len(),
+                    found.agreed.len(),
+                    found.unanswered.len(),
+                    if found.empty { ", no interpretation" } else { "" },
+                    started.elapsed().as_secs_f64(),
+                    found.rounds,
+                    found.widest
                 ));
-                s.ordinary_discovery = Some((context, found.clone()));
-                found
+                // An empty family shows nothing; a fact shown to vary in the
+                // larger scope varies in its own.
+                let varies: Option<BTreeSet<A>> = if found.empty {
+                    None
+                } else {
+                    Some(
+                        found
+                            .varies
+                            .iter()
+                            .map(|a| self.index(a))
+                            .collect::<Result<_>>()?,
+                    )
+                };
+                s.ordinary_discovery = Some((context, varies.clone()));
+                varies
             }
         };
         let mut progress = false;
@@ -2011,9 +2080,9 @@ impl Flow<'_> {
                 s.paused = !progress;
                 break;
             }
-            if discovered
+            if varies
                 .as_ref()
-                .is_some_and(|d| !key.iter().any(|a| d.contains(a)))
+                .is_some_and(|v| key.iter().all(|a| v.contains(a)))
             {
                 s.failed.insert(key, Unsettled::Unforced);
                 continue;
@@ -2644,22 +2713,38 @@ impl Flow<'_> {
     /// either way follow, in candidate order.
     fn ranked(&mut self, s: &State) -> Result<Vec<A>> {
         let started = Instant::now();
+        // The parent's open cycles, live self-loops included: a split is
+        // ranked first by the cycle facts it settles in each arm.
+        let cyclic = self.cyclic(s)?;
         let mut scored = vec![];
         let mut rest = vec![];
         for (order, c) in self.candidates(s)?.into_iter().enumerate() {
             self.trials.0 += 2;
             let mut gains = [0; 2];
-            for (gain, value) in gains.iter_mut().zip([true, false]) {
+            let mut cycle = [0; 2];
+            for ((gain, cycle), value) in gains.iter_mut().zip(cycle.iter_mut()).zip([true, false])
+            {
                 let mut t = s.clone();
                 t.known[c] = Some(Known::Constant(value));
                 self.evaluate(&mut t, &mut vec![])?;
                 *gain = s.open - t.open;
+                *cycle = t.order[s.order.len()..]
+                    .iter()
+                    .filter(|a| cyclic.contains(a))
+                    .count();
             }
             if gains == [0, 0] {
                 rest.push(c);
             } else {
-                let both = gains.iter().all(|g| *g > 0);
-                scored.push((std::cmp::Reverse((both, gains[0] + gains[1])), order, c));
+                // Cycle progress on both arms, then total cycle progress;
+                // the all-fact score breaks ties.
+                let key = (
+                    cycle.iter().all(|g| *g > 0),
+                    cycle[0] + cycle[1],
+                    gains.iter().all(|g| *g > 0),
+                    gains[0] + gains[1],
+                );
+                scored.push((std::cmp::Reverse(key), order, c));
             }
         }
         scored.sort();
@@ -2787,9 +2872,12 @@ impl Flow<'_> {
             s.order.push(*a);
             s.open -= 1;
             s.settled_by[0] += 1;
+            // An arm may hold a proof or a private value: keep the check.
+            s.checked.insert(*a);
         }
         // A choice under H made on an arm and joined holds, with its value,
         // on the runs that took that arm: later questions and steps keep it.
+        let earlier_guards = s.guarded.len();
         for (arm, taken) in arms.iter().zip([true, false]) {
             let Some(arm) = arm else { continue };
             for (a, v) in &arm.state.assumed[s.assumed.len()..] {
@@ -2797,6 +2885,9 @@ impl Flow<'_> {
                     s.guarded.push((*a, *v, on, taken));
                 }
             }
+        }
+        if s.guarded.len() != earlier_guards {
+            s.failed.clear();
         }
         let [when_true, when_false] = arm_steps;
         steps.push(Step::Join {
