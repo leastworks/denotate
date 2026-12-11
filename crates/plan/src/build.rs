@@ -63,6 +63,10 @@ pub struct Options {
     /// Completion plans: the widest difference clause of the shared ordinary
     /// discovery (standing targets per question).
     pub discovery_width: usize,
+    /// Completion plans: consecutive difference rounds without a confirmed
+    /// chunk after which the shared ordinary discovery yields, while a full
+    /// chunk still stands; `None` never yields.
+    pub discovery_patience: Option<usize>,
     /// Completion plans: compare every settled fact's equation in the
     /// accepted-trace check, the reference for the reduced check that
     /// compares only facts not computed from their own rules.
@@ -99,7 +103,8 @@ impl Default for Options {
             classification_probe: None,
             sweep_questions: Some(16),
             validate_lowering: false,
-            discovery_width: 2000,
+            discovery_width: 256,
+            discovery_patience: None,
             full_trace: false,
         }
     }

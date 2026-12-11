@@ -68,6 +68,13 @@ pub struct Discovery {
     /// Difference questions asked, and the widest difference clause.
     pub rounds: usize,
     pub widest: usize,
+    /// Stopped by its patience: that many consecutive rounds without a
+    /// confirmed chunk, with at least one full chunk still standing. A
+    /// scheduling stop, not a solver cutoff; the rest is unanswered.
+    pub yielded: bool,
+    /// The longest run of rounds without a confirmed chunk, the initial and
+    /// trailing runs included.
+    pub longest_gap: usize,
 }
 /// How a plan question treats the hypothesis H. An ordinary proof settles a
 /// step without H's cone; a choice under H keeps it for both of its checks.
@@ -152,8 +159,31 @@ impl Engine {
         targets: &[GroundAtom],
         width: usize,
     ) -> Result<Discovery> {
-        self.scoped()
-            .plan_discovery_in(path, scope, literals, hypothesis, targets, width.max(1))
+        self.plan_discovery_with_patience(path, scope, literals, hypothesis, targets, width, None)
+    }
+
+    /// With patience configured, discovery yields after that many consecutive
+    /// rounds without a confirmed chunk while a full chunk still stands.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_discovery_with_patience(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: PlanHypothesis,
+        targets: &[GroundAtom],
+        width: usize,
+        patience: Option<usize>,
+    ) -> Result<Discovery> {
+        self.scoped().plan_discovery_in(
+            path,
+            scope,
+            literals,
+            hypothesis,
+            targets,
+            width.max(1),
+            patience,
+        )
     }
     /// An assignment of W(P) whose classification equations E({H}) have an
     /// interpretation with H = `value`. With classification existence on W,
@@ -603,6 +633,7 @@ impl Engine {
         }
         Ok(inputs.into_iter().collect())
     }
+    #[allow(clippy::too_many_arguments)]
     fn plan_discovery_in(
         &self,
         path: &PlanPath,
@@ -611,6 +642,7 @@ impl Engine {
         hypothesis: PlanHypothesis,
         targets: &[GroundAtom],
         width: usize,
+        patience: Option<usize>,
     ) -> Result<Discovery> {
         let phase = "completion plan discovery";
         let roots: Vec<GroundAtom> = scope.iter().chain(targets).cloned().collect();
@@ -625,6 +657,8 @@ impl Engine {
         let mut varies: Vec<usize> = vec![];
         let mut agreed: Vec<(usize, bool)> = vec![];
         let (mut rounds, mut widest) = (0, 0);
+        // Rounds since the last confirmed chunk, and the longest such run.
+        let (mut since, mut longest_gap, mut yielded) = (0, 0, false);
         let search = self.symbolic_search_in(&path.inputs, phase, 1, |s| {
             let (cone, assumed) = self.plan_question(path, &roots, literals, hypothesis)?;
             let mut pins = path_pins(s, path)?;
@@ -638,6 +672,10 @@ impl Engine {
             standing = candidates.iter().map(|i| (*i, values[*i])).collect();
             started = true;
             while !standing.is_empty() {
+                if patience.is_some_and(|p| since >= p) && standing.len() >= width {
+                    yielded = true;
+                    break;
+                }
                 // Leave room for the gate literal. If even one target cannot
                 // fit, clause() reports the ordinary cumulative CNF cutoff.
                 let available = s
@@ -678,6 +716,12 @@ impl Engine {
                     // No interpretation differs on this chunk: agreed here.
                     agreed.extend(standing.drain(..count));
                 }
+                if found {
+                    since += 1;
+                    longest_gap = longest_gap.max(since);
+                } else {
+                    since = 0;
+                }
                 s.retire(differs)?;
             }
             Ok(Some(()))
@@ -688,9 +732,14 @@ impl Engine {
             agreed: agreed.iter().map(|(i, v)| (name(*i), *v)).collect(),
             rounds,
             widest,
+            yielded,
+            longest_gap,
             ..Default::default()
         };
         match search {
+            Search::Exists(()) if yielded => {
+                out.unanswered = standing.iter().map(|(i, _)| name(*i)).collect();
+            }
             Search::Exists(()) => {}
             Search::None => out.empty = true,
             Search::Inconclusive(c) => {

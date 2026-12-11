@@ -1787,3 +1787,183 @@ fn chunked_discovery_keeps_what_it_concluded() {
         "{d:?}"
     );
 }
+
+/// Ten downstream facts, declared first, each read through its own computed
+/// premise; the knot is the gated cycle p/q and the self-loop r.
+fn knot_behind_downstream_premises() -> String {
+    let mut text = String::from("input x(); input y();");
+    for i in 0..10 {
+        text.push_str(&format!(
+            " relation gd{i}(); gd{i}() :- y(); relation d{i}(); d{i}() :- gd{i}(), p();"
+        ));
+    }
+    text.push_str(
+        " relation gk(); gk() :- x(); relation p(); relation q(); p() :- gk(), !q(); q() :- !gk(), !p();
+         relation gr(); gr() :- y(); relation r(); r() :- r(), gr();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    text
+}
+
+#[test]
+fn knot_premises_come_first_in_the_shortlist() {
+    // A cap of three is filled by downstream premises in fact order; the
+    // knot's premises (gk for the cycle, gr for the self-loop) come first.
+    let p = loaded(&knot_behind_downstream_premises());
+    for cap in [1, 3] {
+        let options = Options {
+            max_split_candidates: cap,
+            ..Options::default()
+        };
+        let (_, events) = built_with_events(&p, &options);
+        let split = events
+            .iter()
+            .find(|e| e.what.starts_with("split on"))
+            .unwrap_or_else(|| panic!("{events:?}"));
+        assert!(
+            split.what.starts_with("split on gk at []")
+                || split.what.starts_with("split on gr at []"),
+            "{split:?}"
+        );
+        assert!(
+            split.what.contains(&format!(
+                "shortlist {} knot premises of 2 eligible",
+                cap.min(2)
+            )),
+            "{split:?}"
+        );
+    }
+}
+
+#[test]
+fn downstream_facts_wait_for_the_cut_and_settle_by_evaluation() {
+    // d reads the cycle p/q; while the knot is open, discovery covers only
+    // p and q, and after the split on g, d is computed by its rule.
+    let p = loaded(
+        "input x(); input y();
+         relation g(); g() :- x(); relation p(); relation q(); p() :- g(), !q(); q() :- !g(), !p();
+         relation d(); d() :- p(), y();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let (build, events) = built_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 4);
+    assert!(
+        events.iter().any(|e| e
+            .what
+            .starts_with("discovery at [] over the knot: 2 open facts")),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.what.starts_with("downstream turn")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_deferred_proof_gets_its_turn_before_the_path_blocks() {
+    // The self-loop r cannot be cut. e = r ∧ ¬r reads it, so its proof
+    // (e = false) is deferred; before the path blocks it gets its turn, and
+    // the block names r alone.
+    let p = loaded(
+        "relation r(); r() :- r(); relation e(); e() :- r(), !r();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let (build, events) = built_with_events(&p, &Options::default());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("downstream turn at []: 1 deferred")),
+        "{events:?}"
+    );
+    let Build::Problems(problems) = build else {
+        panic!("r stays open")
+    };
+    let (r, e) = (key(&p, "r", &[]), key(&p, "e", &[]));
+    assert!(
+        matches!(problems.as_slice(), [Problem::Blocked { facts, .. }] if *facts == [r.clone()] && !facts.contains(&e)),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_paused_sweep_takes_the_shared_ranking() {
+    // One question per sweep pauses at once: the rules-only split comes
+    // from the same ranking as the ordinary path, so gc (cycle gain on both
+    // arms) is taken before gf's fan-out.
+    let p = loaded(&cycle_or_fan_out(true));
+    let options = Options {
+        sweep_questions: Some(1),
+        ..Options::default()
+    };
+    let (_, events) = built_with_events(&p, &options);
+    let split = events
+        .iter()
+        .find(|e| e.what.starts_with("split on"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert!(split.what.starts_with("split on gc at []"), "{split:?}");
+}
+
+/// Six targets t_i, at most one true (one grouped input), and a forced f.
+const PICKS: &str = "
+    sort S; const s0, s1, s2, s3, s4, s5: S;
+    input pick(s: S) at_most_one(group_by: ());
+    relation t0(); t0() :- pick(s0); relation t1(); t1() :- pick(s1);
+    relation t2(); t2() :- pick(s2); relation t3(); t3() :- pick(s3);
+    relation t4(); t4() :- pick(s4); relation t5(); t5() :- pick(s5);
+    relation f(); f() :- f(); f() :- !f();
+    verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }";
+
+#[test]
+fn an_unproductive_discovery_yields_and_keeps_its_conclusions() {
+    let p = loaded(PICKS);
+    let engine = prepared(&p);
+    let names =
+        |ns: &[&str]| -> Vec<GroundAtom> { ns.iter().map(|n| ground(&p, n, &[])).collect() };
+    let ts = names(&["t0", "t1", "t2", "t3", "t4", "t5"]);
+    let discover = |targets: &[GroundAtom], width, patience| {
+        engine
+            .plan_discovery_with_patience(
+                &PlanPath::default(),
+                targets,
+                &[],
+                PlanHypothesis::Omitted,
+                targets,
+                width,
+                patience,
+            )
+            .unwrap()
+    };
+    // Before any agreement: each differing model shows at most two targets
+    // vary, so two rounds without a confirmed chunk yield with a full chunk
+    // standing. Variation is kept, the rest is unanswered, no cutoff.
+    let d = discover(&ts, 1, Some(2));
+    assert!(
+        d.yielded && d.cutoff.is_none() && d.agreed.is_empty(),
+        "{d:?}"
+    );
+    assert_eq!(d.rounds, 2, "{d:?}");
+    assert!(!d.varies.is_empty() && !d.unanswered.is_empty(), "{d:?}");
+    assert_eq!(d.varies.len() + d.unanswered.len(), 6, "{d:?}");
+    assert_eq!(d.longest_gap, 2, "{d:?}");
+    // A confirmed chunk resets the count: t0 varies, f is agreed, then two
+    // more rounds without a confirmation yield.
+    let mut order = vec![ts[0].clone(), ground(&p, "f", &[])];
+    order.extend(ts[1..].iter().cloned());
+    let d = discover(&order, 1, Some(2));
+    assert!(d.yielded, "{d:?}");
+    assert_eq!(d.agreed, vec![(ground(&p, "f", &[]), true)], "{d:?}");
+    assert_eq!(d.rounds, 4, "{d:?}");
+    // Below one full chunk the question finishes instead of yielding.
+    let d = discover(&ts[..3], 4, Some(1));
+    assert!(
+        !d.yielded && d.unanswered.is_empty() && d.cutoff.is_none(),
+        "{d:?}"
+    );
+    // Without patience it never yields.
+    let d = discover(&ts, 1, None);
+    assert!(!d.yielded && d.unanswered.is_empty(), "{d:?}");
+    assert_eq!(d.varies.len(), 6, "{d:?}");
+}

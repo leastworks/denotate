@@ -358,7 +358,12 @@ struct State {
     /// and choices under H, by count): the facts it showed to vary, kept on
     /// a cutoff, or `None` when it found no run. Asked once per path and
     /// choices.
-    ordinary_discovery: Option<((usize, usize), Option<BTreeSet<A>>)>,
+    ordinary_discovery: Option<((usize, usize), bool, Option<BTreeSet<A>>)>,
+    /// Deferred downstream components get their turn: proofs over every
+    /// open component, not only the knot's.
+    downstream: bool,
+    /// Open facts when the deferred components last had their turn.
+    downstream_tried: Option<usize>,
     /// The discovery's candidates under H, for the S (`order.len()`) they
     /// were found in.
     discovered: Option<(usize, Vec<(GroundAtom, bool)>)>,
@@ -434,6 +439,8 @@ struct Flow<'e> {
     trials: (usize, std::time::Duration),
     /// A confirmed lowering violation stopped the build.
     halted: bool,
+    /// The last shortlist: knot premises, and candidates before the cap.
+    shortlist: (usize, usize),
 }
 
 impl Planner<'_> {
@@ -599,6 +606,7 @@ impl Planner<'_> {
             pending: vec![],
             trials: (0, std::time::Duration::ZERO),
             halted: false,
+            shortlist: (0, 0),
         };
         let entry = flow.entry();
         flow.mark(&entry);
@@ -690,6 +698,8 @@ impl Flow<'_> {
             attempted: BTreeMap::new(),
             refusals: vec![],
             ordinary_discovery: None,
+            downstream: false,
+            downstream_tried: None,
             discovered: None,
         };
         for (a, f) in self.facts.iter().enumerate() {
@@ -797,6 +807,21 @@ impl Flow<'_> {
                 return Ok(None);
             }
             let Some(split) = chosen else {
+                // Deferred downstream proofs get a turn before the path
+                // blocks; scheduling resumes on progress.
+                if s.downstream_tried != Some(s.open) {
+                    let deferred = self.deferred(&s)?;
+                    if deferred > 0 {
+                        s.downstream = true;
+                        s.downstream_tried = Some(s.open);
+                        let turn = format!(
+                            "downstream turn at {}: {deferred} deferred components",
+                            self.path_label(&s)
+                        );
+                        self.event(turn);
+                        continue;
+                    }
+                }
                 let done = format!("blocked {}: {}", self.path_label(&s), self.progress(&s));
                 self.event(done);
                 self.blocked(&s, limit.unwrap_or(Blocked::NoSplit))?;
@@ -890,7 +915,7 @@ impl Flow<'_> {
             })
         };
         let label = format!(
-            "split on {} at {}: open {} -> arms {} / {}; cycle gain {} / {} of {}",
+            "split on {} at {}: open {} -> arms {} / {}; cycle gain {} / {} of {}; shortlist {} knot premises of {} eligible; {} candidates before cap {}",
             self.label(&self.facts[on].key),
             self.path_label(&s),
             s.open,
@@ -898,7 +923,11 @@ impl Flow<'_> {
             arm(&arms[1]),
             cycle(&arms[0]),
             cycle(&arms[1]),
-            cyclic.len()
+            cyclic.len(),
+            self.shortlist.0.min(self.options.max_split_candidates),
+            self.shortlist.0,
+            self.shortlist.1,
+            self.options.max_split_candidates
         );
         self.event(label);
         let feasible: Vec<&Arm> = arms.iter().flatten().collect();
@@ -1699,6 +1728,9 @@ impl Flow<'_> {
         s.paused = false;
         loop {
             self.evaluate(s, steps)?;
+            if s.downstream && s.downstream_tried != Some(s.open) {
+                s.downstream = false;
+            }
             if s.open == 0 {
                 return Ok(Ok(()));
             }
@@ -1983,16 +2015,36 @@ impl Flow<'_> {
     fn cyclic(&mut self, s: &State) -> Result<BTreeSet<A>> {
         let mut out = BTreeSet::new();
         for group in self.open_components(s)? {
-            let looped = group.len() > 1
-                || self.facts[group[0]]
-                    .rules
-                    .iter()
-                    .any(|(b, _)| !self.dead(s, b) && b.iter().any(|(x, _)| *x == group[0]));
-            if looped {
+            if self.is_cycle(s, &group) {
                 out.extend(group);
             }
         }
         Ok(out)
+    }
+    /// An open component with a live cycle: several facts, or a live
+    /// self-loop.
+    fn is_cycle(&self, s: &State, group: &[A]) -> bool {
+        group.len() > 1
+            || self.facts[group[0]]
+                .rules
+                .iter()
+                .any(|(b, _)| !self.dead(s, b) && b.iter().any(|(x, _)| *x == group[0]))
+    }
+    /// Open components outside the knot whose proofs are still deferred.
+    fn deferred(&mut self, s: &State) -> Result<usize> {
+        let groups = self.open_components(s)?;
+        if !groups.iter().any(|g| self.is_cycle(s, g)) {
+            return Ok(0);
+        }
+        Ok(groups
+            .into_iter()
+            .filter(|g| !self.is_cycle(s, g))
+            .map(|mut g| {
+                g.retain(|a| Some(*a) != self.hypothesis);
+                g
+            })
+            .filter(|g| !g.is_empty() && !s.failed.contains_key(g))
+            .count())
     }
     /// Ordinary forcing is proved in the scope of each open component, with
     /// the path outcomes and earlier choices. Totality of that scope for each
@@ -2004,6 +2056,19 @@ impl Flow<'_> {
         steps: &mut Vec<Step>,
     ) -> Result<std::result::Result<bool, Inconclusive>> {
         let mut groups = self.open_components(s)?;
+        // While the knot (the open cycles) remains, only its components are
+        // proved; the components downstream of it wait for evaluation after
+        // a cut, or for their turn before the path blocks.
+        let knot: BTreeSet<A> = groups
+            .iter()
+            .filter(|g| self.is_cycle(s, g))
+            .flatten()
+            .copied()
+            .collect();
+        let focus = !knot.is_empty() && !s.downstream;
+        if focus {
+            groups.retain(|g| knot.contains(&g[0]));
+        }
         for g in &mut groups {
             g.retain(|a| Some(*a) != self.hypothesis);
         }
@@ -2022,29 +2087,35 @@ impl Flow<'_> {
         // share of the time; what it concluded survives a cutoff.
         let context = s.context();
         let varies = match &s.ordinary_discovery {
-            Some((at, varies)) if *at == context => varies.clone(),
+            Some((at, scope, varies)) if *at == context && *scope == focus => varies.clone(),
             _ => {
                 let all = self.grounds(&groups.concat());
                 self.ask("plan_forced (discovery)", s)?;
                 let started = Instant::now();
-                let found = self.discovery().plan_discovery(
+                let found = self.discovery().plan_discovery_with_patience(
                     &path,
                     &all,
                     &assumed,
                     PlanHypothesis::Omitted,
                     &all,
                     self.options.discovery_width,
+                    self.options.discovery_patience,
                 )?;
                 let cause = match &found.cutoff {
                     Some(c) => {
                         self.soft(c.clone())?;
                         format!("; stopped by {}", c.resource)
                     }
+                    None if found.yielded => format!(
+                        "; yielded after {} rounds without a confirmed chunk",
+                        self.options.discovery_patience.unwrap_or(0)
+                    ),
                     None => String::new(),
                 };
                 self.event(format!(
-                    "discovery at {}: {} open facts: {} vary, {} agreed, {} unanswered{} in {:.2}s ({} rounds, widest {}{cause})",
+                    "discovery at {} over {}: {} open facts: {} vary, {} agreed, {} unanswered{} in {:.2}s ({} rounds, widest {}, longest gap {}{cause})",
                     self.path_label(s),
+                    if focus { "the knot" } else { "every open fact" },
                     all.len(),
                     found.varies.len(),
                     found.agreed.len(),
@@ -2052,7 +2123,8 @@ impl Flow<'_> {
                     if found.empty { ", no interpretation" } else { "" },
                     started.elapsed().as_secs_f64(),
                     found.rounds,
-                    found.widest
+                    found.widest,
+                    found.longest_gap
                 ));
                 // An empty family shows nothing; a fact shown to vary in the
                 // larger scope varies in its own.
@@ -2067,7 +2139,7 @@ impl Flow<'_> {
                             .collect::<Result<_>>()?,
                     )
                 };
-                s.ordinary_discovery = Some((context, varies.clone()));
+                s.ordinary_discovery = Some((context, focus, varies.clone()));
                 varies
             }
         };
@@ -2562,7 +2634,7 @@ impl Flow<'_> {
         // arms, asking the checker nothing.
         let ranked = self.ranked(s)?;
         let mut fallback = None;
-        for c in ranked {
+        for (c, _) in ranked {
             let mut arms = [None, None];
             let mut progress = [false, false];
             for (i, value) in [true, false].into_iter().enumerate() {
@@ -2605,7 +2677,7 @@ impl Flow<'_> {
     }
     /// Settled derived facts that may split the open ones: those their live
     /// rules test, then H, then the rest of their cone.
-    fn candidates(&mut self, s: &State) -> Result<Vec<A>> {
+    fn candidates(&mut self, s: &State, knot: &BTreeSet<A>) -> Result<Vec<A>> {
         let open: Vec<A> = (0..self.facts.len())
             .filter(|a| !self.facts[*a].input && s.known[*a].is_none())
             .collect();
@@ -2613,17 +2685,20 @@ impl Flow<'_> {
         let eligible = |a: A| !facts[a].input && s.known[a] == Some(Known::Computed);
         let mut candidates = vec![];
         let mut seen = BTreeSet::new();
-        for &a in &open {
+        // The knot's computed premises first, in fact and rule order, so the
+        // cap cannot be filled by premises downstream of it.
+        let mut knot_premises = 0;
+        for &a in knot.iter().chain(open.iter().filter(|a| !knot.contains(a))) {
             for (body, _) in &facts[a].rules {
-                if body
-                    .iter()
-                    .any(|(b, p)| matches!(s.known[*b], Some(Known::Constant(v)) if v != *p))
-                {
+                if self.dead(s, body) {
                     continue;
                 }
                 for (b, _) in body {
                     if eligible(*b) && seen.insert(*b) {
                         candidates.push(*b);
+                        if knot.contains(&a) {
+                            knot_premises += 1;
+                        }
                     }
                 }
             }
@@ -2648,6 +2723,7 @@ impl Flow<'_> {
             }
         }
         self.work.tick(visited.len())?;
+        self.shortlist = (knot_premises, candidates.len());
         candidates.truncate(self.options.max_split_candidates);
         Ok(candidates)
     }
@@ -2655,7 +2731,12 @@ impl Flow<'_> {
     /// only whether each arm is reachable: one-sided progress suffices, and
     /// every feasible arm is planned.
     fn structural(&mut self, s: &State) -> Result<Option<(A, [Option<Arm>; 2])>> {
-        for c in self.ranked(s)? {
+        for (c, gains) in self.ranked(s)? {
+            // The shared score decides eligibility: a split by rules alone
+            // needs progress on an arm.
+            if gains == [0, 0] {
+                continue;
+            }
             let mut trials = vec![];
             for value in [true, false] {
                 let mut t = s.clone();
@@ -2667,12 +2748,11 @@ impl Flow<'_> {
                 t.acceptance_asked = false;
                 t.paused = false;
                 t.structural_none = None;
+                t.downstream = false;
+                t.downstream_tried = None;
                 let mut steps = vec![];
                 self.evaluate(&mut t, &mut steps)?;
                 trials.push((t, steps));
-            }
-            if trials.iter().all(|(t, _)| t.open == s.open) {
-                continue;
             }
             let mut arms = [None, None];
             for (slot, (state, steps)) in arms.iter_mut().zip(trials) {
@@ -2711,14 +2791,16 @@ impl Flow<'_> {
     /// when each is fixed: progress on both arms, then the most facts
     /// settled in all, then candidate order. Candidates that settle nothing
     /// either way follow, in candidate order.
-    fn ranked(&mut self, s: &State) -> Result<Vec<A>> {
+    /// Each candidate with its score: the facts rules alone settle on each
+    /// arm (the basis both decision paths share).
+    fn ranked(&mut self, s: &State) -> Result<Vec<(A, [usize; 2])>> {
         let started = Instant::now();
         // The parent's open cycles, live self-loops included: a split is
         // ranked first by the cycle facts it settles in each arm.
         let cyclic = self.cyclic(s)?;
         let mut scored = vec![];
         let mut rest = vec![];
-        for (order, c) in self.candidates(s)?.into_iter().enumerate() {
+        for (order, c) in self.candidates(s, &cyclic)?.into_iter().enumerate() {
             self.trials.0 += 2;
             let mut gains = [0; 2];
             let mut cycle = [0; 2];
@@ -2734,7 +2816,7 @@ impl Flow<'_> {
                     .count();
             }
             if gains == [0, 0] {
-                rest.push(c);
+                rest.push((c, gains));
             } else {
                 // Cycle progress on both arms, then total cycle progress;
                 // the all-fact score breaks ties.
@@ -2744,7 +2826,7 @@ impl Flow<'_> {
                     gains.iter().all(|g| *g > 0),
                     gains[0] + gains[1],
                 );
-                scored.push((std::cmp::Reverse(key), order, c));
+                scored.push((std::cmp::Reverse(key), order, (c, gains)));
             }
         }
         scored.sort();
@@ -2765,6 +2847,8 @@ impl Flow<'_> {
         state.failed.clear();
         state.attempted.clear();
         state.discovered = None;
+        state.downstream = false;
+        state.downstream_tried = None;
         state.acceptance_asked = false;
         let path = self.path(&state)?;
         self.ask("plan_reachable", &state)?;
