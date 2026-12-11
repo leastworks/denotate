@@ -12,6 +12,9 @@ const small = {sets:2,depth:2,fanout:2,stmts:2,fieldcut:1};
 // `verified` drops term_holds' circular engaged() premise (every accepted
 // interpretation already implies engaged()); with `expected` and only
 // `accepted_field` designated it is the verified lowering of the pair.
+// `readers` makes the existence latches read guard, seeds and links through
+// derived copies. Their values are available as split candidates for the
+// latch ring. Availability guards can be exercised by separate lowerings.
 // The expected-field pair: one format, one nested block, H settling
 // `accepted_field` and `format_recognized`; with `expected` a declared field
 // stays expected on a message whose own value fails its format, so it can
@@ -34,11 +37,11 @@ export const presets = {
 };
 export function guardedSchema(options = {}) {
   const cfg = {sets: 8, depth: 2, fanout: 5, stmts: 3, triggers: 1, values: 2, reads: 1,
-    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, expected: 0, verified: 0, existence: 0, payload: 0, couple: 0, staged: 0, callbacks: 0, ...options};
+    outs: 5, splice: 25, self: 50, impossible: 0, wide: 0, double: 0, odd: 0, typecut: 0, fieldcut: 0, decoycut: 0, presence: 0, formulacut: 0, valid: 0, expected: 0, verified: 0, existence: 0, payload: 0, couple: 0, readers: 0, staged: 0, callbacks: 0, ...options};
   for (const [key, value] of Object.entries(cfg)) {
     if (!Number.isSafeInteger(value) || value < 0) throw Error(`invalid guarded-schema ${key}`);
   }
-  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || cfg.expected > 1 || cfg.verified > 1 || cfg.payload > 1 || cfg.couple > 1 || cfg.callbacks > 1 || cfg.staged > 1 || (cfg.staged && !(cfg.typecut || cfg.fieldcut)) || (cfg.staged && !(cfg.payload || cfg.valid)) || (cfg.callbacks && !cfg.outs) || (cfg.couple && !cfg.existence) || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
+  if (!cfg.sets || !cfg.depth || !cfg.fanout || !cfg.values || !cfg.reads || cfg.splice > 100 || cfg.self > 100 || cfg.impossible > 1 || cfg.wide > 1 || cfg.double > 1 || cfg.odd > 1 || cfg.typecut > 1 || cfg.fieldcut > 1 || cfg.decoycut > 1 || cfg.presence > 1 || cfg.formulacut > 1 || cfg.valid > 1 || cfg.expected > 1 || cfg.verified > 1 || cfg.payload > 1 || cfg.couple > 1 || cfg.readers > 1 || (cfg.readers && !cfg.existence) || cfg.callbacks > 1 || cfg.staged > 1 || (cfg.staged && !(cfg.typecut || cfg.fieldcut)) || (cfg.staged && !(cfg.payload || cfg.valid)) || (cfg.callbacks && !cfg.outs) || (cfg.couple && !cfg.existence) || (cfg.decoycut && !(cfg.typecut || cfg.fieldcut)) || (cfg.typecut && cfg.fieldcut)) throw Error('invalid guarded-schema shape');
   const widths = cfg.blocks === undefined
     ? Array.from({length:cfg.depth},(_,d)=>cfg.fanout ** (d+1))
     : Array.from({length:cfg.depth},(_,d)=>Math.floor(cfg.blocks/cfg.depth)+(d<cfg.blocks%cfg.depth?1:0));
@@ -158,8 +161,12 @@ input guard(l:Latch,s:Side) within guard_slot;
 input seed_x(l:Latch) within latch; input seed_z(l:Latch) within latch;
 assumption one_guard: at_most_one(guard,group_by:(l));
 relation lx(l:Latch); relation lz(l:Latch);
-lx(L) :- guard(L,left),!lz(L); lx(L) :- seed_x(L);
-lz(L) :- lx(L),guard(L,right); lz(L) :- seed_z(L);
+${cfg.readers ? `relation guard_on(l:Latch,s:Side); guard_on(L,S) :- guard(L,S);
+relation seeded_x(l:Latch); seeded_x(L) :- seed_x(L);
+relation seeded_z(l:Latch); seeded_z(L) :- seed_z(L);
+lx(L) :- guard_on(L,left),!lz(L); lx(L) :- seeded_x(L);
+lz(L) :- lx(L),guard_on(L,right); lz(L) :- seeded_z(L);` : `lx(L) :- guard(L,left),!lz(L); lx(L) :- seed_x(L);
+lz(L) :- lx(L),guard(L,right); lz(L) :- seed_z(L);`}
 relation blocked(); blocked() :- lz(L);`);
     for(let l=0;l<cfg.existence;l++)add(`latch(latch_${l});`);
     // Coupled latches: a ring of positive lz edges, each behind an input link,
@@ -170,7 +177,7 @@ relation blocked(); blocked() :- lz(L);`);
     // every ring body is false: the H-models are unchanged.
     if(cfg.couple) {
       add(`relation next_latch(l:Latch,n:Latch); input link(l:Latch) within latch;
-lz(L) :- link(L),next_latch(L,N),lz(N);`);
+${cfg.readers ? "relation linked(l:Latch); linked(L) :- link(L);\nlz(L) :- linked(L),next_latch(L,N),lz(N);" : "lz(L) :- link(L),next_latch(L,N),lz(N);"}`);
       for(let l=0;l<cfg.existence;l++)add(`next_latch(latch_${l},latch_${(l+1)%cfg.existence});`);
     }
   }

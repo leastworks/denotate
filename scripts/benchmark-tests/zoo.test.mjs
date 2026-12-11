@@ -355,6 +355,27 @@ test('guarded schema plan fixtures match their presets',async()=>{
   for(const cfg of [{payload:2},{couple:1},{couple:1,existence:0}])assert.throws(()=>guardedSchema(cfg));
 });
 
+test('latch readers are definitional copies of the original inputs',async()=>{
+  const {guardedSchema,presets}=await import('../guarded-schema.mjs');
+  for(const couple of [0,1]) {
+    const shape={...presets['rehearsal-tasks-small'],couple};
+    const raw=guardedSchema(shape);
+    const wrapped=guardedSchema({...shape,readers:1});
+    // Inline each copy in the generated program and recover the original
+    // equations, input assumptions, hypothesis and selected decisions.
+    let source=wrapped.source;
+    const copies=[['guard_on','guard','l:Latch,s:Side','L,S'],['seeded_x','seed_x','l:Latch','L'],['seeded_z','seed_z','l:Latch','L']];
+    if(couple)copies.push(['linked','link','l:Latch','L']);
+    for(const [copy,input,parameters,args] of copies) {
+      const definition=`relation ${copy}(${parameters}); ${copy}(${args}) :- ${input}(${args});\n`;
+      assert.ok(source.includes(definition));
+      source=source.replace(definition,'').replaceAll(`${copy}(`,`${input}(`);
+    }
+    assert.equal(source,raw.source);
+    assert.deepEqual(wrapped.tasks,raw.tasks);
+  }
+});
+
 test('guarded schema completion reports recover stages and control semantics',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'den-guarded-schema-'));
   try {

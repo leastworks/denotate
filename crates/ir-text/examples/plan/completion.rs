@@ -1,7 +1,7 @@
 use super::*;
 use denotate_check::completion_query as q;
 use denotate_plan::completion::{
-    Block, Blocked, Build, End, Planner, Problem, Refusal, Step, Unsettled,
+    Block, Blocked, Build, End, Planner, Problem, Refusal, Step, Unsettled, Warning,
 };
 
 pub(super) fn export(
@@ -23,13 +23,28 @@ pub(super) fn export(
         },
     )
     .map_err(|e| e.to_string())?;
-    let (build, events) = planner
-        .build_with_events(&args.options)
+    let (build, events, warnings) = planner
+        .build_with_diagnostics(&args.options)
         .map_err(|e| e.to_string())?;
+    let mut sources = denotate_ir_text::origins::SourceIndex::new(&p.sources);
+    let warnings = warnings
+        .into_iter()
+        .map(|w| match w {
+            Warning::InputOnlyCycle {
+                facts,
+                rules,
+                inputs,
+                count,
+            } => {
+                Ok(json!({"code":"plan-input-only-cycle","cycleFacts":facts,
+                    "origins":origins_json(p, &mut sources, &rules.into_iter().collect())?,
+                    "inputs":inputs.iter().map(denotate_plan::atom_json).collect::<Vec<_>>(),"inputCount":count}))
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let (code, mut json) = match build {
         Build::Ready(plan) => {
             let mut j = plan.to_json();
-            let mut sources = denotate_ir_text::origins::SourceIndex::new(&p.sources);
             block_origins(p, &mut sources, plan.root(), &mut j["plan"])?;
             (0, j)
         }
@@ -53,6 +68,8 @@ pub(super) fn export(
         }
     };
     json["semantics"] = json!("completion");
+    // Program forms the planner accepted but may be unable to finish.
+    json["warnings"] = json!(warnings);
     // The lowering promises this result rests on.
     json["lowering"] = if args.options.validate_lowering {
         json!({"mode":"validated","trusted":[]})

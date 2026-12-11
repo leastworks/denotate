@@ -906,6 +906,25 @@ mod completion_tests {
         }
     }
     #[test]
+    fn a_ready_plan_can_report_an_input_only_cycle() {
+        // The root graph has an input-reading self-loop. Its equation forces
+        // p true for either value of x, so ordinary proof can settle it.
+        let (code, j) = run(
+            "input x(); relation p(); p() :- p(); p() :- !p(); p() :- x();
+             verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+        );
+        assert_eq!(code, 0, "{j}");
+        assert_eq!(j["plan"]["end"]["kind"], "complete");
+        let warnings = j["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        let w = &warnings[0];
+        assert_eq!(w["code"], "plan-input-only-cycle");
+        assert_eq!(w["cycleFacts"], 1);
+        assert_eq!(w["inputCount"], 1);
+        assert_eq!(name(&w["inputs"][0]), "x");
+        assert_eq!(w["origins"][0]["uri"], "file:///completion.den");
+    }
+    #[test]
     fn a_proven_rejection_is_success_and_no_meaning_or_ambiguity_is_not() {
         // H has no producer: every run rejects, and the open loop stays open.
         let (code, j) = run(&format!("relation h();relation out();out():-!out();{V}"));

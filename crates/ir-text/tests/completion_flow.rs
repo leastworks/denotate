@@ -1967,3 +1967,142 @@ fn an_unproductive_discovery_yields_and_keeps_its_conclusions() {
     assert!(!d.yielded && d.unanswered.is_empty(), "{d:?}");
     assert_eq!(d.varies.len(), 6, "{d:?}");
 }
+
+fn warnings(p: &LoadedProgram) -> Vec<denotate_plan::completion::Warning> {
+    denotate_plan::completion::Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &denotate_check::Limits::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .build_with_diagnostics(&Options::default())
+    .unwrap()
+    .2
+}
+
+#[test]
+fn an_input_only_cycle_is_flagged_and_still_planned() {
+    use denotate_plan::completion::Warning;
+    let v = "verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }";
+    // A latch reading its guards and seed raw: no derived fact outside the
+    // cycle is available as a split premise. At most one guard, as in the generator:
+    // both guards without the seed leave the odd loop without a meaning.
+    let guards = "sort S; const l, r: S; input g(s: S) at_most_one(group_by: ()); input sx();";
+    let raw = format!(
+        "{guards} relation lx(); relation lz(); lx() :- g(l), !lz(); lx() :- sx(); lz() :- lx(), g(r); {v}"
+    );
+    let p = loaded(&raw);
+    let found = warnings(&p);
+    assert!(
+        matches!(found.as_slice(), [Warning::InputOnlyCycle { facts: 2, rules, inputs, count: 3 }]
+            if rules.len() == 3 && inputs.len() == 3),
+        "{found:#?}"
+    );
+    // The warning does not gate the build: the plan is still attempted.
+    let (_, events) = built_with_events(&p, &Options::default());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("input-only cycle at root (facts=2,")),
+        "{events:?}"
+    );
+    // Read through reading rules, the same latch has derived facts to split
+    // on: no warning, and the plan is ready and replays.
+    let wrapped = format!(
+        "{guards} relation on(s: S); on(S) :- g(S); relation ox(); ox() :- sx();
+         relation lx(); relation lz(); lx() :- on(l), !lz(); lx() :- ox(); lz() :- lx(), on(r); {v}"
+    );
+    let p = loaded(&wrapped);
+    assert_eq!(warnings(&p), vec![]);
+    let (build, events) = built_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 6);
+    // A gated read inside a cycle is a reading rule: its gate depends on a
+    // derived fact outside the cycle.
+    let gated = format!(
+        "input raw(); input ok();
+         relation readable(); readable() :- ok(); relation value(); relation accepted();
+         value() :- raw(), accepted(); accepted() :- readable(), !value(); accepted() :- readable(), value(); {v}"
+    );
+    assert_eq!(warnings(&loaded(&gated)), vec![]);
+    // A cycle fed by another open cycle may be cut once that one settles; a
+    // cycle reading no input is not this warning's concern.
+    let fed = format!(
+        "input a(); input b();
+         relation p(); relation q(); p() :- a(), !q(); q() :- !p();
+         relation m(); relation n(); m() :- p(), b(), !n(); n() :- !m(); {v}"
+    );
+    let found = warnings(&loaded(&fed));
+    assert!(
+        matches!(
+            found.as_slice(),
+            [Warning::InputOnlyCycle {
+                facts: 2,
+                count: 1,
+                ..
+            }]
+        ),
+        "only the upstream cycle p/q: {found:#?}"
+    );
+    let r = format!("relation r(); r() :- r(); {v}");
+    assert_eq!(warnings(&loaded(&r)), vec![]);
+}
+
+#[test]
+fn requesting_root_warnings_preserves_a_ready_plan_at_its_work_limit() {
+    let mut text = String::from("input x(); relation r(); r() :- r(); r() :- !r(); r() :- x();");
+    for i in 0..5 {
+        text.push_str(&format!(
+            " relation g{i}(); g{i}() :- x(); relation a{i}(); relation b{i}();
+              a{i}() :- g{i}(), !b{i}(); b{i}() :- !g{i}(), !a{i}();"
+        ));
+    }
+    text.push_str(" verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }");
+    let p = loaded(&text);
+    let planner = |max_work| {
+        denotate_plan::completion::Planner::prepare(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            &denotate_check::Limits {
+                max_work,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let options = Options::default();
+    // Find a tight allowance for this fixture without making a work count a golden.
+    let (mut low, mut high) = (0, 16_384);
+    while high - low > 1 {
+        let mid = (high + low) / 2;
+        if matches!(planner(mid).build(&options).unwrap(), Build::Ready(_)) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let planner = planner(high);
+    let Build::Ready(plain) = planner.build(&options).unwrap() else {
+        panic!("expected ready")
+    };
+    let (build, events, warnings) = planner.build_with_diagnostics(&options).unwrap();
+    let Build::Ready(reported) = build else {
+        panic!("{build:#?}")
+    };
+    assert_eq!(plain.to_json(), reported.to_json());
+    if warnings.is_empty() {
+        assert!(
+            events
+                .iter()
+                .any(|e| e.what.starts_with("root cycle warning scan incomplete"))
+        );
+    }
+}

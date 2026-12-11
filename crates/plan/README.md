@@ -272,6 +272,19 @@ export. On a complete path every run the plan accepts (every run, without H) mus
 satisfy the whole program's equations with its computed values. A path that cannot
 settle a fact reports the facts, their remaining rules and why proof failed.
 
+**Root cycle warnings.** In completion mode, `plan-den` reports
+`plan-input-only-cycle` for a residual cyclic component that reads at least one
+input directly and whose external derived premises in live rules are all settled
+constants. A warning gives the source locations of the input-reading rules, up
+to eight input atoms, and the total number of distinct inputs. It describes the
+root after rule evaluation. A proof or a later branch can still settle the
+component. A derived copy of an input can supply a split candidate; permission
+to read a field belongs to the lowering's availability rules.
+
+`Planner::build_with_diagnostics` returns the build, events, and warnings. The
+scan uses remaining resources after planning. A skipped or incomplete scan is
+reported in the events and preserves the verdict.
+
 **Export (v8).** One tree of blocks. A block holds steps and an end:
 
 - `compute`: the fact's expression over its prerequisites and the inputs, and its

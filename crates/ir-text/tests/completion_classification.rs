@@ -91,13 +91,10 @@ fn a_cheap_root_witness_is_reported_before_any_split() {
     assert!(path.is_empty());
     assert!(observation.absent.contains(&ground(&p, "x", &[])));
     let witness = first(&events, "witness: classification no-meaning");
-    assert!(
-        witness.is_some_and(|i| events[..i]
-            .iter()
-            .all(|e| e.what.starts_with("lowering promises"))),
-        "{events:?}"
-    );
+    // The diagnostic may be appended after the cheap witness.
+    assert_eq!(first(&events, "lowering promises"), Some(0));
     assert_eq!(witness, Some(1), "{events:?}");
+    assert!(first(&events, "input-only cycle at root").is_some_and(|i| i > 1));
     assert_eq!(first(&events, "split"), None);
     // The witness has no classification interpretation (the unsliced equations).
     let e = prepared(&p);

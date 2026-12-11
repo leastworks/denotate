@@ -239,6 +239,21 @@ pub struct Event {
     pub at: std::time::Duration,
     pub what: String,
 }
+/// A program form the planner accepts but may be unable to finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Warning {
+    /// At the root, this open component reads inputs directly. Every derived
+    /// premise outside the component in its live rules is a settled constant.
+    /// Later proofs or splits elsewhere can still settle its facts.
+    /// `facts` is the cycle's size, `rules` the live rules reading inputs,
+    /// `inputs` the first eight inputs read and `count` all of them.
+    InputOnlyCycle {
+        facts: usize,
+        rules: Vec<RuleKey>,
+        inputs: Vec<AtomKey>,
+        count: usize,
+    },
+}
 /// Lowering validation: why check 2 left a choice under H open on a path.
 #[derive(Debug, Clone)]
 pub enum Refusal {
@@ -448,21 +463,44 @@ impl Planner<'_> {
     /// the program; no output list is needed. Facts of the relations in
     /// `options.hypothesis_settles` may be settled under H.
     pub fn build(&self, options: &Options) -> Result<Build> {
-        Ok(self.build_with_events(options)?.0)
+        self.build_inner(options, &mut vec![], None)
     }
     /// As `build`, with the timed steps of the build: probe answers and
     /// cutoffs, splits, witnesses and undecided questions, in order.
     pub fn build_with_events(&self, options: &Options) -> Result<(Build, Vec<Event>)> {
-        let mut events = vec![];
-        let build = match self.build_inner(options, &mut events) {
-            Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
-                Build::Inconclusive(e)
-            }
-            other => other?,
-        };
+        let (build, events, _) = self.build_with_diagnostics(options)?;
         Ok((build, events))
     }
-    fn build_inner(&self, options: &Options, events: &mut Vec<Event>) -> Result<Build> {
+    /// As `build_with_events`, with warnings about program forms the planner
+    /// accepts but may be unable to finish. The root scan uses the remaining
+    /// budget after the verdict. It may be omitted if a limit is reached.
+    pub fn build_with_diagnostics(
+        &self,
+        options: &Options,
+    ) -> Result<(Build, Vec<Event>, Vec<Warning>)> {
+        let (mut events, mut warnings) = (vec![], vec![]);
+        let build = self.build_inner(options, &mut events, Some(&mut warnings))?;
+        Ok((build, events, warnings))
+    }
+    fn build_inner(
+        &self,
+        options: &Options,
+        events: &mut Vec<Event>,
+        warnings: Option<&mut Vec<Warning>>,
+    ) -> Result<Build> {
+        match self.build_program(options, events, warnings) {
+            Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
+                Ok(Build::Inconclusive(e))
+            }
+            other => other,
+        }
+    }
+    fn build_program(
+        &self,
+        options: &Options,
+        events: &mut Vec<Event>,
+        warnings: Option<&mut Vec<Warning>>,
+    ) -> Result<Build> {
         let start = Instant::now();
         let engine = match q::Engine::prepare_for_planning(
             self.corpus,
@@ -608,10 +646,30 @@ impl Planner<'_> {
             halted: false,
             shortlist: (0, 0),
         };
+        let build = self.schedule(&mut flow)?;
+        // A diagnostic may use remaining work after the verdict has been
+        // determined. Exhausting that allowance preserves the build result.
+        if let Some(warnings) = warnings {
+            if flow.invocation_over() {
+                flow.event("root cycle warning scan skipped at deadline".into());
+            } else {
+                match flow.raw_input_cycles() {
+                    Ok(found) => *warnings = found,
+                    Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
+                        flow.event(format!("root cycle warning scan incomplete: {e}"));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(build)
+    }
+
+    fn schedule(&self, flow: &mut Flow<'_>) -> Result<Build> {
         let entry = flow.entry();
         flow.mark(&entry);
         flow.event(
-            if options.validate_lowering {
+            if flow.options.validate_lowering {
                 "lowering promises validated: ordinary totality and designated check 2"
             } else {
                 "lowering promises trusted: ordinary totality and designated check 2"
@@ -622,7 +680,7 @@ impl Planner<'_> {
             return flow.stopped(e);
         }
         if !flow.problems.is_empty() {
-            return Ok(Build::Problems(flow.problems));
+            return Ok(Build::Problems(std::mem::take(&mut flow.problems)));
         }
         let root = match flow.plan(entry, vec![], 0) {
             Ok(root) => root,
@@ -636,27 +694,30 @@ impl Planner<'_> {
         flow.event(asked);
         flow.repeats();
         if !flow.problems.is_empty() {
-            return Ok(Build::Problems(flow.problems));
+            return Ok(Build::Problems(std::mem::take(&mut flow.problems)));
         }
         let root = root.expect("no problem recorded, so the root block exists");
         // Every step of the tree, arm steps and branch ends included.
         let nodes = size(&root);
-        if nodes > options.max_nodes {
+        if nodes > flow.options.max_nodes {
             return Err(CheckError::limit(
                 "plan construction",
                 "plan nodes",
-                options.max_nodes,
+                flow.options.max_nodes,
                 Some(nodes),
             ));
         }
         Ok(Build::Ready(Plan {
             verification: self.keys.verification(self.verification)?.clone(),
-            assumptions: v
+            assumptions: self
+                .corpus
+                .verification(self.verification)
+                .unwrap()
                 .assumptions
                 .iter()
                 .map(|a| Ok(self.keys.assumption(*a)?.clone()))
                 .collect::<Result<_>>()?,
-            hypothesis: hypothesis.map(|h| flow.facts[h].key.clone()),
+            hypothesis: flow.hypothesis.map(|h| flow.facts[h].key.clone()),
             inputs: flow
                 .facts
                 .iter()
@@ -2020,6 +2081,69 @@ impl Flow<'_> {
             }
         }
         Ok(out)
+    }
+    /// Inspect the root after rule settlement, independently of branch choices.
+    fn raw_input_cycles(&mut self) -> Result<Vec<Warning>> {
+        let mut s = self.entry();
+        self.evaluate(&mut s, &mut vec![])?;
+        if s.open == 0 {
+            return Ok(vec![]);
+        }
+        let mut warnings = vec![];
+        'component: for group in self.open_components(&s)? {
+            if !self.is_cycle(&s, &group) {
+                continue;
+            }
+            let members: BTreeSet<A> = group.iter().copied().collect();
+            let (mut rules, mut inputs) = (BTreeSet::new(), BTreeSet::new());
+            for &a in &group {
+                for (body, source) in &self.facts[a].rules {
+                    self.work.tick(body.len() + 1)?;
+                    if self.dead(&s, body) {
+                        continue;
+                    }
+                    for (b, _) in body {
+                        if self.facts[*b].input {
+                            rules.insert(*source);
+                            inputs.insert(*b);
+                        } else if !members.contains(b)
+                            && !matches!(s.known[*b], Some(Known::Constant(_)))
+                        {
+                            // A derived premise, computed now or later: a
+                            // split candidate that may cut the cycle.
+                            continue 'component;
+                        }
+                    }
+                }
+            }
+            if inputs.is_empty() {
+                continue;
+            }
+            warnings.push(Warning::InputOnlyCycle {
+                facts: group.len(),
+                rules: rules.iter().map(|r| self.sources[*r].clone()).collect(),
+                inputs: inputs
+                    .iter()
+                    .take(8)
+                    .map(|i| self.facts[*i].key.clone())
+                    .collect(),
+                count: inputs.len(),
+            });
+        }
+        for w in &warnings {
+            let Warning::InputOnlyCycle {
+                facts,
+                rules,
+                count,
+                ..
+            } = w;
+            let what = format!(
+                "input-only cycle at root (facts={facts}, input-reading rules={}, distinct inputs={count}): all external derived premises in live rules are constant",
+                rules.len()
+            );
+            self.event(what);
+        }
+        Ok(warnings)
     }
     /// An open component with a live cycle: several facts, or a live
     /// self-loop.
