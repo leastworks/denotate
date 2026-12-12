@@ -275,22 +275,19 @@ fn processing_failures_are_reported_with_their_witness() {
         "input x(); relation h(); h() :- x(); relation bad(); bad() :- x(), !bad(); {V}"
     ));
     // Trusted, bad's vacuous value is installed and the accepted run's trace
-    // check names bad at x; with validation the build stops before
-    // installing it.
+    // check fails at x; on that exact input the classification accepts and
+    // the whole program has no H-model, so it is reported as processing
+    // no-meaning. With validation the build stops before installing it.
     let bad = key(&p, "bad", &[]);
     let x = ground(&p, "x", &[]);
     let Build::Problems(problems) = build(&p, &Options::default()) else {
         panic!("an accepted input with no whole-program model")
     };
-    let [
-        Problem::TraceViolation {
-            facts, observation, ..
-        },
-    ] = problems.as_slice()
-    else {
-        panic!("{problems:#?}")
-    };
-    assert!(facts.contains(&bad) && observation.present.contains(&x));
+    assert!(
+        matches!(problems.as_slice(), [Problem::ProcessingNoMeaning { observation, .. }]
+            if observation.present.contains(&x)),
+        "{problems:#?}"
+    );
     let validated = Options {
         validate_lowering: true,
         ..Options::default()
@@ -577,8 +574,10 @@ fn a_check_1_disagreement_is_asked_again_once_s_grows() {
 
 #[test]
 fn a_cutoff_under_h_counts_as_an_attempt_in_its_sweep() {
-    // Every a_i is cut off at one world; the sweeps must not restart at the
-    // same candidates, so the proof-assisted split on r is reached.
+    // Every a_i is cut off at one world at the root; the sweeps must not
+    // restart at the same candidates, so the split on r is reached (guided
+    // by H discovery in its arms). Each arm then makes its 28 choices one
+    // per turn, returning to ordinary scheduling between them (A8).
     let mut source = String::from("input x(); relation r(); r() :- x();");
     let mut needs = vec![];
     for i in 0..28 {
@@ -590,7 +589,7 @@ fn a_cutoff_under_h_counts_as_an_attempt_in_its_sweep() {
     source.push_str(&format!(" relation h(); h() :- {}; {V}", needs.join(", ")));
     let p = loaded(&source);
     let mut options = Options {
-        max_oracle_calls: Some(200),
+        max_oracle_calls: Some(400),
         validate_lowering: true,
         hypothesis_settles: Some(
             (0..28)
@@ -672,9 +671,10 @@ fn a_mixed_trace_with_a_free_hypothesis_certifies_the_remaining_inputs() {
     assert_eq!(asked(&events, "plan_classification_gap"), 1);
 }
 
-/// A join on g: on g = true the designated d is chosen under H; on g =
-/// false d is false by its rule. `extra` adds rules on the g = false arm.
-fn join_with_a_chosen_arm(extra: &str, h_false_arm: &str) -> String {
+/// A join on g: on g = true the designated d is chosen under H (check 2
+/// covers that arm); on g = false d is false by its rule. `extra` adds rules
+/// on the g = false arm.
+fn join_with_one_certified_arm(extra: &str, h_false_arm: &str) -> String {
     format!(
         "input x(); input y(); input z();
          relation g(); g() :- x();
@@ -687,8 +687,8 @@ fn join_with_a_chosen_arm(extra: &str, h_false_arm: &str) -> String {
 }
 
 #[test]
-fn a_join_asks_existence_for_each_arm_a_relaxed_check_2_justifies() {
-    let p = loaded(&join_with_a_chosen_arm("", ""));
+fn a_join_owes_existence_for_its_arms_before_a_later_choice() {
+    let p = loaded(&join_with_one_certified_arm("", ""));
     let options = Options {
         validate_lowering: true,
         hypothesis_settles: Some([key(&p, "d", &[]).relation].into()),
@@ -698,12 +698,15 @@ fn a_join_asks_existence_for_each_arm_a_relaxed_check_2_justifies() {
     let Build::Ready(plan) = build else {
         panic!("{build:#?}\n{events:?}")
     };
-    assert_eq!(plan.splits(), 1);
+    // The join on g settles p and q; d is chosen only on the actual path
+    // (A8), after a guided split on g again.
+    assert_eq!(plan.splits(), 2);
     assert_eq!(validate_all(&p, &plan), 8);
-    // The g = true arm's check 2 relaxes d and proves no existence: both
-    // arms are asked.
+    // The join owes existence for both arms before d's choice, which A8
+    // makes only on the actual path: its check 2 comes too late to cover
+    // them, so final certification asks both.
+    assert_eq!(asked(&events, "plan_total (check 2)"), 1, "{events:?}");
     assert_eq!(asked(&events, "plan_classification_gap"), 2, "{events:?}");
-    assert!(!reused(&events).contains("check 2"), "{events:?}");
     // A witness on the uncovered region prevents export. Trusted, bad's
     // vacuous value is installed; the accepted runs' trace covers them, and
     // only the final certification of the rejected runs finds z without an
@@ -1081,4 +1084,240 @@ fn a_blocked_explanation_cut_off_keeps_the_block() {
             if unsettled.iter().any(|(facts, why)| facts.contains(&d) && matches!(why, Unsettled::BothValues))))),
         "{build:#?}"
     );
+}
+
+/// The whole program's verdict on one exact input: whether the
+/// classification admits H there, and whether the whole program has a
+/// model with H (without H when there is none).
+fn processing_on(p: &LoadedProgram, w: &denotate_check::Observation) -> (bool, bool) {
+    let e = prepared(p);
+    let path = PlanPath {
+        inputs: e
+            .original_program()
+            .input_atoms()
+            .map(|a| (a.clone(), w.present.contains(a)))
+            .collect(),
+        ..Default::default()
+    };
+    let h = ground(p, "h", &[]);
+    let accepted = e
+        .plan_exists(&path, std::slice::from_ref(&h), &[], PlanHypothesis::Holds)
+        .unwrap()
+        .decided();
+    let gap = e
+        .plan_processing_gap(&path, &Default::default())
+        .unwrap()
+        .decided();
+    (accepted, !gap)
+}
+
+#[test]
+fn a_trace_counterexample_is_explained_on_its_own_input() {
+    // expected is chosen under H on the designation's promise, which fails
+    // where enabled is false: the plan computes h true where the authored
+    // classification has no H-model. bad has no value where y holds, but
+    // the classification accepts there: processing no-meaning. Both are
+    // on one complete leaf; the report follows the trace input, whichever
+    // of the two the trace check finds.
+    let mismatch = "input enabled(); relation expected(); expected() :- enabled(), expected();
+         relation h(); h() :- expected();";
+    let no_meaning = "input x(); input y(); relation h(); h() :- x();
+         relation bad(); bad() :- x(), y(), !bad();";
+    let both = "input enabled(); input y();
+         relation expected(); expected() :- enabled(), expected();
+         relation bad(); bad() :- y(), !bad();
+         relation h(); h() :- expected();";
+    for full_trace in [false, true] {
+        for (name, text) in [
+            ("mismatch", mismatch),
+            ("no meaning", no_meaning),
+            ("both", both),
+        ] {
+            let p = loaded(&format!("{text} {V}"));
+            let designated = p.corpus.relations().any(|r| r.name == "expected");
+            let options = Options {
+                full_trace,
+                hypothesis_settles: designated.then(|| [key(&p, "expected", &[]).relation].into()),
+                ..deferred()
+            };
+            let (build, events) = built(&p, &options, Default::default());
+            let Build::Problems(problems) = build else {
+                panic!("{name}: {build:#?}\n{events:?}")
+            };
+            let [problem] = problems.as_slice() else {
+                panic!("{name}: {problems:#?}")
+            };
+            let (w, label) = match problem {
+                Problem::ProcessingNoMeaning { observation, .. } => (observation, "no meaning"),
+                Problem::TraceViolation {
+                    observation,
+                    diagnosis: None,
+                    facts,
+                    ..
+                } => {
+                    assert!(!facts.is_empty(), "{name}");
+                    (observation, "mismatch")
+                }
+                other => panic!("{name}: {other:#?}"),
+            };
+            if name != "both" {
+                assert_eq!(label, name, "{problem:#?}");
+            }
+            // The label agrees with the program's semantics on that input.
+            let (accepted, modelled) = processing_on(&p, w);
+            assert_eq!(
+                label == "no meaning",
+                accepted && !modelled,
+                "{name}: {w:?}"
+            );
+        }
+    }
+    // On the combined leaf a search of the whole leaf finds processing
+    // no-meaning even where the trace input is a mismatch.
+    let p = loaded(&format!("{both} {V}"));
+    let e = prepared(&p);
+    assert!(
+        e.plan_processing_gap(&PlanPath::default(), &Default::default())
+            .unwrap()
+            .decided()
+    );
+}
+
+#[test]
+fn a_trace_counterexample_without_h_is_explained() {
+    // No hypothesis: bad's vacuous value is installed, and where y holds
+    // the whole program has no model.
+    let p = loaded(
+        "input y(); relation bad(); bad() :- y(), !bad();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let y = ground(&p, "y", &[]);
+    for full_trace in [false, true] {
+        let options = Options {
+            full_trace,
+            ..Options::default()
+        };
+        let Build::Problems(problems) = build(&p, &options) else {
+            panic!("y has no model")
+        };
+        assert!(
+            matches!(problems.as_slice(), [Problem::ProcessingNoMeaning { observation, .. }]
+                if observation.present.contains(&y)),
+            "{problems:#?}"
+        );
+    }
+    // Validated, bad's broken totality promise stops the build first.
+    let validated = Options {
+        validate_lowering: true,
+        ..Options::default()
+    };
+    let Build::Problems(problems) = build(&p, &validated) else {
+        panic!("validation stops")
+    };
+    assert!(
+        matches!(
+            problems.as_slice(),
+            [Problem::LoweringViolation {
+                promise: "ordinary totality",
+                ..
+            }]
+        ),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_cut_off_trace_diagnosis_keeps_the_violation() {
+    let p = loaded(&format!(
+        "input x(); input y(); relation h(); h() :- x();
+         relation bad(); bad() :- x(), y(), !bad(); {V}"
+    ));
+    let (x, y) = (ground(&p, "x", &[]), ground(&p, "y", &[]));
+    let bad = key(&p, "bad", &[]);
+    // A local limit: no world for the processing question.
+    let mut local = deferred();
+    local.meaning.max_worlds = 0;
+    let (local_build, events) = built(&p, &local, Default::default());
+    let Build::Problems(problems) = local_build else {
+        panic!("{local_build:#?}")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::TraceViolation { facts, observation, diagnosis: Some(("processing existence", cause)), .. }]
+            if facts.contains(&bad) && observation.present.contains(&x)
+                && observation.present.contains(&y) && cause.resource == "worlds"),
+        "{problems:#?}\n{events:?}"
+    );
+    // The invocation's oracle calls run out at the diagnosis: the violation
+    // is still reported, with the cut-off question, before the stop.
+    let enough = (1..64)
+        .find(|n| {
+            let options = Options {
+                max_oracle_calls: Some(*n),
+                ..deferred()
+            };
+            matches!(build(&p, &options), Build::Problems(ps)
+                if matches!(ps.as_slice(), [Problem::ProcessingNoMeaning { .. }]))
+        })
+        .expect("enough calls to diagnose");
+    let options = Options {
+        max_oracle_calls: Some(enough - 1),
+        ..deferred()
+    };
+    let Build::Problems(problems) = build(&p, &options) else {
+        panic!("the calls run out")
+    };
+    assert!(
+        matches!(problems.as_slice(), [
+            Problem::TraceViolation { facts, diagnosis: Some(("processing existence", cause)), .. },
+            Problem::Undecided { .. },
+        ] if facts.contains(&bad) && cause.resource == "oracle calls"),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_trace_input_is_labelled_by_the_authored_program() {
+    // Diagnostic level: the exact-input diagnosis on a supplied witness,
+    // without an exported plan. Where x holds, d supports itself under H:
+    // two whole-program H-models differ on the selected decision d.
+    use denotate_plan::completion::{TraceDiagnosis, trace_diagnosis};
+    let diagnose = |text: &str, present: &[&str]| {
+        let p = loaded(text);
+        let e = prepared(&p);
+        let w = denotate_check::Observation {
+            present: present.iter().map(|n| ground(&p, n, &[])).collect(),
+            absent: Default::default(),
+        };
+        let mut asked = vec![];
+        let d = trace_diagnosis(&e, &w, &Default::default(), &mut |q| {
+            asked.push(q);
+            Ok(())
+        })
+        .unwrap();
+        (p, d, asked)
+    };
+    let (p, d, asked) = diagnose(
+        "input x(); relation h(); h() :- x(); relation d(); d() :- x(), d();
+         verification v { semantics: completion; hypothesis: h; decisions: [d]; assumptions: []; obligations: []; }",
+        &["x"],
+    );
+    assert!(
+        matches!(&d, TraceDiagnosis::Ambiguous(differing) if *differing == [ground(&p, "d", &[])]),
+        "{d:?}"
+    );
+    assert_eq!(asked, ["plan_processing_gap", "plan_processing_pair"]);
+    // The same program on an input where d has one value: nothing to report.
+    let (_, d, _) = diagnose(
+        "input x(); relation h(); h() :- x(); relation d(); d() :- x(), d();
+         verification v { semantics: completion; hypothesis: h; decisions: [d]; assumptions: []; obligations: []; }",
+        &[],
+    );
+    assert!(matches!(d, TraceDiagnosis::Unexplained(None)), "{d:?}");
+    // No model where x holds: processing no-meaning, without the pair.
+    let (_, d, asked) = diagnose(
+        &format!("input x(); relation h(); h() :- x(); relation bad(); bad() :- x(), !bad(); {V}"),
+        &["x"],
+    );
+    assert!(matches!(d, TraceDiagnosis::NoMeaning), "{d:?}");
+    assert_eq!(asked, ["plan_processing_gap"]);
 }

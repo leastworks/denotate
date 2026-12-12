@@ -48,9 +48,6 @@ struct Runner<'p> {
     branches: Vec<(AtomKey, bool)>,
     proofs: Vec<Proof>,
     region: Vec<(usize, bool)>,
-    /// The first choice under H set true while its rules gave false: valid
-    /// only on a run H does not accept.
-    unsupported: Option<AtomKey>,
 }
 impl Plan {
     /// The caller certifies that `inputs` is permitted. Steps run once their
@@ -58,9 +55,7 @@ impl Plan {
     /// sees only its prerequisites and the inputs, which must decide the
     /// fact's definition with the computed value. A proof step whose
     /// definition the values before it decide otherwise is also
-    /// `DefinitionMismatch`: an internal error of the planner. The one
-    /// exception is a true choice under H on a run that is not accepted:
-    /// there a designated choice needs only `d ⇒ B ∨ ¬H`. A proof's
+    /// `DefinitionMismatch`: an internal error of the planner. A proof's
     /// conditions need a checker; `proofs` lists them for a validator.
     pub fn execute(
         &self,
@@ -77,7 +72,6 @@ impl Plan {
             branches: vec![],
             proofs: vec![],
             region: vec![],
-            unsupported: None,
         };
         for k in &self.inputs {
             r.work.tick()?;
@@ -128,9 +122,6 @@ impl Plan {
                 }
             }
         };
-        if let Some(fact) = r.unsupported.filter(|_| outcome == Outcome::Accepted) {
-            return Err(ExecutionError::DefinitionMismatch(fact));
-        }
         Ok(Execution {
             outcome,
             values: r.values,
@@ -193,14 +184,8 @@ impl<'p> Runner<'p> {
                 definition,
                 ..
             } => {
-                match partial(definition, &self.values, &mut self.work)? {
-                    Some(false) if *hypothesis && *value => {
-                        self.unsupported.get_or_insert_with(|| fact.clone());
-                    }
-                    Some(v) if v != *value => {
-                        return Err(ExecutionError::DefinitionMismatch(fact.clone()));
-                    }
-                    _ => {}
+                if partial(definition, &self.values, &mut self.work)?.is_some_and(|v| v != *value) {
+                    return Err(ExecutionError::DefinitionMismatch(fact.clone()));
                 }
                 let context = self
                     .visible(prerequisites)?

@@ -41,12 +41,6 @@ pub struct PlanPath {
     /// value, an interpretation gives the fact this value. The guard is a
     /// computed fact listed in `computed`.
     pub guarded: Vec<(GroundAtom, bool, GroundAtom, bool)>,
-    /// Designated facts chosen under H on every run of the path, and a
-    /// proposed choice. A question that leaves H open keeps `B ⇒ d` for each
-    /// but relaxes `d ⇒ B` to `d ⇒ B ∨ ¬H`: an unsupported true choice
-    /// needs H false. A carried choice in `guarded` is relaxed the same way
-    /// on the runs its guard selects and keeps its equation elsewhere.
-    pub chosen: Vec<GroundAtom>,
 }
 #[derive(Debug, Clone)]
 pub enum PathForced {
@@ -532,12 +526,12 @@ impl Engine {
         literals: &[(GroundAtom, bool)],
         hypothesis: PlanHypothesis,
     ) -> Result<Search<Observation>> {
-        let q = self.plan_question(path, scope, literals, hypothesis)?;
+        let (cone, assumed) = self.plan_question(path, scope, literals, hypothesis)?;
         self.symbolic_search_in(&path.inputs, "completion plan existence", 1, |s| {
             let mut pins = path_pins(s, path)?;
-            let encoded = q.encode(s, hypothesis)?;
-            pins.extend(interpretation_pins(s, &encoded, &q.assumed));
-            pins.extend(q.guarded_pins(s, path, &encoded, &self.program.atom_index)?);
+            let encoded = s.encode(&cone, hypothesis.holds())?;
+            pins.extend(interpretation_pins(s, &encoded, &assumed));
+            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
             }
@@ -553,12 +547,10 @@ impl Engine {
         options: &CheckOptions,
     ) -> Result<Search<Observation>> {
         let phase = "completion plan totality";
-        let q = self.plan_question(path, scope, literals, hypothesis)?;
-        let cone = &q.cone;
+        let (cone, assumed) = self.plan_question(path, scope, literals, hypothesis)?;
         // An input literal constrains the assignment: a cover must keep it
         // even where no producer reads the input.
-        let required: Cube = q
-            .assumed
+        let required: Cube = assumed
             .iter()
             .filter_map(|(i, v)| i.filter(|i| cone.input[*i]).map(|i| (i, *v)))
             .collect();
@@ -566,11 +558,11 @@ impl Engine {
         // input a guard reads, so an interpretation found on one side of a
         // guard never covers the other.
         self.symbolic_search_in(&path.inputs, phase, 1, |s| {
-            let guard_inputs = self.guard_inputs(path, cone, s.run.budget)?;
+            let guard_inputs = self.guard_inputs(path, &cone, s.run.budget)?;
             let reach = path_pins(s, path)?;
-            let target = q.encode(s, hypothesis)?;
-            let mut assumed = interpretation_pins(s, &target, &q.assumed);
-            assumed.extend(q.guarded_pins(s, path, &target, &self.program.atom_index)?);
+            let target = s.encode(&cone, false)?;
+            let mut assumed = interpretation_pins(s, &target, &assumed);
+            assumed.extend(guarded_pins(s, path, &target, &self.program.atom_index)?);
             let selector = s.gate()?;
             loop {
                 if !s.solve(&[selector], &reach)? {
@@ -588,8 +580,8 @@ impl Engine {
                 }
                 // The cover keeps this interpretation, literals included, on
                 // every assignment it describes.
-                let values = s.values(cone, &target)?;
-                let mut cube = cover(cone, &values, None, s.run.budget)?;
+                let values = s.values(&cone, &target)?;
+                let mut cube = cover(&cone, &values, None, s.run.budget)?;
                 s.run
                     .budget
                     .charge(required.len() + guard_inputs.len(), phase)?;
@@ -668,16 +660,15 @@ impl Engine {
         // Rounds since the last confirmed chunk, and the longest such run.
         let (mut since, mut longest_gap, mut yielded) = (0, 0, false);
         let search = self.symbolic_search_in(&path.inputs, phase, 1, |s| {
-            let q = self.plan_question(path, &roots, literals, hypothesis)?;
-            let cone = &q.cone;
+            let (cone, assumed) = self.plan_question(path, &roots, literals, hypothesis)?;
             let mut pins = path_pins(s, path)?;
-            let encoded = q.encode(s, hypothesis)?;
-            pins.extend(interpretation_pins(s, &encoded, &q.assumed));
-            pins.extend(q.guarded_pins(s, path, &encoded, &self.program.atom_index)?);
+            let encoded = s.encode(&cone, hypothesis.holds())?;
+            pins.extend(interpretation_pins(s, &encoded, &assumed));
+            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
             }
-            let values = s.values(cone, &encoded)?;
+            let values = s.values(&cone, &encoded)?;
             standing = candidates.iter().map(|i| (*i, values[*i])).collect();
             started = true;
             while !standing.is_empty() {
@@ -713,7 +704,7 @@ impl Engine {
                 if found {
                     // Every standing target this model disagrees on varies.
                     s.run.budget.charge(standing.len(), phase)?;
-                    let values = s.values(cone, &encoded)?;
+                    let values = s.values(&cone, &encoded)?;
                     standing.retain(|(i, v)| {
                         let same = values[*i] == *v;
                         if !same {
@@ -772,8 +763,7 @@ impl Engine {
         targets: &[GroundAtom],
     ) -> Result<PathForced> {
         let roots: Vec<GroundAtom> = scope.iter().chain(targets).cloned().collect();
-        let q = self.plan_question(path, &roots, literals, hypothesis)?;
-        let cone = &q.cone;
+        let (cone, assumed) = self.plan_question(path, &roots, literals, hypothesis)?;
         let candidates: Vec<usize> = targets
             .iter()
             .filter(|a| !self.input_relations.contains(&a.relation))
@@ -781,13 +771,13 @@ impl Engine {
             .collect();
         let search = self.symbolic_search_in(&path.inputs, "completion plan forcing", 1, |s| {
             let mut pins = path_pins(s, path)?;
-            let encoded = q.encode(s, hypothesis)?;
-            pins.extend(interpretation_pins(s, &encoded, &q.assumed));
-            pins.extend(q.guarded_pins(s, path, &encoded, &self.program.atom_index)?);
+            let encoded = s.encode(&cone, hypothesis.holds())?;
+            pins.extend(interpretation_pins(s, &encoded, &assumed));
+            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
             }
-            let values = s.values(cone, &encoded)?;
+            let values = s.values(&cone, &encoded)?;
             let mut forced: Vec<(usize, bool)> =
                 candidates.iter().map(|i| (*i, values[*i])).collect();
             while !forced.is_empty() {
@@ -807,7 +797,7 @@ impl Engine {
                 s.run.cnf.gate = None;
                 let found = s.solve(&[encoded.gate, differs], &pins)?;
                 if found {
-                    let values = s.values(cone, &encoded)?;
+                    let values = s.values(&cone, &encoded)?;
                     forced.retain(|(i, v)| values[*i] == *v);
                 }
                 s.retire(differs)?;
@@ -839,16 +829,12 @@ impl Engine {
         scope: &[GroundAtom],
         literals: &[(GroundAtom, bool)],
         hypothesis: PlanHypothesis,
-    ) -> Result<Question> {
+    ) -> Result<(Cone, Vec<(Option<usize>, bool)>)> {
         if hypothesis != PlanHypothesis::Omitted && self.classification.is_none() {
             return Err(CheckError::InvalidRequest(
                 "a plan question under H requires a hypothesis",
             ));
         }
-        // Under H the relaxed equations are the authored ones.
-        let escapes = !hypothesis.holds()
-            && (!path.chosen.is_empty() || !path.guarded.is_empty())
-            && self.classification.is_some();
         let limits = self.shared_limits(1);
         let mut budget = Budget::new(&limits);
         let assumed: Vec<(&GroundAtom, bool)> = path
@@ -863,7 +849,6 @@ impl Engine {
             .iter()
             .chain(assumed.iter().map(|(a, _)| *a))
             .chain(carried)
-            .chain(path.chosen.iter())
         {
             self.program.validate_atom(a)?;
             if self.program.atom_index.contains_key(a) {
@@ -871,14 +856,15 @@ impl Engine {
             }
         }
         // An ordinary proof certifies its step on its own cone; a choice
-        // under H keeps H's equations for both checks, and so does a relaxed
-        // equation, which reads H.
-        let h = self
+        // under H keeps H's equations for both checks.
+        if let Some((c, _, h)) = self
             .classification
             .as_ref()
-            .and_then(|(c, _, h)| c.atoms.get(*h));
-        if let Some(h) = h.filter(|_| hypothesis != PlanHypothesis::Omitted || escapes) {
-            roots.push(h.clone());
+            .filter(|_| hypothesis != PlanHypothesis::Omitted)
+        {
+            if let Some(h) = c.atoms.get(*h) {
+                roots.push(h.clone());
+            }
         }
         let members = self
             .program
@@ -894,125 +880,7 @@ impl Engine {
             .into_iter()
             .map(|(a, v)| (self.program.atom_index.get(a).copied(), v))
             .collect();
-        let mut q = Question {
-            cone,
-            assumed,
-            relaxed: false,
-            authored: BTreeMap::new(),
-        };
-        if escapes {
-            let h = h.and_then(|h| self.program.atom_index.get(h).copied());
-            let chosen: BTreeSet<usize> = path
-                .chosen
-                .iter()
-                .filter_map(|a| self.program.atom_index.get(a).copied())
-                .collect();
-            // Carried only: relaxed on its arm alone.
-            let guarded: BTreeSet<usize> = path
-                .guarded
-                .iter()
-                .filter_map(|(a, ..)| self.program.atom_index.get(a).copied())
-                .filter(|d| !chosen.contains(d))
-                .collect();
-            let relaxed: BTreeSet<usize> = chosen
-                .iter()
-                .chain(&guarded)
-                .copied()
-                .filter(|d| !q.cone.input[*d] && q.cone.fixed[*d].is_none())
-                .collect();
-            budget.charge(q.cone.rules.len() + relaxed.len(), "completion plan scope")?;
-            // A carried choice keeps its authored equation off its arm.
-            for r in q.cone.rules.iter() {
-                if guarded.contains(&r.head) {
-                    q.authored.entry(r.head).or_default().push(r.body.clone());
-                }
-            }
-            for &d in &relaxed {
-                q.authored.entry(d).or_default();
-                // `d :- d, ¬H` gives exactly `d ⇔ B ∨ (d ∧ ¬H)`, that is
-                // `B ⇒ d` and `d ⇒ B ∨ ¬H`, in this question's encoding only.
-                let mut body = vec![(d, true)];
-                body.extend(h.map(|h| (h, false)));
-                q.cone.rules.push(Rule {
-                    ground: None,
-                    source: None,
-                    head: d,
-                    body,
-                });
-            }
-            q.authored
-                .retain(|d, _| guarded.contains(d) && relaxed.contains(d));
-            q.relaxed = !relaxed.is_empty();
-        }
-        Ok(q)
-    }
-}
-/// The scope of one plan question: its cone, the literals that must hold in
-/// an interpretation (outcomes first), and the relaxed designated choices.
-struct Question {
-    cone: Cone,
-    assumed: Vec<(Option<usize>, bool)>,
-    /// The cone carries relaxed equations for designated choices.
-    relaxed: bool,
-    /// The authored bodies of each relaxed carried choice.
-    authored: BTreeMap<usize, Vec<Vec<(usize, bool)>>>,
-}
-impl Question {
-    /// A cached or reduced view is derived from the authored equations, so
-    /// a relaxed cone is encoded as it stands.
-    fn encode(&self, s: &mut Solver<'_, '_, '_>, hypothesis: PlanHypothesis) -> Result<Encoded> {
-        if self.relaxed {
-            s.encode_view(&self.cone, &self.cone, hypothesis.holds())
-        } else {
-            s.encode(&self.cone, hypothesis.holds())
-        }
-    }
-    /// The carried choices' pins, and their authored equations on the runs
-    /// where none of their guards selects an arm that chose them.
-    fn guarded_pins(
-        &self,
-        s: &mut Solver<'_, '_, '_>,
-        path: &PlanPath,
-        encoded: &Encoded,
-        index: &BTreeMap<GroundAtom, usize>,
-    ) -> Result<Vec<Lit>> {
-        let mut pins = guarded_pins(s, path, encoded, index)?;
-        if self.authored.is_empty() {
-            return Ok(pins);
-        }
-        let roots: Vec<&GroundAtom> = path.guarded.iter().map(|(_, _, g, _)| g).collect();
-        let defined = path_defined(s, path, roots)?;
-        let vars = &encoded.encoding.vars;
-        // The arms on which each carried choice is in force.
-        let mut arms = BTreeMap::<usize, Vec<Lit>>::new();
-        for (fact, _, guard, guard_value) in &path.guarded {
-            let Some(&d) = index.get(fact).filter(|d| self.authored.contains_key(d)) else {
-                continue;
-            };
-            let g = *defined.get(guard).ok_or(CheckError::InvalidRequest(
-                "a carried choice's guard has no computation",
-            ))?;
-            arms.entry(d)
-                .or_default()
-                .push(if *guard_value { g } else { !g });
-        }
-        for (d, on) in arms {
-            let mut alternatives = on;
-            alternatives.push(!vars[d]);
-            for body in &self.authored[&d] {
-                let lits: Vec<Lit> = body
-                    .iter()
-                    .map(|(b, p)| if *p { vars[*b] } else { !vars[*b] })
-                    .collect();
-                alternatives.push(if lits.is_empty() {
-                    s.run.truth
-                } else {
-                    s.run.cnf.and(&lits, s.run.budget)?
-                });
-            }
-            pins.push(s.run.cnf.or(&alternatives, s.run.budget)?);
-        }
-        Ok(pins)
+        Ok((cone, assumed))
     }
 }
 /// Assumptions that put the assignment on the path: each outcome's formula,

@@ -53,12 +53,9 @@ the planner also checks that it is possible **for every permitted assignment on
 the path**, with recognition left open and earlier choices retained. With a
 broken seal, no format matches and no supplying block for the seal is active.
 The second rule permits `expected(seal)` to remain true on that assignment.
-The comparison still reads the carried value and returns false.
-
-Designating `expected` for the planner grants a chosen expectation the same
-permission: where recognition fails, it needs no active supplying block. The
-planner plans this example the same way without the second rule. The checker
-reads the program as written, so the rule is what states the contract there.
+The comparison still reads the carried value and returns false. Removing just
+the second rule makes that choice impossible: with `--validate-lowering` the
+planner reports the broken-seal assignment as a counterexample to it.
 
 ## Run the checker, then the planner
 

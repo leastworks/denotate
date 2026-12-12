@@ -195,16 +195,17 @@ fn slots(text: &str, flags: &[&str]) -> String {
     )
 }
 
-/// The controls' designations promise check 2, and only the lookup controls
-/// designate nothing. The K4 family's expectation has no escape rule; its
-/// designation supplies one (`d ⇒ B ∨ ¬H`), so it plans and replays in both
-/// modes. Each other control's choice under H fails check 2 on some input
-/// even so. Validation stops on that promise; trusted planning builds a plan
-/// that the strict replay or the accepted-trace check rejects. Lookup blocks
-/// on its raw flags and plans once they are read through slots.
+/// The controls' designations promise check 2, but only the lookup controls
+/// designate nothing: each other control's choice under H fails check 2 on
+/// some input (the K4 family has no escape rule for its expectation; the
+/// workspace control in `completion_flow.rs` is the valid lowering).
+/// Validation stops on that promise; trusted planning builds a plan that
+/// the strict replay or the accepted-trace check rejects. Lookup blocks on
+/// its raw flags and plans once they are read through slots.
 fn broken_promise(name: &str) -> Option<&'static str> {
     let base = name.trim_end_matches(" (slots)");
     match base {
+        "k4" | "k4b direct" | "k4b indirect" | "third 200 schema" => Some("f_expected"),
         "two admissions" => Some("first"),
         "provisional false under negation" => Some("p"),
         "admission excluded by a downstream equation" => Some("admission"),
@@ -242,11 +243,17 @@ fn descriptor_free_controls_keep_layer_one() {
                 ..Options::default()
             };
             let built = build(&p, &options);
-            let escapes = ["k4", "k4b direct", "k4b indirect", "third 200 schema"]
+            // Read through slots, these choices follow a split on the slot
+            // (A8): the promise holds on each arm and the plan replays.
+            let split_first = name.ends_with("(slots)")
+                && [
+                    "two admissions",
+                    "provisional false under negation",
+                    "admission excluded by a downstream equation",
+                ]
                 .contains(&name.trim_end_matches(" (slots)"));
             let outcome = match (&built, broken_promise(name), validate_lowering) {
-                // The designation supplies the expectation's escape.
-                (Build::Ready(plan), None, _) if escapes => {
+                (Build::Ready(plan), Some(_), _) if split_first => {
                     validate_all(&p, plan);
                     branches_on_derived(plan);
                     true
@@ -289,11 +296,11 @@ fn descriptor_free_controls_keep_layer_one() {
 }
 
 #[test]
-fn funding_with_slotted_observations_plans_with_its_designation() {
-    // Funding's expectation has no escape rule. Chosen under H, it has no
-    // authored interpretation on a run that reaches the choice without
-    // funding, but H is false there: the designation's relaxed equation
-    // holds, so both modes plan and every run replays.
+fn funding_with_slotted_observations_splits_before_its_choice() {
+    // Funding's expectation has no escape rule, so a choice of it at the
+    // root would fail check 2 where funding does not hold. Read through
+    // slots, the planner splits first, the choice is made on the arm where
+    // it holds, and both modes plan and replay.
     let text = FUNDING.replace(
         "leaf() :- funding();",
         "leaf() :- funding(), review_applies(), review_result();",
@@ -308,11 +315,6 @@ fn funding_with_slotted_observations_plans_with_its_designation() {
         };
         let plan = ready(&p, &options);
         validate_all(&p, &plan);
-        assert!(
-            steps_of(plan.root()).iter().any(|s| matches!(s,
-                Step::Settle { fact, value: true, hypothesis: true, .. } if *fact == f_expected)),
-            "{}",
-            outline(plan.root())
-        );
+        assert!(plan.splits() >= 1, "{}", outline(plan.root()));
     }
 }

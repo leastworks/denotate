@@ -202,8 +202,10 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
             path,
             facts,
             observation: w,
+            diagnosis,
         } => {
-            json!({"state":"unresolved","code":"plan-trace-violation","phase":"whole-program","reason":"computed-values-break-equations","path":path_json(&path),"facts":atoms(&facts),"world":observation(&w)?})
+            json!({"state":"unresolved","code":"plan-trace-violation","phase":"whole-program","reason":"computed-values-break-equations","path":path_json(&path),"facts":atoms(&facts),"world":observation(&w)?,
+                "diagnosis":diagnosis.map(|(question, c)| json!({"question":question,"phase":c.phase,"resource":c.resource}))})
         }
         Problem::LoweringViolation {
             promise,

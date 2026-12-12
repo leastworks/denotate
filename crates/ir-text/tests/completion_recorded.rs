@@ -253,20 +253,21 @@ fn recorded_controls_plan_at_level_one() {
                 &["enabled", "eligible"],
             ),
             &["lookup_ready"],
-            Expected::Violation("lookup_ready"),
+            // Read through slots, the planner splits on enabled first (A8):
+            // the choice is made where its promise holds.
+            Expected::Ready,
         ),
-        // The expectation has no escape rule; its designation relaxes a
-        // chosen f_expected to `d ⇒ B ∨ ¬H`, which holds where H is false.
         (
             "funding",
             FUNDING.to_owned(),
             &["f_expected"],
-            Expected::Ready,
+            Expected::Violation("f_expected"),
         ),
         (
             "funding (read)",
             slotted(FUNDING, &["code_200", "f_carried", "f_ten"]),
             &["f_expected"],
+            // Read through slots, the planner splits first (A8).
             Expected::Ready,
         ),
     ] {

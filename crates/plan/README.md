@@ -238,13 +238,14 @@ on each path that a proven rejection does not end. `Options::hypothesis_settles`
 names the relations whose facts may be settled directly under the hypothesis H; in
 `plan-den`, repeat `--hypothesis-settles RELATION`. Designating a relation is the
 lowering's promise that each such choice leaves every run of its path an
-interpretation (check 2). In every question that leaves H open, a chosen
-designated fact `d` keeps `B ⇒ d` but needs only `d ⇒ B ∨ ¬H`, where `B` is the
-disjunction of its rule bodies. A true choice may thus lack support on a run that
-H rejects, which replaces an explicit escape rule. A literal that would make H
-true still needs support. Check 1 and the accepted runs use the rules as
-written. A check 2 is no evidence of classification existence. For ordinary
-settlement the lowering also promises
+interpretation (check 2). A lowering can express the permitted values with an
+authored escape rule such as `d :- guard, d, !H`. Where the guard holds and H
+is false, this rule permits d to stay true without support from another rule.
+The planner omits the escape's self-edge when identifying cycles. Rule evaluation
+still uses the entire body. When a live escape leaves d undecided, a split on a
+computed H can let the false arm reject with d open. On the true arm the escape
+is dead and the remaining rules can decide d.
+For ordinary settlement the lowering also promises
 that every input reaching the step has an interpretation of the component's
 scope consistent with the path and earlier choices (ordinary totality).
 Both promises are trusted by default. `Options::validate_lowering`
@@ -262,8 +263,16 @@ Independent cycles are on it together. Split candidates are the computed premise
 of the frontier's live rules, ordered by the number of those rules that read them,
 before the candidate cap applies. Other open facts wait for their rules once the
 frontier is cut. Before a path blocks they get one turn: first the splits only
-they read, then their proofs. The turn ends at its first progress. Only designated
-facts in a frontier cycle are chosen under H, on that turn too.
+they read, then their proofs. The turn ends at its first progress.
+
+**Choices under H are a last resort.** Split trials, speculative arms and the
+finishing of trial arms make no choices under H. When the actual path would
+otherwise block, also at a split limit, a designated fact of a frontier cycle may
+be chosen under H: one choice, then rules and ordinary scheduling resume. A
+fallback that found nothing is not repeated in the same path context. If no
+choice holds on the path, the split whose arms let H force the most open
+designated frontier facts is taken (H discovery in each arm, nothing installed),
+and each arm schedules on its own.
 When H has already been computed, it is also eligible as a split candidate on
 the frontier and deferred turns. If the capped list omits H, it is added before
 the candidates are scored. This split branches on the computed classification
@@ -277,18 +286,25 @@ and can finish its false arm without a designated proof.
   interpretation must exist across the inputs reaching the path, and all such
   interpretations consistent with the branch outcomes and earlier choices must
   agree on the value;
-- settles a designated fact under H one literal at a time, when some run of the
-  path has an H-model and every H-model gives that literal (check 1); with
-  validation, every run must also have an interpretation of a scope holding H's
-  equations with the earlier choices and the literal (check 2);
-- otherwise branches on a settled derived fact whose arms make progress. Free
-  inputs are read, never branched on. Arms that settle the same stuck cycle join,
-  and what the cycle feeds is planned once after the join.
+- tries splits on settled derived facts, including the deferred turn before a
+  path blocks. Free inputs are read by rule computations. Arms that settle the
+  same stuck cycle can join;
+- at fallback, settles one designated frontier fact when some run has an H-model
+  and every H-model in the proof scope gives that literal (check 1). With
+  validation, every run must also have an interpretation consistent with H's
+  equations, the earlier choices and the literal (check 2). After an installation
+  ordinary scheduling resumes. If the fallback finds no choice, a split can be
+  ranked by the designated facts forced under H on its arms, as described above.
 
 A path rejects once no run reaching it has an interpretation of H's cone with H.
 Later facts may stay open there. Classification no-meaning and ambiguity block
 export. On a complete path every run the plan accepts (every run, without H) must
-satisfy the whole program's equations with its computed values. A path that cannot
+satisfy the whole program's equations with its computed values. A failing run is
+diagnosed on its exact input, with the authored program only. If the
+classification accepts it and the whole program has no model with H, it is
+reported as processing no-meaning. Two such models that differ on a decision are
+processing ambiguity. Otherwise it stays a trace violation, with the mismatching
+facts and any cut-off diagnostic question. A path that cannot
 settle a fact reports the facts, their remaining rules and why proof failed.
 
 **Root cycle warnings.** In completion mode, `plan-den` reports
@@ -309,8 +325,7 @@ reported in the events and preserves the verdict.
 - `compute`: the fact's expression over its prerequisites and the inputs, and its
   original rules (`definition`), which those values decide;
 - `settle`: a value proved for every run reaching the step, under the path or
-  under H, with its prerequisites (branch outcomes and earlier choices). A true
-  choice under H may contradict its rules only on a run that is not accepted;
+  under H, with its prerequisites (branch outcomes and earlier choices);
 - `join`: the arm for the computed value of `on`, then the listed facts for the
   rest of the block; the arm's other values stay private;
 - end `complete`, `rejected` (records H false) or `branch` on a settled fact.

@@ -1037,10 +1037,12 @@ mod completion_tests {
         );
         assert!(violation["choices"].as_array().unwrap().is_empty(), "{j}");
         // Trusted, the same program still cannot export: the accepted run's
-        // computed values break b's equation.
+        // computed values break b's equation there, and on that input the
+        // whole program has no model, so it is reported as no meaning.
         let (code, j) = run(&broken);
         assert_eq!(code, 2, "{j}");
-        assert_eq!(j["problems"][0]["code"], "plan-trace-violation", "{j}");
+        assert_eq!(j["problems"][0]["code"], "plan-meaning-failure", "{j}");
+        assert_eq!(j["problems"][0]["phase"], "processing", "{j}");
         // Explicitly requested designated validation still asks check 2.
         let designated = format!(
             "input enabled();relation expected();expected():-enabled(),expected();relation h();h():-expected();{V}"
@@ -1163,9 +1165,7 @@ mod completion_tests {
         assert_eq!(name(&problem["facts"][0]), "expected", "{j}");
         assert!(world_lacks(&problem["world"], "enabled"), "{j}");
         // Validated: the first confirmed counterexample stops the build, with
-        // its literal and input. expected = true alone holds with h false on
-        // enabled = false; with other = true as well it would make h true
-        // there, so other's check 2 fails with expected among the choices.
+        // its literal and input.
         let both = format!(
             "{enabled}relation other();other():-other();relation h();h():-expected(),other();{V}"
         );
@@ -1182,9 +1182,8 @@ mod completion_tests {
         let violation = &j["problems"][0];
         assert_eq!(violation["code"], "plan-lowering-violation", "{j}");
         assert_eq!(violation["promise"], "check 2", "{j}");
-        assert_eq!(name(&violation["literals"][0]["atom"]), "other", "{j}");
+        assert_eq!(name(&violation["literals"][0]["atom"]), "expected", "{j}");
         assert_eq!(violation["literals"][0]["value"], true, "{j}");
-        assert_eq!(name(&violation["choices"][0]["atom"]), "expected", "{j}");
         assert!(world_lacks(&violation["world"], "enabled"), "{j}");
         assert_eq!(j["problems"].as_array().unwrap().len(), 1, "{j}");
         // A cut-off check 2 names its limit.
@@ -1228,13 +1227,11 @@ mod completion_tests {
         assert_eq!(name(&violation["literals"][0]["atom"]), "a", "{j}");
         assert_eq!(name(&violation["choices"][0]["atom"]), "b", "{j}");
         assert!(world_lacks(&violation["world"], "h"), "{j}");
-        // A split could make the choice safe on one arm, but the root
-        // counterexample already disproves the promise: validation stops
-        // before any split, with a readable event.
+        // With nothing computed to split on, the choice is made at the root,
+        // where the counterexample disproves the promise: validation stops
+        // with a readable event and no split.
         let (code, j) = run(
-            format!(
-                "input enabled();relation gate();gate():-enabled();relation expected();expected():-gate(),expected();relation h();h():-expected();{V}"
-            ),
+            format!("{enabled}relation h();h():-expected();{V}"),
             &["--hypothesis-settles", "expected", "--validate-lowering"],
         );
         assert_eq!(code, 2, "{j}");
@@ -1253,6 +1250,24 @@ mod completion_tests {
             "{event}"
         );
         assert!(!events.iter().any(|w| w.starts_with("split on")), "{j}");
+        // A computed gate is split on first (choices are a last resort), and
+        // the choice is made on the arm where its promise holds.
+        let (code, j) = run(
+            format!(
+                "input enabled();relation gate();gate():-enabled();relation expected();expected():-gate(),expected();relation h();h():-expected();{V}"
+            ),
+            &["--hypothesis-settles", "expected", "--validate-lowering"],
+        );
+        assert_eq!(code, 0, "{j}");
+        let events: Vec<&str> = j["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["what"].as_str())
+            .collect();
+        let split = events.iter().position(|w| w.starts_with("split on gate"));
+        let check = events.iter().position(|w| w.starts_with("check 1 at"));
+        assert!(split.is_some() && split < check, "{j}");
     }
     #[test]
     fn hypothesis_settles_names_designated_relations_for_completion_only() {
