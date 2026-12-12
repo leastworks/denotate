@@ -938,14 +938,23 @@ fn a_stop_reports_its_own_question_and_current_progress() {
     );
 }
 
+/// A fix of `literal` at the root, alone or in a batch of fixes.
+fn fixed_at_root(events: &[Event], literal: &str) -> bool {
+    events.iter().any(|e| {
+        e.what.starts_with(&format!("fixed {literal} at []"))
+            || (e.what.starts_with("fixed ")
+                && e.what.contains(" at [] in ")
+                && e.what.contains(literal))
+    })
+}
 /// k is never true (x and !x), but only reachability shows it.
 const NEVER: &str = "input x(); relation k(); k() :- x(), !x();";
 
 #[test]
 fn an_unreachable_outcome_fixes_the_fact_without_a_branch() {
-    // One question per sweep reaches the rules-only split at once. The arm
-    // k = true is unreachable, so k = false holds on the path: the cycle
-    // settles by rules there, with no branch.
+    // The arm k = true is unreachable, so k = false holds on the path: the
+    // batched fixes certify it before any split, and the cycle settles by
+    // rules there, with no branch.
     let p = loaded(&format!(
         "{NEVER} relation p(); relation q(); p() :- k(), !q(); q() :- !k(), !p();
          relation h(); h() :- p(); h() :- q(); {V}"
@@ -959,20 +968,14 @@ fn an_unreachable_outcome_fixes_the_fact_without_a_branch() {
         panic!("{build:#?}\n{events:?}")
     };
     assert_eq!(plan.splits(), 0, "{events:?}");
-    assert!(
-        first(&events, "fixed k = false at []").is_some(),
-        "{events:?}"
-    );
+    assert!(fixed_at_root(&events, "k = false"), "{events:?}");
     assert_eq!(validate_all(&p, &plan), 2);
     // The feasible arm need not settle anything: k = false still holds.
     let p = loaded(&format!(
         "{NEVER} relation p(); p() :- !k(), p(); relation h(); h() :- p(); {V}"
     ));
     let (build, events) = built(&p, &options, Default::default());
-    assert!(
-        first(&events, "fixed k = false at []").is_some(),
-        "{events:?}"
-    );
+    assert!(fixed_at_root(&events, "k = false"), "{events:?}");
     let pk = key(&p, "p", &[]);
     assert!(
         matches!(&build, Build::Problems(ps) if ps.iter().any(|q| matches!(q, Problem::Blocked { facts, .. } if facts.contains(&pk)))),

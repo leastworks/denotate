@@ -448,6 +448,8 @@ struct State {
     /// one in which a paused fallback sweep resumes before any split trial.
     fallback_tried: Option<(usize, usize, usize, usize)>,
     fallback_paused: Option<(usize, usize, usize, usize)>,
+    /// The path context and scheduling turn last checked for bulk fixes.
+    bulk_tried: Option<((usize, usize, usize, usize), bool)>,
     /// The discovery's candidates under H, with the targets it covered, for
     /// the outcomes and carried choices (by count) it was asked under. A
     /// choice under H holds in every H-model, so it leaves the answer valid.
@@ -474,6 +476,13 @@ struct Obligation {
     /// The region's location and progress when it was recorded.
     frontier: String,
     owed: Owed,
+}
+/// The B1 probes of one ranking: the heavy frontier weight in play, and
+/// each probed candidate's resolved weight on its true and false arms.
+#[derive(Default)]
+struct Probes {
+    total: usize,
+    results: Vec<(A, [Option<usize>; 2])>,
 }
 struct Arm {
     state: State,
@@ -526,6 +535,14 @@ struct Flow<'e> {
     halted: bool,
     /// The last shortlist: frontier premises, and candidates before the cap.
     shortlist: (usize, usize),
+    /// The last ranking probes (B1) and the path context they were asked
+    /// in: each probed candidate's weight resolved on its true and false
+    /// arms, `None` where the probe gave no answer.
+    probed: Option<(
+        PathFacts,
+        (usize, usize, usize, usize),
+        Vec<(A, [Option<usize>; 2])>,
+    )>,
 }
 
 impl Planner<'_> {
@@ -715,6 +732,7 @@ impl Planner<'_> {
             trials: (0, std::time::Duration::ZERO),
             halted: false,
             shortlist: (0, 0),
+            probed: None,
         };
         let build = self.schedule(&mut flow)?;
         // A diagnostic may use remaining work after the verdict has been
@@ -832,6 +850,7 @@ impl Flow<'_> {
             downstream: false,
             downstream_tried: None,
             fallback_tried: None,
+            bulk_tried: None,
             fallback_paused: None,
             discovered: None,
         };
@@ -900,6 +919,12 @@ impl Flow<'_> {
             } else {
                 None
             };
+            // B2: computed premises of the current turn that are constant on
+            // every run reaching this path are fixed together, without a
+            // branch and without depth, also at a split limit.
+            if self.bulk_fixes(&mut s)? {
+                continue;
+            }
             // A paused sweep: a split whose arm settles facts by rules alone
             // first; otherwise the proofs resume.
             if s.paused {
@@ -957,6 +982,9 @@ impl Flow<'_> {
                         self.path_label(&s)
                     );
                     self.event(turn);
+                    if self.bulk_fixes(&mut s)? {
+                        continue;
+                    }
                     let tried = match limit {
                         Some(_) => Ok(None),
                         None => self.choose(&s)?,
@@ -1264,7 +1292,7 @@ impl Flow<'_> {
             .map(|a| self.facts[*a].ground.clone())
             .collect();
         self.ask("plan_violation", s)?;
-        let engine = self.bounded();
+        let engine = self.questions();
         let answer = if self.options.full_trace {
             engine.plan_violation(&path, accepted)?
         } else {
@@ -1291,7 +1319,7 @@ impl Flow<'_> {
         facts: Vec<AtomKey>,
         observation: denotate_check::Observation,
     ) -> Result<()> {
-        let engine = self.bounded();
+        let engine = self.questions();
         let options = self.check_options();
         let answer = trace_diagnosis(&engine, &observation, &options, &mut |question| {
             self.ask(question, s)
@@ -1494,30 +1522,9 @@ impl Flow<'_> {
         }
         Ok(cause)
     }
-    /// The engine for an optional question (a settlement proof, a check
-    /// under H, rejection, reachability, processing diagnosis): a share of the
-    /// time left, so one expensive question cannot spend the invocation. Its
-    /// cutoff leaves the question open.
-    /// The shared discovery's engine: half the time left, once per path and
-    /// choices, so one answer can spare a question per component; a split
-    /// trial's arm gets the ordinary share.
-    fn discovery(&self) -> q::Engine {
-        // A split trial's arm keeps the ordinary share.
-        if self.trial {
-            return self.optional();
-        }
-        self.engine
-            .planning_probe(usize::MAX, Instant::now() + self.remaining() / 2)
-    }
-    fn optional(&self) -> q::Engine {
-        let time = (self.remaining() / 16).min(std::time::Duration::from_secs(2));
-        self.engine
-            .planning_probe(usize::MAX, Instant::now() + time)
-    }
-    /// The engine for a required question (the accepted-trace check, the
-    /// final certification): the rest of the invocation's time, so the
-    /// question cannot outlive the invocation's deadline.
-    fn bounded(&self) -> q::Engine {
+    /// Scheduling questions use the invocation deadline without a planner
+    /// time slice. The checker retains its own counted and elapsed limits.
+    fn questions(&self) -> q::Engine {
         self.engine
             .planning_probe(usize::MAX, Instant::now() + self.remaining())
     }
@@ -1577,8 +1584,8 @@ impl Flow<'_> {
         if self.hypothesis.is_none() {
             return Ok(());
         }
-        // A share of the solves and of the time left, each capped, so the
-        // planner keeps time to split whatever the runaway guards allow.
+        // A counted share of the solves, so the planner keeps questions to
+        // split whatever the runaway guards allow.
         let solves = self
             .options
             .classification_probe
@@ -1587,8 +1594,9 @@ impl Flow<'_> {
             self.event("probe skipped".into());
             return Ok(());
         }
-        let time = (self.remaining() / 8).min(std::time::Duration::from_secs(5));
-        let probe = self.engine.planning_probe(solves, Instant::now() + time);
+        let probe = self
+            .engine
+            .planning_probe(solves, Instant::now() + self.remaining());
         let options = self.check_options();
         self.call("planning_classification_total")?;
         match probe.planning_classification_total(&q::RuntimePath::new(), &options)? {
@@ -1601,8 +1609,7 @@ impl Flow<'_> {
                 });
                 return Ok(());
             }
-            // A probe cutoff, its own time share included, leaves the
-            // question to the paths.
+            // An inconclusive probe leaves existence to the paths.
             Search::Inconclusive(c) => {
                 let c = self.soft(c)?;
                 self.event(format!(
@@ -1740,19 +1747,24 @@ impl Flow<'_> {
             };
             let answer = self.call(call).and_then(|()| match o.owed {
                 Owed::Existence => Ok(
-                    match self.bounded().plan_classification_gap(&o.path, &options)? {
+                    match self
+                        .questions()
+                        .plan_classification_gap(&o.path, &options)?
+                    {
                         Search::None => Search::None,
                         Search::Exists(w) => Search::Exists((w, None)),
                         Search::Inconclusive(c) => Search::Inconclusive(c),
                         Search::NotAnalysed => Search::NotAnalysed,
                     },
                 ),
-                Owed::Ambiguity => Ok(match self.bounded().plan_classification_pair(&o.path)? {
-                    Search::None => Search::None,
-                    Search::Exists((w, d)) => Search::Exists((w, Some(d))),
-                    Search::Inconclusive(c) => Search::Inconclusive(c),
-                    Search::NotAnalysed => Search::NotAnalysed,
-                }),
+                Owed::Ambiguity => {
+                    Ok(match self.questions().plan_classification_pair(&o.path)? {
+                        Search::None => Search::None,
+                        Search::Exists((w, d)) => Search::Exists((w, Some(d))),
+                        Search::Inconclusive(c) => Search::Inconclusive(c),
+                        Search::NotAnalysed => Search::NotAnalysed,
+                    })
+                }
             });
             let cause = match answer {
                 Ok(Search::None) => continue,
@@ -1806,7 +1818,7 @@ impl Flow<'_> {
                 break;
             }
             self.ask("plan_hypothesis", s)?;
-            match self.optional().plan_hypothesis(&path, value)? {
+            match self.questions().plan_hypothesis(&path, value)? {
                 Search::None if value => {
                     s.rejected = true;
                     break;
@@ -1928,7 +1940,7 @@ impl Flow<'_> {
         let assumed = self.literals(&s.assumed);
         self.ask("plan_total (explanation)", s)?;
         Ok(
-            match self.optional().plan_total(
+            match self.questions().plan_total(
                 &path,
                 &targets,
                 &assumed,
@@ -1952,7 +1964,7 @@ impl Flow<'_> {
         let path = self.path(s)?;
         let options = self.check_options();
         self.ask("plan_processing_gap", s)?;
-        match self.optional().plan_processing_gap(&path, &options)? {
+        match self.questions().plan_processing_gap(&path, &options)? {
             Search::Exists(observation) => {
                 self.event("witness: processing no-meaning".into());
                 self.record(Problem::ProcessingNoMeaning {
@@ -1968,7 +1980,7 @@ impl Flow<'_> {
             Search::NotAnalysed => unreachable!(),
         }
         self.ask("plan_processing_pair", s)?;
-        match self.optional().plan_processing_pair(&path)? {
+        match self.questions().plan_processing_pair(&path)? {
             Search::Exists((observation, differing)) => {
                 self.event("witness: processing ambiguity".into());
                 let differing = self.differing(&differing);
@@ -2504,7 +2516,7 @@ impl Flow<'_> {
                 let all = self.grounds(&groups.concat());
                 self.ask("plan_forced (discovery)", s)?;
                 let started = Instant::now();
-                let found = self.discovery().plan_discovery_with_patience(
+                let found = self.questions().plan_discovery_with_patience(
                     &path,
                     &all,
                     &assumed,
@@ -2576,7 +2588,7 @@ impl Flow<'_> {
             self.ask("plan_forced", s)?;
             self.asked_about("plan_forced", key.iter().map(|a| (*a, None)).collect());
             asked.extend(key.iter().copied());
-            let forced = match self.optional().plan_forced(
+            let forced = match self.questions().plan_forced(
                 &path,
                 &targets,
                 &assumed,
@@ -2604,7 +2616,7 @@ impl Flow<'_> {
             if validated {
                 self.ask("plan_total", s)?;
                 self.asked_about("plan_total", key.iter().map(|a| (*a, None)).collect());
-                match self.optional().plan_total(
+                match self.questions().plan_total(
                     &path,
                     &targets,
                     &assumed,
@@ -2711,7 +2723,7 @@ impl Flow<'_> {
                 let targets: Vec<GroundAtom> =
                     open.iter().map(|a| self.facts[*a].ground.clone()).collect();
                 self.ask("plan_forced", s)?;
-                let found = match self.optional().plan_forced(
+                let found = match self.questions().plan_forced(
                     &path,
                     &[],
                     &self.literals(&s.assumed),
@@ -2756,7 +2768,7 @@ impl Flow<'_> {
             // Check 1: some run of the path has an H-model, and all give L.
             self.ask("plan_forced", s)?;
             self.asked_about("check 1", vec![(a, Some(value))]);
-            match self.optional().plan_forced(
+            match self.questions().plan_forced(
                 &path,
                 scope,
                 &assumed,
@@ -2788,7 +2800,7 @@ impl Flow<'_> {
             literals.push((atom.clone(), value));
             self.ask("plan_total (check 2)", s)?;
             self.asked_about("check 2", vec![(a, Some(value))]);
-            match self.optional().plan_total(
+            match self.questions().plan_total(
                 &path,
                 scope,
                 &literals,
@@ -3003,12 +3015,17 @@ impl Flow<'_> {
     }
     /// The checker's view of this path: the computation of each outcome.
     fn path(&mut self, s: &State) -> Result<PlanPath> {
+        self.path_with(s, &[])
+    }
+    /// The path, with the computations of `extra` settled facts as well.
+    fn path_with(&mut self, s: &State, extra: &[A]) -> Result<PlanPath> {
         let mut needed = BTreeSet::new();
         let mut pending: Vec<A> = s
             .outcomes
             .iter()
             .map(|(a, _)| *a)
             .chain(s.guarded.iter().map(|(_, _, g, _)| *g))
+            .chain(extra.iter().copied())
             .collect();
         while let Some(a) = pending.pop() {
             self.work.tick(1)?;
@@ -3081,6 +3098,94 @@ impl Flow<'_> {
         PathFormula { nodes, root }
     }
 
+    /// B2: fix the computed split candidates of the current turn whose
+    /// value is the same on every permitted run reaching the path. One
+    /// reachable run proposes each value; then one question at a time asks
+    /// for a run reaching the path whose computation contradicts any
+    /// proposal, and drops every proposal it contradicts. When none is
+    /// left to contradict, the survivors are certified together. The plan's
+    /// own computation decides, never an interpretation, and no proposal is
+    /// assumed while it is tested.
+    fn bulk_fixes(&mut self, s: &mut State) -> Result<bool> {
+        let turn = (s.context_key(), s.downstream);
+        if s.bulk_tried == Some(turn) {
+            return Ok(false);
+        }
+        s.bulk_tried = Some(turn);
+        let frontier = self.frontier_facts(s)?;
+        let widened = frontier.is_empty() || s.downstream;
+        let candidates = self.candidates(s, &frontier, widened)?;
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let path = self.path_with(s, &candidates)?;
+        self.ask("plan_reachable", s)?;
+        let w = match self.questions().plan_reachable(&path)? {
+            Search::Exists(w) => w,
+            Search::None => return Ok(false),
+            Search::Inconclusive(cause) => {
+                self.soft(cause)?;
+                return Ok(false);
+            }
+            Search::NotAnalysed => unreachable!(),
+        };
+        let values = self.values_on(s, &w);
+        let mut proposals: Vec<(A, bool)> = candidates
+            .iter()
+            .filter_map(|c| values[*c].map(|v| (*c, v)))
+            .collect();
+        let mut rounds = 0;
+        loop {
+            if proposals.is_empty() {
+                return Ok(false);
+            }
+            rounds += 1;
+            self.ask("plan_contradiction", s)?;
+            match self
+                .questions()
+                .plan_contradiction(&path, &self.literals(&proposals))?
+            {
+                Search::None => break,
+                Search::Exists(w) => {
+                    let values = self.values_on(s, &w);
+                    proposals.retain(|(c, v)| values[*c] == Some(*v));
+                }
+                Search::Inconclusive(cause) => {
+                    self.soft(cause)?;
+                    return Ok(false);
+                }
+                Search::NotAnalysed => unreachable!(),
+            }
+        }
+        let mut names: Vec<String> = proposals
+            .iter()
+            .take(8)
+            .map(|(c, v)| format!("{} = {v}", self.label(&self.facts[*c].key)))
+            .collect();
+        if proposals.len() > 8 {
+            names.push("…".into());
+        }
+        self.event(format!(
+            "fixed {} of {} candidates at {} in {rounds} questions: {}",
+            proposals.len(),
+            candidates.len(),
+            self.path_label(s),
+            names.join(", ")
+        ));
+        // The fixed outcomes extend every later question's scope: proof
+        // results found without them are asked again.
+        for (c, v) in proposals {
+            s.known[c] = Some(Known::Constant(v));
+            s.outcomes.push((c, v));
+        }
+        s.failed.clear();
+        s.attempted.clear();
+        s.discovered = None;
+        s.downstream = false;
+        s.downstream_tried = None;
+        s.acceptance_asked = false;
+        Ok(true)
+    }
     /// The last resort when no choice under H holds on this path (A8): the
     /// split whose arms let H force the most open designated frontier facts,
     /// asked by H discovery in each arm and installing nothing. Each real
@@ -3119,7 +3224,7 @@ impl Flow<'_> {
                 self.evaluate(&mut t, &mut vec![])?;
                 let path = self.path(&t)?;
                 self.ask("plan_reachable", &t)?;
-                match self.optional().plan_reachable(&path)? {
+                match self.questions().plan_reachable(&path)? {
                     Search::None => continue,
                     Search::Exists(_) => {}
                     Search::Inconclusive(cause) => return Ok(Err(cause)),
@@ -3136,7 +3241,7 @@ impl Flow<'_> {
                     continue;
                 }
                 self.ask("plan_forced (guided)", &t)?;
-                match self.optional().plan_forced(
+                match self.questions().plan_forced(
                     &path,
                     &[],
                     &self.literals(&t.assumed),
@@ -3186,7 +3291,7 @@ impl Flow<'_> {
         // arms, asking the checker nothing.
         let ranked = self.ranked(s)?;
         let mut fallback = None;
-        for (c, _) in ranked {
+        for (c, _, _) in ranked {
             let mut arms = [None, None];
             let mut progress = [false, false];
             for (i, value) in [true, false].into_iter().enumerate() {
@@ -3335,10 +3440,10 @@ impl Flow<'_> {
     /// only whether each arm is reachable: one-sided progress suffices, and
     /// every feasible arm is planned.
     fn structural(&mut self, s: &State) -> Result<Option<(A, [Option<Arm>; 2])>> {
-        for (c, gains) in self.ranked(s)? {
-            // The shared score decides eligibility: a split by rules alone
-            // needs progress on an arm.
-            if gains == [0, 0] {
+        for (c, gains, probed) in self.ranked(s)? {
+            // The shared score decides eligibility: progress by rules on an
+            // arm, or forcing on both arms in its probe (B1).
+            if gains == [0, 0] && !probed {
                 continue;
             }
             let mut trials = vec![];
@@ -3362,7 +3467,7 @@ impl Flow<'_> {
             for (slot, (state, steps)) in arms.iter_mut().zip(trials) {
                 let path = self.path(&state)?;
                 self.ask("plan_reachable", &state)?;
-                let reachable = match self.optional().plan_reachable(&path)? {
+                let reachable = match self.questions().plan_reachable(&path)? {
                     Search::None => false,
                     Search::Exists(_) => true,
                     // Unreachable only when no permitted assignment takes it.
@@ -3382,8 +3487,9 @@ impl Flow<'_> {
                 }
             }
             // An unreachable outcome fixes the fact on this path; otherwise
-            // a split needs progress on a feasible arm.
-            if arms.iter().any(Option::is_none)
+            // a split needs progress on a feasible arm, or its probe.
+            if probed
+                || arms.iter().any(Option::is_none)
                 || arms.iter().flatten().any(|a| a.state.open < s.open)
             {
                 return Ok(Some((c, arms)));
@@ -3397,19 +3503,16 @@ impl Flow<'_> {
     /// either way follow, in candidate order.
     /// Each candidate with its score: the facts rules alone settle on each
     /// arm (the basis both decision paths share).
-    fn ranked(&mut self, s: &State) -> Result<Vec<(A, [usize; 2])>> {
+    fn ranked(&mut self, s: &State) -> Result<Vec<(A, [usize; 2], bool)>> {
         let started = Instant::now();
         // The parent's frontier knots, live self-loops included: a split is
         // ranked first by the frontier facts it settles in each arm.
         let frontier = self.frontier_facts(s)?;
         let widened = frontier.is_empty() || s.downstream;
+        let candidates = self.candidates(s, &frontier, widened)?;
         let mut scored = vec![];
         let mut rest = vec![];
-        for (order, c) in self
-            .candidates(s, &frontier, widened)?
-            .into_iter()
-            .enumerate()
-        {
+        for (order, &c) in candidates.iter().enumerate() {
             self.trials.0 += 2;
             let mut gains = [0; 2];
             let mut cycle = [0; 2];
@@ -3425,7 +3528,7 @@ impl Flow<'_> {
                     .count();
             }
             if gains == [0, 0] {
-                rest.push((c, gains));
+                rest.push((order, c, gains));
             } else {
                 // Frontier progress on both arms, then total frontier
                 // progress; the all-fact score breaks ties.
@@ -3435,12 +3538,178 @@ impl Flow<'_> {
                     gains.iter().all(|g| *g > 0),
                     gains[0] + gains[1],
                 );
-                scored.push((std::cmp::Reverse(key), order, (c, gains)));
+                scored.push((std::cmp::Reverse(key), order, c, gains));
             }
         }
         scored.sort();
         self.trials.1 += started.elapsed();
-        Ok(scored.into_iter().map(|(_, _, c)| c).chain(rest).collect())
+        let rules: Vec<(A, [usize; 2])> = scored
+            .into_iter()
+            .map(|(_, _, c, g)| (c, g))
+            .chain(rest.into_iter().map(|(_, c, g)| (c, g)))
+            .collect();
+        // B1: the first shortlisted candidates, probed on both arms. Those
+        // resolving frontier weight on both come first, by the lowest
+        // average weight left open. A conclusive zero on one arm only
+        // demotes a candidate to the end; an unanswered probe leaves it in
+        // the rules-only order.
+        let probes = self.ranking_probes(s, &frontier, &candidates)?;
+        let total = probes.total;
+        let mut two_sided: Vec<(usize, usize, A)> = vec![];
+        let mut one_sided = BTreeSet::new();
+        for (c, [t, f]) in &probes.results {
+            match (t, f) {
+                (Some(t), Some(f)) if *t > 0 && *f > 0 => {
+                    let open_left = 2 * total - (t + f);
+                    let order = rules.iter().position(|(r, _)| r == c).unwrap_or(usize::MAX);
+                    two_sided.push((open_left, order, *c));
+                }
+                (Some(0), _) | (_, Some(0)) => {
+                    one_sided.insert(*c);
+                }
+                _ => {}
+            }
+        }
+        two_sided.sort();
+        let gains: BTreeMap<A, [usize; 2]> = rules.iter().copied().collect();
+        let first: BTreeSet<A> = two_sided.iter().map(|(_, _, c)| *c).collect();
+        let mut out: Vec<(A, [usize; 2], bool)> = two_sided
+            .iter()
+            .map(|(_, _, c)| (*c, gains[c], true))
+            .collect();
+        out.extend(
+            rules
+                .iter()
+                .filter(|(c, _)| !first.contains(c) && !one_sided.contains(c))
+                .map(|(c, g)| (*c, *g, false)),
+        );
+        out.extend(
+            rules
+                .iter()
+                .filter(|(c, _)| one_sided.contains(c))
+                .map(|(c, g)| (*c, *g, false)),
+        );
+        Ok(out)
+    }
+    /// The B1 probes of a ranking, cached for the path context: the first
+    /// `ranking_probes` candidates, each arm propagated by rules and then
+    /// asked one forcing question over the heaviest open frontier facts. A
+    /// fact's weight is the number of live frontier rules that read it; an
+    /// arm resolves the weight of the heavy facts rules settle there and of
+    /// those the question forces. A cut-off or empty question answers
+    /// nothing for that arm.
+    fn ranking_probes(
+        &mut self,
+        s: &State,
+        frontier: &BTreeSet<A>,
+        candidates: &[A],
+    ) -> Result<Probes> {
+        const HEAVY: usize = 100;
+        let n = self.options.ranking_probes.min(candidates.len());
+        if n == 0 || frontier.is_empty() {
+            return Ok(Probes::default());
+        }
+        let mut weight = BTreeMap::<A, usize>::new();
+        for &a in frontier {
+            for (body, _) in &self.facts[a].rules {
+                if self.dead(s, body) {
+                    continue;
+                }
+                let read: BTreeSet<A> = body
+                    .iter()
+                    .map(|(b, _)| *b)
+                    .filter(|b| frontier.contains(b))
+                    .collect();
+                for b in read {
+                    *weight.entry(b).or_default() += 1;
+                }
+            }
+        }
+        let mut heavy: Vec<(usize, A)> = weight.iter().map(|(a, w)| (*w, *a)).collect();
+        heavy.sort_by_key(|(w, a)| (std::cmp::Reverse(*w), *a));
+        heavy.truncate(HEAVY);
+        let total: usize = heavy.iter().map(|(w, _)| w).sum();
+        if total == 0 {
+            return Ok(Probes::default());
+        }
+        let key = (self.path_facts(s), s.context_key());
+        let probed = &candidates[..n];
+        if let Some((at, context, results)) = &self.probed {
+            if (at, context) == (&key.0, &key.1) && results.iter().map(|(c, _)| c).eq(probed) {
+                return Ok(Probes {
+                    total,
+                    results: results.clone(),
+                });
+            }
+        }
+        let mut results = vec![];
+        for &c in probed {
+            let mut resolved = [None, None];
+            for (slot, value) in resolved.iter_mut().zip([true, false]) {
+                let mut t = s.clone();
+                t.known[c] = Some(Known::Constant(value));
+                t.outcomes.push((c, value));
+                self.evaluate(&mut t, &mut vec![])?;
+                let settled: usize = heavy
+                    .iter()
+                    .filter(|(_, a)| t.known[*a].is_some())
+                    .map(|(w, _)| w)
+                    .sum();
+                let open: Vec<(usize, A)> = heavy
+                    .iter()
+                    .copied()
+                    .filter(|(_, a)| t.known[*a].is_none())
+                    .collect();
+                if open.is_empty() {
+                    *slot = Some(settled);
+                    continue;
+                }
+                let targets: Vec<GroundAtom> = open
+                    .iter()
+                    .map(|(_, a)| self.facts[*a].ground.clone())
+                    .collect();
+                let path = self.path(&t)?;
+                self.ask("plan_forced (ranking)", &t)?;
+                match self.questions().plan_forced(
+                    &path,
+                    &[],
+                    &self.literals(&t.assumed),
+                    PlanHypothesis::Omitted,
+                    &targets,
+                )? {
+                    PathForced::Forced(f) => {
+                        let forced: BTreeSet<&GroundAtom> = f.iter().map(|(a, _)| a).collect();
+                        let gained: usize = open
+                            .iter()
+                            .filter(|(_, a)| forced.contains(&self.facts[*a].ground))
+                            .map(|(w, _)| w)
+                            .sum();
+                        *slot = Some(settled + gained);
+                    }
+                    PathForced::Empty => {}
+                    PathForced::Inconclusive(cause) => {
+                        self.soft(cause)?;
+                    }
+                }
+            }
+            results.push((c, resolved));
+        }
+        let shown: Vec<String> = results
+            .iter()
+            .take(8)
+            .map(|(c, [t, f])| {
+                let n = |v: &Option<usize>| v.map_or("?".to_string(), |v| v.to_string());
+                format!("{} {} / {}", self.label(&self.facts[*c].key), n(t), n(f))
+            })
+            .collect();
+        self.event(format!(
+            "ranking probes at {} over {} heavy frontier facts of weight {total}: {}",
+            self.path_label(s),
+            heavy.len(),
+            shown.join(", ")
+        ));
+        self.probed = Some((key.0, key.1, results.clone()));
+        Ok(Probes { total, results })
     }
     /// The arm `c = value` of this path, propagated; `None` if no permitted
     /// assignment reaches it.
@@ -3461,7 +3730,7 @@ impl Flow<'_> {
         state.acceptance_asked = false;
         let path = self.path(&state)?;
         self.ask("plan_reachable", &state)?;
-        match self.optional().plan_reachable(&path)? {
+        match self.questions().plan_reachable(&path)? {
             Search::Exists(_) => {}
             Search::None => return Ok(Ok(None)),
             // Unreachable only when no permitted assignment takes it.

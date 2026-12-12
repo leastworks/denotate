@@ -67,6 +67,10 @@ pub struct Options {
     /// chunk after which the shared ordinary discovery yields, while a full
     /// chunk still stands; `None` never yields.
     pub discovery_patience: Option<usize>,
+    /// Completion plans: the shortlisted split candidates whose arms are
+    /// probed with one forcing question each over the heaviest frontier
+    /// facts (B1); 0 ranks by rules alone.
+    pub ranking_probes: usize,
     /// Completion plans: compare every settled fact's equation in the
     /// accepted-trace check, the reference for the reduced check that
     /// compares only facts not computed from their own rules.
@@ -105,6 +109,7 @@ impl Default for Options {
             validate_lowering: false,
             discovery_width: 256,
             discovery_patience: None,
+            ranking_probes: 8,
             full_trace: false,
         }
     }

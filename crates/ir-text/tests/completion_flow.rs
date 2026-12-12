@@ -1754,20 +1754,31 @@ fn a_fixed_outcome_can_change_discovery_on_the_same_permitted_inputs() {
          relation p(); p() :- !g(), p(), !b();
          verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
     );
-    let options = Options {
-        sweep_questions: Some(1),
-        ..Default::default()
-    };
-    let (build, events) = built_with_events(&p, &options);
-    let Build::Ready(plan) = build else {
-        panic!("{build:#?}\n{events:#?}")
-    };
-    assert!(
-        events
-            .iter()
-            .any(|e| e.what.starts_with("fixed g = false at []"))
-    );
-    assert_eq!(validate_all(&p, &plan), 2);
+    let defaults = Options::default();
+    for (max_split_depth, max_splits) in [
+        (defaults.max_split_depth, defaults.max_splits),
+        (0, defaults.max_splits),
+        (defaults.max_split_depth, 0),
+    ] {
+        let options = Options {
+            sweep_questions: Some(1),
+            max_split_depth,
+            max_splits,
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        assert!(
+            batches(&events)
+                .iter()
+                .any(|w| w.contains(" at [] ") && w.contains("g = false")),
+            "{events:?}"
+        );
+        assert_eq!(plan.splits(), 0);
+        assert_eq!(validate_all(&p, &plan), 2);
+    }
 }
 
 #[test]
@@ -2449,9 +2460,9 @@ fn split_depth_defaults_to_64_and_fixes_take_none() {
     };
     for g in ["g1", "g2"] {
         assert!(
-            events
+            batches(&events)
                 .iter()
-                .any(|e| e.what.starts_with(&format!("fixed {g} = false at "))),
+                .any(|w| w.ends_with(&format!("questions: {g} = false"))),
             "{events:?}"
         );
     }
@@ -2791,4 +2802,308 @@ fn a_guided_split_can_use_the_deferred_turns_one_candidate() {
         );
         assert_eq!(validate_all(&p, &plan), 4);
     }
+}
+
+/// The batched fix events: every `fixed … in N questions: …` line.
+fn batches(events: &[denotate_plan::completion::Event]) -> Vec<&str> {
+    events
+        .iter()
+        .map(|e| e.what.as_str())
+        .filter(|w| w.starts_with("fixed ") && w.contains(" questions: "))
+        .collect()
+}
+
+#[test]
+fn constant_premises_are_fixed_in_one_batch() {
+    // c1 = i ∧ ¬i and c3 = i ∨ ¬i never vary; c2 = j does. One batch fixes
+    // c1 and c3 and drops c2, which the plan then splits on. Every run's
+    // computed values agree with the batch: the fixed ones never change,
+    // and c2 takes both values.
+    let p = loaded(
+        "input i(); input j();
+         relation c1(); c1() :- i(), !i();
+         relation c2(); c2() :- j();
+         relation c3(); c3() :- i(); c3() :- !i();
+         relation p(); relation q();
+         p() :- c1(), !q(); p() :- c2(), c3(), !q(); q() :- !c2(), !p();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    for validate_lowering in [false, true] {
+        let options = Options {
+            validate_lowering,
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}\n{events:?}")
+        };
+        let fixed = batches(&events);
+        assert!(
+            fixed
+                .iter()
+                .any(|w| w.starts_with("fixed 2 of 3 candidates at []")
+                    && w.contains("c1 = false")
+                    && w.contains("c3 = true")
+                    && !w.contains("c2")),
+            "{events:?}"
+        );
+        assert_eq!(plan.splits(), 1);
+        let e = prepared(&p);
+        let program = Program::new(&p, &e);
+        let mut seen = BTreeMap::<&str, BTreeSet<bool>>::new();
+        for w in permitted(&e) {
+            let (_, run) = validate(&e, &program, &plan, &w).unwrap();
+            for c in ["c1", "c2", "c3"] {
+                seen.entry(c)
+                    .or_default()
+                    .insert(run.values[&key(&p, c, &[])]);
+            }
+        }
+        assert_eq!(seen["c1"], BTreeSet::from([false]));
+        assert_eq!(seen["c3"], BTreeSet::from([true]));
+        assert_eq!(seen["c2"], BTreeSet::from([false, true]));
+    }
+}
+
+#[test]
+fn a_computed_guard_is_fixed_by_its_computation_not_by_models() {
+    // g = i, z = i ∧ ¬z, k = z ∨ j. Where i holds, z has no interpretation,
+    // so every model has g false; but the plan computes g = i, which is
+    // true there. An always-false candidate makes the batch observable.
+    let p = loaded(
+        "input i(); input j();
+         relation g(); g() :- i();
+         relation z(); z() :- i(), !z();
+         relation k(); k() :- z(); k() :- j();
+         relation p(); relation q(); p() :- g(), !q(); q() :- k(), !p();
+         relation never(); never() :- j(), !j(); p() :- never(), p();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let options = Options {
+        max_split_depth: 0,
+        sweep_questions: Some(1),
+        ..Options::default()
+    };
+    let (build, events) = built_with_events(&p, &options);
+    let fixed = batches(&events);
+    assert!(
+        fixed.iter().any(|w| w.starts_with("fixed 1 of 3 candidates at []")
+            && w.ends_with("never = false")),
+        "{events:?}"
+    );
+    let i = ground(&p, "i", &[]);
+    assert!(
+        matches!(&build, Build::Problems(ps) if ps.iter().any(|problem|
+            matches!(problem, Problem::ProcessingNoMeaning { observation, .. } if observation.present.contains(&i))
+        )),
+        "{build:?}"
+    );
+}
+
+#[test]
+fn fixes_need_no_branch_budget_but_forks_do() {
+    // k is never true; p and q settle once it is fixed. With no depth or
+    // no splits left the fix is still made. A genuine fork is not.
+    let fix = loaded(
+        "input x(); relation k(); k() :- x(), !x();
+         relation p(); relation q(); p() :- k(), !q(); q() :- !k(), !p();
+         relation h(); h() :- p(); h() :- q();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let fork = loaded(
+        "input x(); relation g(); g() :- x(); relation p(); relation q();
+         p() :- g(), !q(); q() :- !g(), !p();
+         verification v { semantics: completion; hypothesis: p; decisions: []; assumptions: []; obligations: []; }",
+    );
+    for limits in [(0, 128), (64, 0)] {
+        let options = Options {
+            max_split_depth: limits.0,
+            max_splits: limits.1,
+            ..Options::default()
+        };
+        let plan = ready(&fix, &options);
+        assert_eq!(plan.splits(), 0);
+        assert_eq!(validate_all(&fix, &plan), 2);
+        let Build::Problems(problems) = build(&fork, &options) else {
+            panic!("the fork needs a branch: {limits:?}")
+        };
+        assert!(
+            matches!(
+                problems.as_slice(),
+                [Problem::Blocked {
+                    reason: Blocked::SplitDepth | Blocked::Splits,
+                    ..
+                }]
+            ),
+            "{problems:#?}"
+        );
+    }
+}
+
+#[test]
+fn the_schedule_does_not_depend_on_the_time_left() {
+    // Question budgets are counted: with a different invocation timeout
+    // the same questions, splits and outcome follow. Only timings differ.
+    let run = |p: &LoadedProgram, options: &Options, seconds: u64| {
+        let limits = denotate_check::Limits {
+            timeout: std::time::Duration::from_secs(seconds),
+            ..Default::default()
+        };
+        let (build, events) = denotate_plan::completion::Planner::prepare(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            &limits,
+            Default::default(),
+        )
+        .unwrap()
+        .build_with_events(options)
+        .unwrap();
+        (
+            format!("{build:?}"),
+            events.iter().map(|e| untimed(&e.what)).collect::<Vec<_>>(),
+        )
+    };
+    let lesson = loaded(LESSON_12);
+    let lesson_options = Options {
+        hypothesis_settles: Some(BTreeSet::from([
+            key(&lesson, "expected", &["seal"]).relation
+        ])),
+        ..Options::default()
+    };
+    let fan = loaded(&cycle_or_fan_out(true));
+    for (p, options) in [(&lesson, lesson_options), (&fan, Options::default())] {
+        assert_eq!(run(p, &options, 20), run(p, &options, 600));
+    }
+}
+
+/// An event with its elapsed-time figures blanked.
+fn untimed(what: &str) -> String {
+    let mut out = String::new();
+    let mut rest = what;
+    while let Some(i) = rest.find(" in ") {
+        out.push_str(&rest[..i + 4]);
+        rest = &rest[i + 4..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if rest[end..].starts_with('s') && end > 0 {
+            out.push('_');
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// t cuts p only by forcing (p = t, through p's own rules); g settles the
+/// ten r_i by rules on its false arm only.
+fn term_or_profile() -> String {
+    let mut text = String::from(
+        "input x(); input y();
+         relation t(); t() :- x(); relation g(); g() :- y();
+         relation p(); p() :- t(), p(); p() :- t(), !p();",
+    );
+    for i in 0..10 {
+        text.push_str(&format!(" relation r{i}(); r{i}() :- r{i}(), g();"));
+    }
+    text.push_str(
+        " verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    text
+}
+
+#[test]
+fn a_probed_two_sided_split_comes_before_a_one_sided_profile() {
+    // Paused after one question, the split is taken by the shared ranking.
+    // By rules alone g looks best (ten facts on one arm). Probed, g resolves
+    // nothing on its true arm and t resolves p on both: t is taken.
+    let p = loaded(&term_or_profile());
+    let first = |ranking_probes| {
+        let options = Options {
+            sweep_questions: Some(1),
+            ranking_probes,
+            ..Options::default()
+        };
+        let (_, events) = built_with_events(&p, &options);
+        let split = events
+            .iter()
+            .find(|e| e.what.starts_with("split on"))
+            .unwrap_or_else(|| panic!("{events:?}"))
+            .what
+            .clone();
+        (split, events)
+    };
+    let (rules, events) = first(0);
+    assert!(rules.starts_with("split on g at []"), "{events:?}");
+    let (probed, events) = first(8);
+    assert!(probed.starts_with("split on t at []"), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("ranking probes at []") && e.what.contains("g 0 / ")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn one_sided_and_unanswered_probes_keep_the_rules_order() {
+    // Without t, g is the only candidate: probed one-sided, it is demoted,
+    // not removed, and still taken.
+    let only_g = term_or_profile().replace("relation p(); p() :- t(), p(); p() :- t(), !p();", "");
+    let p = loaded(&only_g);
+    let options = Options {
+        sweep_questions: Some(1),
+        ..Options::default()
+    };
+    let (_, events) = built_with_events(&p, &options);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("split on g at []")),
+        "{events:?}"
+    );
+    // With one solve per question every probe is cut off: each arm is
+    // unknown, nothing is promoted or demoted, and the rules-only order
+    // decides, as with no probes at all.
+    let p = loaded(&term_or_profile());
+    let split = |ranking_probes, solves| {
+        let queries = QueryLimits {
+            max_solves: solves,
+            ..Default::default()
+        };
+        let (_, events) = denotate_plan::completion::Planner::prepare(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            &denotate_check::Limits::default(),
+            queries,
+        )
+        .unwrap()
+        .build_with_events(&Options {
+            sweep_questions: Some(1),
+            ranking_probes,
+            ..Options::default()
+        })
+        .unwrap();
+        let probes = events
+            .iter()
+            .find(|e| e.what.starts_with("ranking probes at []"))
+            .map(|e| e.what.clone());
+        let split = events
+            .iter()
+            .find(|e| e.what.starts_with("split on"))
+            .map(|e| e.what.split(':').next().unwrap().to_owned());
+        (probes, split)
+    };
+    let (probes, cut) = split(8, 1);
+    assert!(
+        probes
+            .as_ref()
+            .is_some_and(|w| w.contains("t ? / ") || w.contains("t 2 / ?")),
+        "{probes:?}"
+    );
+    assert_eq!(cut, split(0, 1).1, "{probes:?}");
 }

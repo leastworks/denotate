@@ -98,6 +98,17 @@ impl Engine {
     pub fn plan_reachable(&self, path: &PlanPath) -> Result<Search<Observation>> {
         self.scoped().plan_reachable_in(path)
     }
+    /// A permitted assignment whose computation takes the path's outcomes
+    /// and gives at least one of `proposals` the other value. Each proposed
+    /// fact must be computed in `path.computed`; no proposal is assumed.
+    /// `None` proves every proposal holds on every assignment of W(P).
+    pub fn plan_contradiction(
+        &self,
+        path: &PlanPath,
+        proposals: &[(GroundAtom, bool)],
+    ) -> Result<Search<Observation>> {
+        self.scoped().plan_contradiction_in(path, proposals)
+    }
     /// An assignment of W(P) with an interpretation of E(R) in which the
     /// outcomes and literals hold. R is `scope` and the atoms of the outcomes
     /// and literals, with H as `hypothesis` says. A literal may name an input.
@@ -516,6 +527,28 @@ impl Engine {
     fn plan_reachable_in(&self, path: &PlanPath) -> Result<Search<Observation>> {
         self.symbolic_search_in(&path.inputs, "completion plan path", 1, |s| {
             let pins = path_pins(s, path)?;
+            Ok(s.solve(&[], &pins)?.then(|| s.world()).transpose()?)
+        })
+    }
+    fn plan_contradiction_in(
+        &self,
+        path: &PlanPath,
+        proposals: &[(GroundAtom, bool)],
+    ) -> Result<Search<Observation>> {
+        if proposals.is_empty() {
+            return Ok(Search::None);
+        }
+        self.symbolic_search_in(&path.inputs, "completion plan constants", 1, |s| {
+            let mut pins = path_pins(s, path)?;
+            let defined = path_defined(s, path, proposals.iter().map(|(a, _)| a).collect())?;
+            let mut differs = vec![];
+            for (atom, value) in proposals {
+                let l = *defined.get(atom).ok_or(CheckError::InvalidRequest(
+                    "a proposed constant has no computation",
+                ))?;
+                differs.push(if *value { !l } else { l });
+            }
+            pins.push(s.run.cnf.or(&differs, s.run.budget)?);
             Ok(s.solve(&[], &pins)?.then(|| s.world()).transpose()?)
         })
     }

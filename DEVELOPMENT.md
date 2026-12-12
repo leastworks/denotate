@@ -45,6 +45,7 @@ Open the folder containing all of a program's `den.root` roots.
 ## Verification
 
 ```sh
+just verify-planner  # focused completion planner, checker, CLI and fixture tests, plus formatting
 just verify          # correctness tests, including scorecards, and formatting; no GUI
 just verify-vscode   # both installed VS Code smokes when needed, one at a time
 ```

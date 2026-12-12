@@ -11,7 +11,7 @@ use denotate_plan::{Build, Options, Planner, Problem};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
 
-const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none] [--discovery-width N] [--discovery-patience N|none] [--validate-lowering]\n\
+const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none] [--discovery-width N] [--discovery-patience N|none] [--ranking-probes N] [--validate-lowering]\n\
   --engine sat (optional; planning always uses SAT)\n\
   --max-atoms N --max-rules N --max-dependencies N --max-work N --timeout-ms N\n\
   --sat-max-solves N --sat-max-refinements N --sat-max-polls N\n\
@@ -22,7 +22,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -111,6 +111,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "--discovery-width" => {
                 result.options.discovery_width = number(&value)?;
+                result.sweeps = true;
+            }
+            "--ranking-probes" => {
+                result.options.ranking_probes = number(&value)?;
                 result.sweeps = true;
             }
             "--discovery-patience" => {
@@ -248,7 +252,7 @@ fn export_inner(p: &LoadedProgram, args: &Args) -> Result<(u8, Value), String> {
     }
     if !args.settles.is_empty() || args.searches || args.sweeps {
         return Err(
-            "--hypothesis-settles, --sweep-questions, --discovery-*, --validate-lowering and --completion-* search flags apply to completion verifications"
+            "--hypothesis-settles, --sweep-questions, --discovery-*, --ranking-probes, --validate-lowering and --completion-* search flags apply to completion verifications"
                 .into(),
         );
     }
@@ -1352,6 +1356,14 @@ mod completion_tests {
                 .options
                 .discovery_patience,
             None
+        );
+        assert_eq!(default.options.ranking_probes, 8);
+        assert_eq!(
+            args(&["--ranking-probes", "0"])
+                .unwrap()
+                .options
+                .ranking_probes,
+            0
         );
         let custom = args(&["--discovery-width", "2000", "--discovery-patience", "200"]).unwrap();
         assert_eq!(

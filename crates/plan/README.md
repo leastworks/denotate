@@ -265,6 +265,16 @@ before the candidate cap applies. Other open facts wait for their rules once the
 frontier is cut. Before a path blocks they get one turn: first the splits only
 they read, then their proofs. The turn ends at its first progress.
 
+**Fixes and split ranking.** Before split trials, the computed candidates of the
+current turn are tested together: one run reaching the path proposes each value,
+and each run whose computation contradicts a proposal removes it. The survivors
+are fixed at once, with no branch and no depth, also at a split limit. The first
+`ranking_probes` candidates (default 8) in the reader-ordered shortlist are
+probed: on each arm, one forcing question over the frontier facts most read by
+frontier rules. Candidates that resolve weight on both arms come first, by the
+lowest average weight left open. A conclusive zero on one arm moves a candidate
+last, where it remains the fallback. An unanswered probe changes nothing.
+
 **Choices under H are a last resort.** Split trials, speculative arms and the
 finishing of trial arms make no choices under H. When the actual path would
 otherwise block, also at a split limit, a designated fact of a frontier cycle may
@@ -277,6 +287,11 @@ When H has already been computed, it is also eligible as a split candidate on
 the frontier and deferred turns. If the capped list omits H, it is added before
 the candidates are scored. This split branches on the computed classification
 and can finish its false arm without a designated proof.
+
+**Budgets.** Scheduling uses counted allowances for oracle calls, solves,
+conflicts, worlds and dependencies. The planner passes the invocation deadline
+to its questions and stops the build when it expires. Checker preparation and
+search can still encounter their own elapsed-time limits.
 
 **The loop.** On each path the planner:
 
