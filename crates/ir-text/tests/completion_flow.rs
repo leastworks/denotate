@@ -419,22 +419,45 @@ fn an_expected_field_is_settled_under_h_before_its_value_is_read() {
 }
 
 #[test]
-fn without_the_escape_rule_the_expectation_cannot_be_chosen() {
-    let p = loaded(&FIELDS.replace(ESCAPE, ""));
-    let options = Options {
-        validate_lowering: true,
-        ..expectations(&p)
-    };
-    // Validation stops on the expectation's check 2.
-    let expected_f = key(&p, "expected", &["f", "processing"]);
-    match build(&p, &options) {
-        Build::Problems(problems) => assert!(
-            matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, .. }]
-                if literals.iter().any(|(k, _)| *k == expected_f)),
-            "{problems:#?}"
-        ),
-        Build::Ready(plan) => panic!("{}", outline(plan.root())),
-        other => panic!("{other:#?}"),
+fn without_the_escape_rule_designation_supplies_it() {
+    // Designating expected relaxes a chosen expectation to `d ⇒ B ∨ ¬H` in
+    // the questions that leave H open. The lowering without its escape rule
+    // plans in both modes, still reads f on a rejected 200/7 run with
+    // expected(f) unsupported, and agrees with the escape lowering.
+    let with = loaded(FIELDS);
+    let without = loaded(&FIELDS.replace(ESCAPE, ""));
+    for validate_lowering in [false, true] {
+        let mut verdicts = vec![];
+        for p in [&with, &without] {
+            let plan = ready(
+                p,
+                &Options {
+                    validate_lowering,
+                    ..expectations(p)
+                },
+            );
+            let e = prepared(p);
+            let program = Program::new(p, &e);
+            let expected_f = key(p, "expected", &["f", "processing"]);
+            let seven = key(p, "element_value", &["f", "seven"]);
+            let value = |e: &str, v: &str| ground(p, "message_value", &[e, v]);
+            let mut by_world = vec![];
+            for w in permitted(&e) {
+                let (verdict, run) = validate(&e, &program, &plan, &w)
+                    .unwrap_or_else(|m| panic!("{m} on {w:?}\n{}", outline(plan.root())));
+                if w[&value("kind", "kind_200")] && w[&value("f", "seven")] {
+                    assert_eq!(verdict, Verdict::Rejected, "200/7 {w:?}");
+                    assert_eq!(run.values.get(&expected_f), Some(&true), "200/7 {w:?}");
+                    assert_eq!(run.values.get(&seven), Some(&true), "200/7 {w:?}");
+                }
+                by_world.push(verdict);
+            }
+            verdicts.push(by_world);
+        }
+        assert_eq!(
+            verdicts[0], verdicts[1],
+            "validate_lowering {validate_lowering}"
+        );
     }
 }
 
@@ -1342,12 +1365,14 @@ fn designating_a_and_b(p: &LoadedProgram, validate_lowering: bool) -> Options {
 
 #[test]
 fn a_choice_joined_on_one_arm_constrains_later_checks() {
-    // The first join installs a = j. On the later gk = true arm check 1
-    // gives b = true; at i = false, j = k = true the carried a = true and
-    // b = true break a = a ∧ (i ∨ ¬b), so validation stops there.
-    let p = loaded(&joined_choices("a() :- a(), i(); a() :- a(), !b();"));
+    // b is upstream of a, so the first join installs b = k. On the later
+    // gj = false arm check 1 gives a = false; at i = j = false, k = true the
+    // carried b = true makes a's body b ∧ ¬i true. A false choice with a
+    // true body breaks `B ⇒ d`, which the relaxation keeps, so validation
+    // stops there.
+    let p = loaded(&joined_choices("a() :- a(); a() :- b(), !i();"));
     let Build::Problems(problems) = build(&p, &designating_a_and_b(&p, true)) else {
-        panic!("validation stops on b")
+        panic!("validation stops on a")
     };
     let (a, b) = (key(&p, "a", &[]), key(&p, "b", &[]));
     let (i, j, k) = (
@@ -1357,13 +1382,26 @@ fn a_choice_joined_on_one_arm_constrains_later_checks() {
     );
     assert!(
         matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", choices, literals, observation, .. }]
-            if *literals == [(b.clone(), true)]
-                && choices.contains(&(a.clone(), true))
+            if *literals == [(a.clone(), false)]
+                && choices.contains(&(b.clone(), true))
                 && observation.absent.contains(&i)
-                && observation.present.contains(&j)
+                && observation.absent.contains(&j)
                 && observation.present.contains(&k)),
         "{problems:#?}"
     );
+}
+
+#[test]
+fn a_carried_true_choice_may_lack_support_where_h_is_false() {
+    // a = a ∧ (i ∨ ¬b): at i = false, j = k = true the carried a = true and
+    // b = true have no authored interpretation, but h needs i, so H is false
+    // there and the relaxed choice `a ⇒ B ∨ ¬H` holds. Both modes plan, and
+    // the rejected runs replay with a unsupported.
+    let p = loaded(&joined_choices("a() :- a(), i(); a() :- a(), !b();"));
+    for validate_lowering in [true, false] {
+        let plan = ready(&p, &designating_a_and_b(&p, validate_lowering));
+        assert_eq!(validate_all(&p, &plan), 8);
+    }
 }
 
 #[test]
@@ -1677,8 +1715,9 @@ fn splits_are_ranked_by_the_cycle_facts_they_settle() {
         .find(|e| e.what.starts_with("split on"))
         .unwrap_or_else(|| panic!("{events:?}"));
     assert!(split.what.starts_with("split on gc at []"), "{split:?}");
-    assert!(split.what.contains("cycle gain 2 / 2"), "{split:?}");
-    // With no cycle to gain, the all-fact score still chooses.
+    assert!(split.what.contains("frontier gain 2 / 2"), "{split:?}");
+    // With only r's self-loop on the frontier, gf is read downstream of it:
+    // on the downstream turn the all-fact score chooses.
     let p = loaded(&cycle_or_fan_out(false));
     let (_, events) = built_with_events(&p, &Options::default());
     let split = events
@@ -1686,7 +1725,7 @@ fn splits_are_ranked_by_the_cycle_facts_they_settle() {
         .find(|e| e.what.starts_with("split on"))
         .unwrap_or_else(|| panic!("{events:?}"));
     assert!(split.what.starts_with("split on gf at []"), "{split:?}");
-    assert!(split.what.contains("cycle gain 0 / 0"), "{split:?}");
+    assert!(split.what.contains("frontier gain 0 / 0"), "{split:?}");
 }
 
 #[test]
@@ -1789,7 +1828,8 @@ fn chunked_discovery_keeps_what_it_concluded() {
 }
 
 /// Ten downstream facts, declared first, each read through its own computed
-/// premise; the knot is the gated cycle p/q and the self-loop r.
+/// premise; the frontier is the gated cycle p/q and the independent
+/// self-loop r.
 fn knot_behind_downstream_premises() -> String {
     let mut text = String::from("input x(); input y();");
     for i in 0..10 {
@@ -1806,9 +1846,10 @@ fn knot_behind_downstream_premises() -> String {
 }
 
 #[test]
-fn knot_premises_come_first_in_the_shortlist() {
-    // A cap of three is filled by downstream premises in fact order; the
-    // knot's premises (gk for the cycle, gr for the self-loop) come first.
+fn frontier_premises_come_first_in_the_shortlist() {
+    // A cap of three would be filled by downstream premises in fact order;
+    // the frontier's premises (gk for the cycle, gr for the self-loop) come
+    // first, and the downstream premises wait for a downstream turn.
     let p = loaded(&knot_behind_downstream_premises());
     for cap in [1, 3] {
         let options = Options {
@@ -1827,7 +1868,7 @@ fn knot_premises_come_first_in_the_shortlist() {
         );
         assert!(
             split.what.contains(&format!(
-                "shortlist {} knot premises of 2 eligible",
+                "shortlist {} frontier premises of 2 eligible",
                 cap.min(2)
             )),
             "{split:?}"
@@ -1837,8 +1878,8 @@ fn knot_premises_come_first_in_the_shortlist() {
 
 #[test]
 fn downstream_facts_wait_for_the_cut_and_settle_by_evaluation() {
-    // d reads the cycle p/q; while the knot is open, discovery covers only
-    // p and q, and after the split on g, d is computed by its rule.
+    // d reads the cycle p/q; while the frontier is open, discovery covers
+    // only p and q, and after the split on g, d is computed by its rule.
     let p = loaded(
         "input x(); input y();
          relation g(); g() :- x(); relation p(); relation q(); p() :- g(), !q(); q() :- !g(), !p();
@@ -1853,7 +1894,7 @@ fn downstream_facts_wait_for_the_cut_and_settle_by_evaluation() {
     assert!(
         events.iter().any(|e| e
             .what
-            .starts_with("discovery at [] over the knot: 2 open facts")),
+            .starts_with("discovery at [] over the frontier: 2 open facts")),
         "{events:?}"
     );
     assert!(
@@ -2105,4 +2146,722 @@ fn requesting_root_warnings_preserves_a_ready_plan_at_its_work_limit() {
                 .any(|e| e.what.starts_with("root cycle warning scan incomplete"))
         );
     }
+}
+
+/// The proof and check 1 targets named on the root path before the first
+/// split (trial arms run on their own paths).
+fn targets_before_split(events: &[denotate_plan::completion::Event]) -> Vec<String> {
+    events
+        .iter()
+        .take_while(|e| !e.what.starts_with("split on"))
+        .filter(|e| e.what.contains(" at [] over "))
+        .filter_map(|e| e.what.split_once(" targets asked: "))
+        .flat_map(|(_, names)| names.split(", ").map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_downstream_cycle_waits_for_the_upstream_one() {
+    // p/q is cut by g. m reads p, and the cycle r/t reads m and is cut by gd,
+    // a premise only the downstream cycle reads. While p/q is open, nothing
+    // asks about r or t and gd is no split candidate; after the cut r/t is
+    // the frontier and gd splits it.
+    let p = loaded(
+        "input x(); input y(); input z();
+         relation g(); g() :- x(); relation p(); relation q(); p() :- g(), !q(); q() :- !g(), !p();
+         relation m(); m() :- p(), y();
+         relation gd(); gd() :- z(); relation r(); relation t();
+         r() :- m(), gd(), !t(); t() :- m(), !gd(), !r();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let (build, events) = built_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 8);
+    let splits: Vec<&str> = events
+        .iter()
+        .filter(|e| e.what.starts_with("split on"))
+        .map(|e| e.what.as_str())
+        .collect();
+    assert!(splits[0].starts_with("split on g at []"), "{events:?}");
+    assert!(
+        splits.iter().any(|s| s.starts_with("split on gd")),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e
+            .what
+            .starts_with("discovery at [] over the frontier: 2 open facts")),
+        "{events:?}"
+    );
+    let early = targets_before_split(&events);
+    assert!(early.iter().all(|t| t == "p" || t == "q"), "{early:?}");
+    assert!(
+        !events.iter().any(|e| e.what.starts_with("downstream turn")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn downstream_self_loops_wait_for_the_cycle_they_read() {
+    // The shape of the readable escapes on the corpus: self-loops rd_i that
+    // read a larger cycle p/q. Only p and q are asked before the cut; the
+    // self-loops settle after it.
+    let mut text = String::from(
+        "input x(); relation g(); g() :- x(); relation p(); relation q(); p() :- g(), !q(); q() :- !g(), !p();",
+    );
+    for i in 0..3 {
+        text.push_str(&format!(
+            " relation rd{i}(); rd{i}() :- rd{i}(), !p(); rd{i}() :- !rd{i}(), !p();"
+        ));
+    }
+    text.push_str(
+        " verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let p = loaded(&text);
+    let (build, events) = built_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 2);
+    assert!(
+        events.iter().any(|e| e
+            .what
+            .starts_with("discovery at [] over the frontier: 2 open facts")),
+        "{events:?}"
+    );
+    let early = targets_before_split(&events);
+    assert!(early.iter().all(|t| t == "p" || t == "q"), "{early:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("split on g at []")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn independent_cycles_share_the_frontier() {
+    // Two gated cycles and a live self-loop read nothing open: all three are
+    // on the frontier at once.
+    let p = loaded(
+        "input x(); input y(); input z();
+         relation g(); g() :- x(); relation p(); relation q(); p() :- g(), !q(); q() :- !g(), !p();
+         relation k(); k() :- y(); relation u(); relation v(); u() :- k(), !v(); v() :- !k(), !u();
+         relation gr(); gr() :- z(); relation r(); r() :- r(), gr(); r() :- !r(), gr();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let (build, events) = built_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 8);
+    assert!(
+        events.iter().any(|e| e
+            .what
+            .starts_with("discovery at [] over the frontier: 5 open facts")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn the_most_read_frontier_premise_survives_the_cap() {
+    // ga comes first in fact order and is tested twice in one rule; gb is
+    // read by two rules. Each rule counts once, so with a cap of one gb is
+    // shortlisted, on the ordinary and the paused path alike.
+    let p = loaded(
+        "input x(); input y();
+         relation ga(); ga() :- y(); relation gb(); gb() :- x();
+         relation p(); relation q();
+         p() :- ga(), ga(), !q(); p() :- gb(), !q(); q() :- !gb(), !p();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    for sweep_questions in [Some(16), Some(1)] {
+        let options = Options {
+            max_split_candidates: 1,
+            sweep_questions,
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let split = events
+            .iter()
+            .find(|e| e.what.starts_with("split on"))
+            .unwrap_or_else(|| panic!("{events:?}"));
+        assert!(split.what.starts_with("split on gb at []"), "{split:?}");
+        assert!(
+            split
+                .what
+                .contains("shortlist 1 frontier premises of 2 eligible"),
+            "{split:?}"
+        );
+        if let Build::Ready(plan) = build {
+            validate_all(&p, &plan);
+        }
+    }
+}
+
+const LESSON_12: &str =
+    include_str!("../../../editors/den/examples/shipping-news/12-completion-schema/program.den");
+const LESSON_12_ESCAPE: &str = "expected(F) :- supplies(_, F), expected(F), !recognized();";
+
+/// Lesson 12 without its escape rule, plus a weight field that customs
+/// supplies and only a duty reader consumes.
+fn lesson_with_weight() -> String {
+    assert_eq!(LESSON_12.matches(LESSON_12_ESCAPE).count(), 1);
+    let mut text = LESSON_12.replace(LESSON_12_ESCAPE, "");
+    let verification = text.find("verification shipments").unwrap();
+    text.insert_str(
+        verification,
+        "const weight: Field; const heavy, light: Value;
+         candidate(weight, heavy); candidate(weight, light);
+         supplies(bonded_cargo, weight);
+         relation duty(value: Value); duty(V) :- element_value(weight, V);
+         ",
+    );
+    text
+}
+
+#[test]
+fn a_downstream_expectation_follows_its_rule() {
+    // expected(seal) is self-read and chosen under H. expected(weight) only
+    // reads the customs block: it is computed by its rule, never chosen, so a
+    // broken seal leaves it false and the duty reader never sees a weight.
+    let p = loaded(&lesson_with_weight());
+    let seal = key(&p, "expected", &["seal"]);
+    let weight = key(&p, "expected", &["weight"]);
+    for validate_lowering in [false, true] {
+        let options = Options {
+            validate_lowering,
+            hypothesis_settles: Some(BTreeSet::from([seal.relation.clone()])),
+            ..Default::default()
+        };
+        let plan = ready(&p, &options);
+        assert!(
+            !steps_of(plan.root()).iter().any(|s| matches!(s,
+                Step::Settle { fact, .. } if *fact == weight)),
+            "{}",
+            outline(plan.root())
+        );
+        let e = prepared(&p);
+        let program = Program::new(&p, &e);
+        let carried =
+            |w: &BTreeMap<GroundAtom, bool>, f: &str, v: &str| w[&ground(&p, "carried", &[f, v])];
+        let (mut broken, mut weighed) = (0, 0);
+        for w in permitted(&e) {
+            let (verdict, run) = validate(&e, &program, &plan, &w)
+                .unwrap_or_else(|m| panic!("{m} on {w:?}\n{}", outline(plan.root())));
+            if carried(&w, "service", "bonded") && carried(&w, "seal", "broken") {
+                broken += 1;
+                assert_eq!(verdict, Verdict::Rejected);
+                // The seal is inspected to reject.
+                assert_eq!(run.values.get(&seal), Some(&true), "{w:?}");
+                assert_eq!(
+                    run.values
+                        .get(&key(&p, "element_value", &["seal", "broken"])),
+                    Some(&true)
+                );
+                assert_eq!(run.values.get(&weight), Some(&false), "{w:?}");
+                for v in ["heavy", "light"] {
+                    assert_ne!(run.values.get(&key(&p, "duty", &[v])), Some(&true), "{w:?}");
+                }
+            }
+            if carried(&w, "service", "bonded")
+                && carried(&w, "seal", "intact")
+                && carried(&w, "weight", "heavy")
+            {
+                weighed += 1;
+                assert_eq!(run.values.get(&key(&p, "duty", &["heavy"])), Some(&true));
+            }
+        }
+        assert_eq!((broken, weighed), (3, 1));
+    }
+}
+
+#[test]
+fn lesson_12_plans_the_same_with_and_without_its_escape_rule() {
+    let with = loaded(LESSON_12);
+    let without = loaded(&LESSON_12.replace(LESSON_12_ESCAPE, ""));
+    for validate_lowering in [false, true] {
+        let mut verdicts = vec![];
+        for p in [&with, &without] {
+            let options = Options {
+                validate_lowering,
+                hypothesis_settles: Some(BTreeSet::from([key(p, "expected", &["seal"]).relation])),
+                ..Default::default()
+            };
+            let plan = ready(p, &options);
+            let e = prepared(p);
+            let program = Program::new(p, &e);
+            let worlds = permitted(&e);
+            assert_eq!(worlds.len(), 16);
+            verdicts.push(
+                worlds
+                    .iter()
+                    .map(|w| {
+                        validate(&e, &program, &plan, w)
+                            .unwrap_or_else(|m| panic!("{m} on {w:?}\n{}", outline(plan.root())))
+                            .0
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(verdicts[0], verdicts[1]);
+        assert_eq!(
+            verdicts[0]
+                .iter()
+                .filter(|v| **v == Verdict::Accepted)
+                .count(),
+            5
+        );
+    }
+}
+
+#[test]
+fn a_relaxed_choice_needs_h_false_and_keeps_its_lower_bound() {
+    // d(s1) and d(s2) are instances of one designated relation, each true
+    // exactly when i; H is i. g carries a choice of d(s1) where j holds.
+    let p = loaded(
+        "input i(); input j(); sort S; const s1, s2: S;
+         relation g(); g() :- j();
+         relation d(x: S); d(s1) :- i(); d(s2) :- i();
+         relation h(); h() :- i();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let (i, j, g, h) = (
+        ground(&p, "i", &[]),
+        ground(&p, "j", &[]),
+        ground(&p, "g", &[]),
+        ground(&p, "h", &[]),
+    );
+    let (d1, d2) = (ground(&p, "d", &["s1"]), ground(&p, "d", &["s2"]));
+    let on = |i_value: bool, j_value: bool| PlanPath {
+        inputs: BTreeMap::from([(i.clone(), i_value), (j.clone(), j_value)]),
+        ..Default::default()
+    };
+    let exists = |path: &PlanPath, literals: &[(GroundAtom, bool)]| {
+        let scope: Vec<GroundAtom> = literals.iter().map(|(a, _)| a.clone()).collect();
+        e.plan_exists(path, &scope, literals, PlanHypothesis::Unconstrained)
+            .unwrap()
+            .decided()
+    };
+    let chosen = |path: PlanPath| PlanPath {
+        chosen: vec![d1.clone()],
+        ..path
+    };
+    // Unsupported and true: only as a choice, and only with H false.
+    assert!(!exists(&on(false, false), &[(d1.clone(), true)]));
+    assert!(exists(&chosen(on(false, false)), &[(d1.clone(), true)]));
+    assert!(!exists(
+        &chosen(on(false, false)),
+        &[(d1.clone(), true), (h.clone(), true)]
+    ));
+    // The unchosen instance keeps its equation.
+    assert!(!exists(
+        &chosen(on(false, false)),
+        &[(d1.clone(), true), (d2.clone(), true)]
+    ));
+    // A true body still needs a true head.
+    assert!(!exists(&chosen(on(true, false)), &[(d1.clone(), false)]));
+    // A carried choice is relaxed on its arm only.
+    let carried = |guard_value: bool, j_value: bool| PlanPath {
+        computed: vec![(
+            g.clone(),
+            PathFormula {
+                nodes: vec![PathTerm::Read(j.clone())],
+                root: 0,
+            },
+        )],
+        guarded: vec![(d1.clone(), true, g.clone(), guard_value)],
+        ..on(false, j_value)
+    };
+    assert!(exists(&carried(true, true), &[(d1.clone(), true)]));
+    assert!(!exists(&carried(true, false), &[(d1.clone(), true)]));
+    assert!(!exists(&carried(false, true), &[(d1.clone(), true)]));
+}
+
+#[test]
+fn a_relaxed_check_2_does_not_certify_classification_existence() {
+    // d = i ∨ (j ∧ ¬d), H = i ∧ d, d designated. Every H-model has d true.
+    // At i = false, j = true completion needs d = ¬d: no meaning. The
+    // relaxed check 2 admits d = true with H false there, but the original
+    // classification is still certified and blocks export. The root probe
+    // is skipped, so only final certification can find it.
+    let p = loaded(
+        "input i(); input j(); relation d(); d() :- i(); d() :- j(), !d();
+         relation h(); h() :- i(), d();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    for validate_lowering in [true, false] {
+        let options = Options {
+            validate_lowering,
+            classification_probe: Some(0),
+            hypothesis_settles: Some(BTreeSet::from([key(&p, "d", &[]).relation])),
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let Build::Problems(problems) = build else {
+            panic!("{build:#?}\n{events:?}")
+        };
+        let (i, j) = (ground(&p, "i", &[]), ground(&p, "j", &[]));
+        assert!(
+            matches!(problems.as_slice(), [Problem::NoMeaning { observation, .. }]
+                if observation.absent.contains(&i) && observation.present.contains(&j)),
+            "{problems:#?}\n{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e.what == "probe skipped"),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn split_depth_defaults_to_64_and_fixes_take_none() {
+    let defaults = Options::default();
+    assert_eq!((defaults.max_split_depth, defaults.max_splits), (64, 128));
+    // H = p: the g = false arm rejects, so the split branches.
+    let branching = loaded(
+        "input x(); relation g(); g() :- x(); relation p(); relation q();
+         p() :- g(), !q(); q() :- !g(), !p();
+         verification v { semantics: completion; hypothesis: p; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let plan = ready(&branching, &defaults);
+    assert_eq!(plan.splits(), 1);
+    validate_all(&branching, &plan);
+    let shallow = Options {
+        max_split_depth: 0,
+        ..Options::default()
+    };
+    let Build::Problems(problems) = build(&branching, &shallow) else {
+        panic!("a depth of zero blocks the branch")
+    };
+    assert!(
+        matches!(
+            problems.as_slice(),
+            [Problem::Blocked {
+                reason: Blocked::SplitDepth,
+                ..
+            }]
+        ),
+        "{problems:#?}"
+    );
+    // A one-sided fix takes no depth: two independent copies of the fixed
+    // outcome control each need a fix of their g, one after the other, and
+    // both fit under a limit of one.
+    let copy = |n: usize| {
+        format!(
+            "relation b{n}(); b{n}() :- b{n}(); relation z{n}(); z{n}() :- !z{n}(), !b{n}();
+             relation g{n}(); g{n}() :- z{n}(); g{n}() :- i(), !i();
+             relation p{n}(); p{n}() :- !g{n}(), p{n}(), !b{n}();"
+        )
+    };
+    let fixed = loaded(&format!(
+        "input i(); {} {}
+         verification v {{ semantics: completion; decisions: []; assumptions: []; obligations: []; }}",
+        copy(1),
+        copy(2)
+    ));
+    let one = Options {
+        max_split_depth: 1,
+        ..Options::default()
+    };
+    let (build, events) = built_with_events(&fixed, &one);
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    for g in ["g1", "g2"] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e.what.starts_with(&format!("fixed {g} = false at "))),
+            "{events:?}"
+        );
+    }
+    assert_eq!(plan.splits(), 0);
+    assert_eq!(validate_all(&fixed, &plan), 2);
+}
+
+#[test]
+fn consecutive_designated_choices_keep_all_earlier_escapes() {
+    let p = loaded(
+        "input i(); relation a(); relation b(); relation h();
+         a() :- i(), a(); a() :- i(), !a();
+         b() :- i(), b(); b() :- i(), !b();
+         h() :- i(), a(), b();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let options = Options {
+        validate_lowering: true,
+        hypothesis_settles: Some(BTreeSet::from([
+            key(&p, "a", &[]).relation,
+            key(&p, "b", &[]).relation,
+        ])),
+        ..Default::default()
+    };
+    let plan = ready(&p, &options);
+    assert_eq!(validate_all(&p, &plan), 2);
+}
+
+#[test]
+fn a_carried_choice_can_be_active_on_either_join_arm() {
+    let p = loaded(
+        "input i(); input j(); relation d(); d() :- i();
+         relation g(); g() :- j(); relation h(); h() :- i();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let engine = prepared(&p);
+    let (i, j, d, g) = (
+        ground(&p, "i", &[]),
+        ground(&p, "j", &[]),
+        ground(&p, "d", &[]),
+        ground(&p, "g", &[]),
+    );
+    for value in [false, true] {
+        let path = PlanPath {
+            inputs: BTreeMap::from([(i.clone(), false), (j.clone(), value)]),
+            computed: vec![(
+                g.clone(),
+                PathFormula {
+                    nodes: vec![PathTerm::Read(j.clone())],
+                    root: 0,
+                },
+            )],
+            guarded: vec![
+                (d.clone(), true, g.clone(), true),
+                (d.clone(), true, g.clone(), false),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                engine
+                    .plan_exists(
+                        &path,
+                        std::slice::from_ref(&d),
+                        &[],
+                        PlanHypothesis::Unconstrained
+                    )
+                    .unwrap(),
+                Search::Exists(_)
+            ),
+            "j={value}"
+        );
+    }
+}
+
+#[test]
+fn a_cut_knot_returns_to_rules_before_another_designated_choice() {
+    let p = loaded(
+        "input i(); input j(); relation a(); relation b(); relation h();
+         a() :- i(), b(); a() :- i(), !b(); b() :- a(), j();
+         h() :- i(), j(), a(), b();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([
+            key(&p, "a", &[]).relation,
+            key(&p, "b", &[]).relation,
+        ])),
+        ..Default::default()
+    };
+    let plan = ready(&p, &options);
+    let choices = steps_of(plan.root())
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s,
+                Step::Settle {
+                    hypothesis: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(choices, 1, "{}", outline(plan.root()));
+}
+
+#[test]
+fn one_deferred_split_slot_is_available_after_frontier_candidates_fail() {
+    let text = cycle_or_fan_out(false).replace(
+        "r() :- r();",
+        "r() :- r(); input z(); relation ga(); ga() :- z(); r() :- r(), ga();",
+    );
+    let p = loaded(&text);
+    let options = Options {
+        max_split_candidates: 1,
+        ..Default::default()
+    };
+    let (_, events) = built_with_events(&p, &options);
+    let first_split = events.iter().find(|e| e.what.starts_with("split on"));
+    assert!(
+        first_split.is_some_and(|e| e.what.starts_with("split on gf at []")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_choice_carried_on_both_arms_keeps_each_arms_value() {
+    // d = i, g = j, H = i, d designated. A join carries a choice of d on
+    // both arms of g; on runs with i false H is false, so an unsupported true
+    // d is allowed on whichever arm is active.
+    let p = loaded(
+        "input i(); input j(); relation d(); d() :- i();
+         relation g(); g() :- j(); relation h(); h() :- i();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let engine = prepared(&p);
+    let (i, j, d, g) = (
+        ground(&p, "i", &[]),
+        ground(&p, "j", &[]),
+        ground(&p, "d", &[]),
+        ground(&p, "g", &[]),
+    );
+    let carried = |on_true: bool, on_false: bool, inputs: BTreeMap<GroundAtom, bool>| PlanPath {
+        inputs,
+        computed: vec![(
+            g.clone(),
+            PathFormula {
+                nodes: vec![PathTerm::Read(j.clone())],
+                root: 0,
+            },
+        )],
+        guarded: vec![
+            (d.clone(), on_true, g.clone(), true),
+            (d.clone(), on_false, g.clone(), false),
+        ],
+        ..Default::default()
+    };
+    let scope = std::slice::from_ref(&d);
+    let forced = |path: &PlanPath| match engine
+        .plan_forced(path, scope, &[], PlanHypothesis::Unconstrained, scope)
+        .unwrap()
+    {
+        PathForced::Forced(f) => f,
+        other => panic!("{other:?}"),
+    };
+    let total = |path: &PlanPath| {
+        matches!(
+            engine
+                .plan_total(
+                    path,
+                    scope,
+                    &[],
+                    PlanHypothesis::Unconstrained,
+                    &Default::default()
+                )
+                .unwrap(),
+            Search::None
+        )
+    };
+    // The same value on both arms: d is true on every run, with each input
+    // fixed and over an unrestricted cover.
+    for j_value in [false, true] {
+        let path = carried(
+            true,
+            true,
+            BTreeMap::from([(i.clone(), false), (j.clone(), j_value)]),
+        );
+        assert_eq!(forced(&path), vec![(d.clone(), true)], "j={j_value}");
+        assert!(total(&path), "j={j_value}");
+    }
+    let open = carried(true, true, BTreeMap::new());
+    assert_eq!(forced(&open), vec![(d.clone(), true)]);
+    assert!(total(&open));
+    // Opposite values: each arm keeps its own pin. With i false both are
+    // permitted; d then follows j and is forced on neither side alone.
+    let opposite = carried(true, false, BTreeMap::from([(i.clone(), false)]));
+    assert!(forced(&opposite).is_empty());
+    assert!(total(&opposite));
+    for (j_value, value) in [(true, true), (false, false)] {
+        let path = carried(
+            true,
+            false,
+            BTreeMap::from([(i.clone(), false), (j.clone(), j_value)]),
+        );
+        assert_eq!(forced(&path), vec![(d.clone(), value)], "j={j_value}");
+        assert!(
+            !engine
+                .plan_exists(
+                    &path,
+                    scope,
+                    &[(d.clone(), !value)],
+                    PlanHypothesis::Unconstrained
+                )
+                .unwrap()
+                .decided(),
+            "j={j_value}"
+        );
+    }
+    // With i true the false arm's choice contradicts d's true body.
+    let contradicted = carried(
+        true,
+        false,
+        BTreeMap::from([(i.clone(), true), (j.clone(), false)]),
+    );
+    assert!(!total(&contradicted));
+}
+#[test]
+fn a_cut_off_choice_is_retried_once_another_is_in_force() {
+    // a and b are independent self-loops on the frontier. With one counted
+    // world a's check 2 is cut off: nothing is installed for a. b's check 2
+    // passes and b is chosen; the next sweep asks a again, with b in force.
+    let p = loaded(
+        "input h(); input x(); input y();
+         relation g(); g() :- x(); relation k(); k() :- y();
+         relation a(); a() :- h();
+         a() :- a(), g(), k(); a() :- a(), g(), !k(); a() :- a(), !g(), k(); a() :- a(), !g(), !k();
+         relation b(); b() :- h(); b() :- b();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let mut options = Options {
+        validate_lowering: true,
+        max_splits: 0,
+        hypothesis_settles: Some(BTreeSet::from([
+            key(&p, "a", &[]).relation,
+            key(&p, "b", &[]).relation,
+        ])),
+        ..Default::default()
+    };
+    options.meaning.max_worlds = 1;
+    let (build, events) = built_with_events(&p, &options);
+    let checks: Vec<&str> = events
+        .iter()
+        .map(|e| e.what.as_str())
+        .filter(|w| w.starts_with("check "))
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            "check 2 cut off: a = true by worlds",
+            "check 1 at [] over the frontier: 2 targets asked: a, b",
+            "check 2 cut off: a = true by worlds",
+            "check 1 at [] over the frontier: 1 targets asked: a",
+        ],
+        "{events:?}"
+    );
+    let done = events
+        .iter()
+        .find(|e| e.what.starts_with("done:"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert!(
+        done.what.contains("\"plan_total (check 2)\": 3"),
+        "{done:?}"
+    );
+    let (a, b) = (key(&p, "a", &[]), key(&p, "b", &[]));
+    let Build::Problems(problems) = build else {
+        panic!("a stays unverified")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::Blocked { facts, .. }]
+            if *facts == [a.clone()] && !facts.contains(&b)),
+        "{problems:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("blocked []") && e.what.contains("under H 1")),
+        "{events:?}"
+    );
 }

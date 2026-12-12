@@ -3,7 +3,8 @@
 //! assignment runs in both orders. The verdict agrees with the checker on H's
 //! cone, with no-meaning and ambiguity refused before export. Every proof step
 //! is checked against its pre-step context, every settled value agrees with
-//! its fact's rules where the run's values decide them, and an accepted or
+//! its fact's rules where the run's values decide them (a true choice under
+//! H on a rejected run needs only `d ⇒ B ∨ ¬H`), and an accepted or
 //! hypothesis-free complete run extends to a whole-program interpretation.
 use denotate_check::{AtomKey, GroundAtom, Limits, completion_query::*};
 use denotate_ir_text::*;
@@ -240,6 +241,14 @@ pub fn validate(
     if verdict != expected {
         return Err(format!("verdict {verdict:?}, checker {expected:?}"));
     }
+    // The designated choices under H this run took (its active arms): in
+    // a question that leaves H open, each needs only `d ⇒ B ∨ ¬H`.
+    let chosen: BTreeSet<&AtomKey> = first
+        .proofs
+        .iter()
+        .filter(|p| p.hypothesis)
+        .map(|p| &p.fact)
+        .collect();
     // Each proof step on this run, against the facts it relied on before it.
     for proof in first
         .proofs
@@ -253,12 +262,24 @@ pub fn validate(
             .map(|(k, v)| (program.atoms[k].clone(), *v))
             .collect();
         // The proof's own scope: an ordinary proof on its cone, check 1 with
-        // H holding, check 2 with H's equations and its truth open.
+        // H holding, check 2 with H's equations and its truth open. Earlier
+        // choices in the context, and a proposed one, are relaxed.
+        let relaxed: Vec<GroundAtom> = proof
+            .context
+            .keys()
+            .filter(|k| chosen.contains(k))
+            .chain(proof.hypothesis.then_some(&proof.fact))
+            .map(|k| program.atoms[k].clone())
+            .collect();
         let sat = |on: &PlanPath, value: Option<bool>, hypothesis: PlanHypothesis| {
             let mut literals = context.clone();
             literals.extend(value.map(|v| (fact.clone(), v)));
+            let on = PlanPath {
+                chosen: relaxed.clone(),
+                ..on.clone()
+            };
             match e
-                .plan_exists(on, std::slice::from_ref(&fact), &literals, hypothesis)
+                .plan_exists(&on, std::slice::from_ref(&fact), &literals, hypothesis)
                 .unwrap()
             {
                 Search::Exists(_) => Ok(true),
@@ -306,10 +327,10 @@ pub fn validate(
         {
             continue;
         }
-        if program
-            .definition(fact, &first.values)
-            .is_some_and(|v| v != *value)
-        {
+        let definition = program.definition(fact, &first.values);
+        // A true choice under H may lack support on a run H rejects.
+        let relaxed = *value && verdict == Verdict::Rejected && chosen.contains(fact);
+        if definition.is_some_and(|v| v != *value) && !relaxed {
             return Err(format!("{} = {value} contradicts its rules", label(fact)));
         }
     }

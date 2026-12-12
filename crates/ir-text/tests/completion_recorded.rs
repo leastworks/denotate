@@ -255,17 +255,19 @@ fn recorded_controls_plan_at_level_one() {
             &["lookup_ready"],
             Expected::Violation("lookup_ready"),
         ),
+        // The expectation has no escape rule; its designation relaxes a
+        // chosen f_expected to `d ⇒ B ∨ ¬H`, which holds where H is false.
         (
             "funding",
             FUNDING.to_owned(),
             &["f_expected"],
-            Expected::Violation("f_expected"),
+            Expected::Ready,
         ),
         (
             "funding (read)",
             slotted(FUNDING, &["code_200", "f_carried", "f_ten"]),
             &["f_expected"],
-            Expected::Violation("f_expected"),
+            Expected::Ready,
         ),
     ] {
         plan_or_block(name, &text, settles, expected);

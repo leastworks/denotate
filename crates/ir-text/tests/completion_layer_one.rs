@@ -195,17 +195,16 @@ fn slots(text: &str, flags: &[&str]) -> String {
     )
 }
 
-/// The controls' designations promise check 2, but only the lookup controls
-/// designate nothing: each other control's choice under H fails check 2 on
-/// some input (the K4 family has no escape rule for its expectation; the
-/// workspace control in `completion_flow.rs` is the valid lowering).
-/// Validation stops on that promise; trusted planning builds a plan that
-/// the strict replay or the accepted-trace check rejects. Lookup blocks on
-/// its raw flags and plans once they are read through slots.
+/// The controls' designations promise check 2, and only the lookup controls
+/// designate nothing. The K4 family's expectation has no escape rule; its
+/// designation supplies one (`d ⇒ B ∨ ¬H`), so it plans and replays in both
+/// modes. Each other control's choice under H fails check 2 on some input
+/// even so. Validation stops on that promise; trusted planning builds a plan
+/// that the strict replay or the accepted-trace check rejects. Lookup blocks
+/// on its raw flags and plans once they are read through slots.
 fn broken_promise(name: &str) -> Option<&'static str> {
     let base = name.trim_end_matches(" (slots)");
     match base {
-        "k4" | "k4b direct" | "k4b indirect" | "third 200 schema" => Some("f_expected"),
         "two admissions" => Some("first"),
         "provisional false under negation" => Some("p"),
         "admission excluded by a downstream equation" => Some("admission"),
@@ -243,7 +242,15 @@ fn descriptor_free_controls_keep_layer_one() {
                 ..Options::default()
             };
             let built = build(&p, &options);
+            let escapes = ["k4", "k4b direct", "k4b indirect", "third 200 schema"]
+                .contains(&name.trim_end_matches(" (slots)"));
             let outcome = match (&built, broken_promise(name), validate_lowering) {
+                // The designation supplies the expectation's escape.
+                (Build::Ready(plan), None, _) if escapes => {
+                    validate_all(&p, plan);
+                    branches_on_derived(plan);
+                    true
+                }
                 // Validation names the broken promise.
                 (Build::Problems(ps), Some(fact), true) => matches!(ps.as_slice(),
                     [Problem::LoweringViolation { promise: "check 2", literals, .. }]
@@ -282,26 +289,30 @@ fn descriptor_free_controls_keep_layer_one() {
 }
 
 #[test]
-fn funding_with_slotted_observations_breaks_its_promise() {
-    // Funding's expectation has no escape rule: chosen under H, it fails
-    // check 2 on a run that reaches the choice without funding.
+fn funding_with_slotted_observations_plans_with_its_designation() {
+    // Funding's expectation has no escape rule. Chosen under H, it has no
+    // authored interpretation on a run that reaches the choice without
+    // funding, but H is false there: the designation's relaxed equation
+    // holds, so both modes plan and every run replays.
     let text = FUNDING.replace(
         "leaf() :- funding();",
         "leaf() :- funding(), review_applies(), review_result();",
     );
     let p = loaded(&slots(&text, &["code_200", "f_carried", "f_ten"]));
     let f_expected = key(&p, "f_expected", &[]);
-    let options = Options {
-        validate_lowering: true,
-        hypothesis_settles: Some(BTreeSet::from([f_expected.relation.clone()])),
-        ..Options::default()
-    };
-    let Build::Problems(problems) = build(&p, &options) else {
-        panic!("validation stops")
-    };
-    assert!(
-        matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "check 2", literals, .. }]
-            if *literals == [(f_expected.clone(), true)]),
-        "{problems:#?}"
-    );
+    for validate_lowering in [true, false] {
+        let options = Options {
+            validate_lowering,
+            hypothesis_settles: Some(BTreeSet::from([f_expected.relation.clone()])),
+            ..Options::default()
+        };
+        let plan = ready(&p, &options);
+        validate_all(&p, &plan);
+        assert!(
+            steps_of(plan.root()).iter().any(|s| matches!(s,
+                Step::Settle { fact, value: true, hypothesis: true, .. } if *fact == f_expected)),
+            "{}",
+            outline(plan.root())
+        );
+    }
 }

@@ -1163,7 +1163,9 @@ mod completion_tests {
         assert_eq!(name(&problem["facts"][0]), "expected", "{j}");
         assert!(world_lacks(&problem["world"], "enabled"), "{j}");
         // Validated: the first confirmed counterexample stops the build, with
-        // its literal and input.
+        // its literal and input. expected = true alone holds with h false on
+        // enabled = false; with other = true as well it would make h true
+        // there, so other's check 2 fails with expected among the choices.
         let both = format!(
             "{enabled}relation other();other():-other();relation h();h():-expected(),other();{V}"
         );
@@ -1180,8 +1182,9 @@ mod completion_tests {
         let violation = &j["problems"][0];
         assert_eq!(violation["code"], "plan-lowering-violation", "{j}");
         assert_eq!(violation["promise"], "check 2", "{j}");
-        assert_eq!(name(&violation["literals"][0]["atom"]), "expected", "{j}");
+        assert_eq!(name(&violation["literals"][0]["atom"]), "other", "{j}");
         assert_eq!(violation["literals"][0]["value"], true, "{j}");
+        assert_eq!(name(&violation["choices"][0]["atom"]), "expected", "{j}");
         assert!(world_lacks(&violation["world"], "enabled"), "{j}");
         assert_eq!(j["problems"].as_array().unwrap().len(), 1, "{j}");
         // A cut-off check 2 names its limit.
@@ -1199,8 +1202,8 @@ mod completion_tests {
         assert_eq!(refusal["outcome"], "inconclusive", "{j}");
         assert_eq!(name(&refusal["fact"]), "expected", "{j}");
         assert!(refusal["resource"].is_string(), "{j}");
-        // After b is settled, the retry for a finds a witness on the same path:
-        // the earlier cutoff only left a unverified, the witness stops.
+        // bad reads b, so b's self-loop is upstream of a's cycle and is chosen
+        // first; a's check 2 then finds the witness, with b among the choices.
         let (_, j) = run(
             format!(
                 "input h(); input x(); relation g(); g() :- x();
@@ -1220,16 +1223,10 @@ mod completion_tests {
                 "0",
             ],
         );
-        assert!(
-            j["events"].as_array().unwrap().iter().any(|e| e["what"]
-                .as_str()
-                .unwrap()
-                .starts_with("check 2 cut off: a = true")),
-            "{j}"
-        );
         let violation = &j["problems"][0];
         assert_eq!(violation["code"], "plan-lowering-violation", "{j}");
         assert_eq!(name(&violation["literals"][0]["atom"]), "a", "{j}");
+        assert_eq!(name(&violation["choices"][0]["atom"]), "b", "{j}");
         assert!(world_lacks(&violation["world"], "h"), "{j}");
         // A split could make the choice safe on one arm, but the root
         // counterexample already disproves the promise: validation stops

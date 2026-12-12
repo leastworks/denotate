@@ -672,10 +672,9 @@ fn a_mixed_trace_with_a_free_hypothesis_certifies_the_remaining_inputs() {
     assert_eq!(asked(&events, "plan_classification_gap"), 1);
 }
 
-/// A join on g: on g = true the designated d is chosen under H (check 2
-/// covers that arm); on g = false d is false by its rule. `extra` adds rules
-/// on the g = false arm.
-fn join_with_one_certified_arm(extra: &str, h_false_arm: &str) -> String {
+/// A join on g: on g = true the designated d is chosen under H; on g =
+/// false d is false by its rule. `extra` adds rules on the g = false arm.
+fn join_with_a_chosen_arm(extra: &str, h_false_arm: &str) -> String {
     format!(
         "input x(); input y(); input z();
          relation g(); g() :- x();
@@ -688,8 +687,8 @@ fn join_with_one_certified_arm(extra: &str, h_false_arm: &str) -> String {
 }
 
 #[test]
-fn a_join_asks_existence_only_for_its_uncovered_arm() {
-    let p = loaded(&join_with_one_certified_arm("", ""));
+fn a_join_asks_existence_for_each_arm_a_relaxed_check_2_justifies() {
+    let p = loaded(&join_with_a_chosen_arm("", ""));
     let options = Options {
         validate_lowering: true,
         hypothesis_settles: Some([key(&p, "d", &[]).relation].into()),
@@ -701,9 +700,10 @@ fn a_join_asks_existence_only_for_its_uncovered_arm() {
     };
     assert_eq!(plan.splits(), 1);
     assert_eq!(validate_all(&p, &plan), 8);
-    // The g = true arm is covered by its check 2; only g = false is asked.
-    assert_eq!(asked(&events, "plan_classification_gap"), 1, "{events:?}");
-    assert!(reused(&events).contains("\"check 2\": 1"), "{events:?}");
+    // The g = true arm's check 2 relaxes d and proves no existence: both
+    // arms are asked.
+    assert_eq!(asked(&events, "plan_classification_gap"), 2, "{events:?}");
+    assert!(!reused(&events).contains("check 2"), "{events:?}");
     // A witness on the uncovered region prevents export. Trusted, bad's
     // vacuous value is installed; the accepted runs' trace covers them, and
     // only the final certification of the rejected runs finds z without an

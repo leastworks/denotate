@@ -354,10 +354,6 @@ struct State {
     /// Classification existence and ambiguity are answered for every
     /// assignment of the path (region by region, through joins).
     certified: bool,
-    /// Classification existence is proved for every assignment reaching this
-    /// path: a check 2 here or on an ancestor found an interpretation in a
-    /// scope holding H's equations, or every arm of a join was covered.
-    existence: bool,
     /// The last sweep of optional proofs stopped at its budget.
     paused: bool,
     /// Open facts when a split by rules alone was last sought and none found.
@@ -379,9 +375,10 @@ struct State {
     downstream: bool,
     /// Open facts when the deferred components last had their turn.
     downstream_tried: Option<usize>,
-    /// The discovery's candidates under H, for the S (`order.len()`) they
-    /// were found in.
-    discovered: Option<(usize, Vec<(GroundAtom, bool)>)>,
+    /// The discovery's candidates under H, with the targets it covered, for
+    /// the outcomes and carried choices (by count) it was asked under. A
+    /// choice under H holds in every H-model, so it leaves the answer valid.
+    discovered: Option<((usize, usize), BTreeSet<A>, Vec<(GroundAtom, bool)>)>,
 }
 /// What taking a split leaves: a joined path to continue, or the arms'
 /// finished block (`None`: a problem was recorded).
@@ -454,7 +451,7 @@ struct Flow<'e> {
     trials: (usize, std::time::Duration),
     /// A confirmed lowering violation stopped the build.
     halted: bool,
-    /// The last shortlist: knot premises, and candidates before the cap.
+    /// The last shortlist: frontier premises, and candidates before the cap.
     shortlist: (usize, usize),
 }
 
@@ -753,7 +750,6 @@ impl Flow<'_> {
             acceptance_asked: false,
             rejected: false,
             certified: false,
-            existence: false,
             paused: false,
             structural_none: None,
             attempted: BTreeMap::new(),
@@ -867,22 +863,45 @@ impl Flow<'_> {
             if self.halted {
                 return Ok(None);
             }
-            let Some(split) = chosen else {
-                // Deferred downstream proofs get a turn before the path
-                // blocks; scheduling resumes on progress.
-                if s.downstream_tried != Some(s.open) {
-                    let deferred = self.deferred(&s)?;
-                    if deferred > 0 {
-                        s.downstream = true;
-                        s.downstream_tried = Some(s.open);
-                        let turn = format!(
-                            "downstream turn at {}: {deferred} deferred components",
-                            self.path_label(&s)
-                        );
-                        self.event(turn);
+            let mut chosen = chosen;
+            if chosen.is_none() && s.downstream_tried != Some(s.open) {
+                // Deferred downstream work gets a turn before the path
+                // blocks: the splits only downstream rules read, then the
+                // deferred proofs. Frontier scheduling resumes on progress.
+                let deferred = self.deferred(&s)?;
+                if deferred > 0 {
+                    s.downstream = true;
+                    s.downstream_tried = Some(s.open);
+                    let turn = format!(
+                        "downstream turn at {}: {deferred} deferred components",
+                        self.path_label(&s)
+                    );
+                    self.event(turn);
+                    let tried = match limit {
+                        Some(_) => Ok(None),
+                        None => self.choose(&s)?,
+                    };
+                    chosen = match tried {
+                        Ok(c) => c,
+                        Err(cause) => {
+                            let cause = self.soft(cause)?;
+                            self.record(Problem::Undecided {
+                                path: self.path_facts(&s),
+                                question: "split trial",
+                                cause,
+                            });
+                            return Ok(None);
+                        }
+                    };
+                    if self.halted {
+                        return Ok(None);
+                    }
+                    if chosen.is_none() {
                         continue;
                     }
                 }
+            }
+            let Some(split) = chosen else {
                 let done = format!("blocked {}: {}", self.path_label(&s), self.progress(&s));
                 self.event(done);
                 self.blocked(&s, limit.unwrap_or(Blocked::NoSplit))?;
@@ -970,13 +989,14 @@ impl Flow<'_> {
             Some(a) => format!("{} (gain {})", a.state.open, s.open - a.state.open),
         };
         let cyclic = self.cyclic(&s)?;
+        let frontier = self.frontier_facts(&s)?;
         let cycle = |a: &Option<Arm>| {
             a.as_ref().map_or(0, |a| {
-                a.settled.iter().filter(|f| cyclic.contains(f)).count()
+                a.settled.iter().filter(|f| frontier.contains(f)).count()
             })
         };
         let label = format!(
-            "split on {} at {}: open {} -> arms {} / {}; cycle gain {} / {} of {}; shortlist {} knot premises of {} eligible; {} candidates before cap {}",
+            "split on {} at {}: open {} -> arms {} / {}; frontier gain {} / {} of {}; shortlist {} frontier premises of {} eligible; {} candidates before cap {}",
             self.label(&self.facts[on].key),
             self.path_label(&s),
             s.open,
@@ -984,7 +1004,7 @@ impl Flow<'_> {
             arm(&arms[1]),
             cycle(&arms[0]),
             cycle(&arms[1]),
-            cyclic.len(),
+            frontier.len(),
             self.shortlist.0.min(self.options.max_split_candidates),
             self.shortlist.0,
             self.shortlist.1,
@@ -1017,9 +1037,6 @@ impl Flow<'_> {
                 }
                 s.certified = true;
             }
-            // Existence evidence combines over the arms: the continuation
-            // is covered only if every feasible arm is.
-            s.existence |= arms.iter().flatten().all(|a| a.state.existence);
             self.join(&mut s, &mut steps, on, arms, &joined)?;
             return Ok(Taken::Continue(s, steps));
         }
@@ -1431,10 +1448,11 @@ impl Flow<'_> {
     }
     /// Record the classification questions a region still owes: the leaf
     /// or join arm `s`, whose region its path's outcomes describe. Evidence
-    /// covers only the question and assignments it proves: the root probe,
-    /// a proved check 2 on the path (existence), or a checked trace
-    /// (`traced`: existence on the runs the leaf computes accepted, every
-    /// run without H). A mixed leaf owes existence on its rejected runs.
+    /// covers only the question and assignments it proves: the root probe
+    /// or a checked trace (`traced`: existence on the runs the leaf computes
+    /// accepted, every run without H). A mixed leaf owes existence on its
+    /// rejected runs. A check 2 relaxes designated choices and is no
+    /// evidence.
     fn owe(&mut self, s: &State, traced: bool) -> Result<()> {
         if s.certified {
             return Ok(());
@@ -1442,7 +1460,6 @@ impl Flow<'_> {
         let h = self.hypothesis.map(|h| (h, s.known[h]));
         let (covered, remainder) = match h {
             _ if self.existence_known => (Some("root"), None),
-            _ if s.existence => (Some("check 2"), None),
             None if traced => (Some("trace"), None),
             Some((_, Some(Known::Constant(true)))) if traced => (Some("trace"), None),
             Some((h, Some(Known::Computed))) if traced => (None, Some(h)),
@@ -2082,6 +2099,78 @@ impl Flow<'_> {
         }
         Ok(out)
     }
+    /// The open components, each marked when it is a frontier knot: a cycle
+    /// whose open dependencies, followed through any component, reach no
+    /// other cycle. Work on the knot is directed at the frontier; cutting it
+    /// settles or reshapes what depends on it.
+    fn frontier(&mut self, s: &State) -> Result<Vec<(Vec<A>, bool)>> {
+        let groups = self.open_components(s)?;
+        let mut group = BTreeMap::new();
+        for (g, members) in groups.iter().enumerate() {
+            for a in members {
+                group.insert(*a, g);
+            }
+        }
+        // The components each one reads through live rules.
+        let mut reads = vec![BTreeSet::new(); groups.len()];
+        for (g, members) in groups.iter().enumerate() {
+            for &a in members {
+                self.work.tick(self.facts[a].rules.len() + 1)?;
+                for (body, _) in &self.facts[a].rules {
+                    if self.dead(s, body) {
+                        continue;
+                    }
+                    for (b, _) in body {
+                        if let Some(&h) = group.get(b).filter(|h| **h != g) {
+                            reads[g].insert(h);
+                        }
+                    }
+                }
+            }
+        }
+        let cycle: Vec<bool> = groups.iter().map(|g| self.is_cycle(s, g)).collect();
+        // Whether a cycle lies upstream, through any component. The
+        // condensation is acyclic: resolve each component after all it reads.
+        let mut upstream: Vec<Option<bool>> = vec![None; groups.len()];
+        for start in 0..groups.len() {
+            let mut stack = vec![start];
+            while let Some(&g) = stack.last() {
+                if upstream[g].is_some() {
+                    stack.pop();
+                    continue;
+                }
+                let pending: Vec<usize> = reads[g]
+                    .iter()
+                    .copied()
+                    .filter(|h| upstream[*h].is_none())
+                    .collect();
+                if pending.is_empty() {
+                    upstream[g] = Some(
+                        reads[g]
+                            .iter()
+                            .any(|h| cycle[*h] || upstream[*h] == Some(true)),
+                    );
+                    stack.pop();
+                } else {
+                    stack.extend(pending);
+                }
+            }
+        }
+        Ok(groups
+            .into_iter()
+            .enumerate()
+            .map(|(g, members)| (members, cycle[g] && upstream[g] == Some(false)))
+            .collect())
+    }
+    /// The facts of the frontier knots.
+    fn frontier_facts(&mut self, s: &State) -> Result<BTreeSet<A>> {
+        Ok(self
+            .frontier(s)?
+            .into_iter()
+            .filter(|(_, f)| *f)
+            .flat_map(|(g, _)| g)
+            .collect())
+    }
     /// Inspect the root after rule settlement, independently of branch choices.
     fn raw_input_cycles(&mut self) -> Result<Vec<Warning>> {
         let mut s = self.entry();
@@ -2154,21 +2243,16 @@ impl Flow<'_> {
                 .iter()
                 .any(|(b, _)| !self.dead(s, b) && b.iter().any(|(x, _)| *x == group[0]))
     }
-    /// Open components outside the knot whose proofs are still deferred.
+    /// Open components outside the frontier: their proofs and the split
+    /// candidates only they read wait while the frontier is worked on.
     fn deferred(&mut self, s: &State) -> Result<usize> {
-        let groups = self.open_components(s)?;
-        if !groups.iter().any(|g| self.is_cycle(s, g)) {
+        let groups = self.frontier(s)?;
+        if !groups.iter().any(|(_, f)| *f) {
             return Ok(0);
         }
-        Ok(groups
-            .into_iter()
-            .filter(|g| !self.is_cycle(s, g))
-            .map(|mut g| {
-                g.retain(|a| Some(*a) != self.hypothesis);
-                g
-            })
-            .filter(|g| !g.is_empty() && !s.failed.contains_key(g))
-            .count())
+        // H's component counts too: it is never proved ordinarily, but its
+        // rules' premises are split candidates.
+        Ok(groups.into_iter().filter(|(_, f)| !*f).count())
     }
     /// Ordinary forcing is proved in the scope of each open component, with
     /// the path outcomes and earlier choices. Totality of that scope for each
@@ -2179,20 +2263,17 @@ impl Flow<'_> {
         s: &mut State,
         steps: &mut Vec<Step>,
     ) -> Result<std::result::Result<bool, Inconclusive>> {
-        let mut groups = self.open_components(s)?;
-        // While the knot (the open cycles) remains, only its components are
-        // proved; the components downstream of it wait for evaluation after
-        // a cut, or for their turn before the path blocks.
-        let knot: BTreeSet<A> = groups
-            .iter()
-            .filter(|g| self.is_cycle(s, g))
-            .flatten()
-            .copied()
+        let components = self.frontier(s)?;
+        // While a frontier knot remains, only its components are proved;
+        // the rest, downstream cycles included, wait for evaluation after a
+        // cut, or for their turn before the path blocks.
+        let frontier = components.iter().any(|(_, f)| *f);
+        let focus = frontier && !s.downstream;
+        let mut groups: Vec<Vec<A>> = components
+            .into_iter()
+            .filter(|(_, f)| *f || !focus)
+            .map(|(g, _)| g)
             .collect();
-        let focus = !knot.is_empty() && !s.downstream;
-        if focus {
-            groups.retain(|g| knot.contains(&g[0]));
-        }
         for g in &mut groups {
             g.retain(|a| Some(*a) != self.hypothesis);
         }
@@ -2239,7 +2320,7 @@ impl Flow<'_> {
                 self.event(format!(
                     "discovery at {} over {}: {} open facts: {} vary, {} agreed, {} unanswered{} in {:.2}s ({} rounds, widest {}, longest gap {}{cause})",
                     self.path_label(s),
-                    if focus { "the knot" } else { "every open fact" },
+                    if focus { "the frontier" } else { "every open fact" },
                     all.len(),
                     found.varies.len(),
                     found.agreed.len(),
@@ -2268,6 +2349,7 @@ impl Flow<'_> {
             }
         };
         let mut progress = false;
+        let mut asked = vec![];
         for key in groups {
             if key.iter().any(|a| s.known[*a].is_some()) {
                 continue;
@@ -2286,6 +2368,7 @@ impl Flow<'_> {
             let targets = self.grounds(&key);
             self.ask("plan_forced", s)?;
             self.asked_about("plan_forced", key.iter().map(|a| (*a, None)).collect());
+            asked.extend(key.iter().copied());
             let forced = match self.optional().plan_forced(
                 &path,
                 &targets,
@@ -2348,8 +2431,40 @@ impl Flow<'_> {
                 }
             }
             progress = true;
+            // A downstream turn ends at its first progress: rules settle
+            // what follows, and the frontier is scheduled again.
+            if frontier && !focus {
+                break;
+            }
         }
+        self.asked_event("proofs", focus, s, &asked);
         Ok(Ok(progress))
+    }
+    /// The targets one pass asked, apart from the facts merely in their
+    /// scope; at most eight are named.
+    fn asked_event(&mut self, what: &str, focus: bool, s: &State, asked: &[A]) {
+        if asked.is_empty() {
+            return;
+        }
+        let mut names: Vec<String> = asked
+            .iter()
+            .take(8)
+            .map(|a| self.label(&self.facts[*a].key))
+            .collect();
+        if asked.len() > 8 {
+            names.push("…".into());
+        }
+        self.event(format!(
+            "{what} at {} over {}: {} targets asked: {}",
+            self.path_label(s),
+            if focus {
+                "the frontier"
+            } else {
+                "every open fact"
+            },
+            asked.len(),
+            names.join(", ")
+        ));
     }
     /// Checks 1 and 2 of the design for the open designated facts.
     fn settle_under_hypothesis(
@@ -2360,8 +2475,12 @@ impl Flow<'_> {
         let Some(h) = self.hypothesis.filter(|_| !self.rejected(s)) else {
             return Ok(Ok(false));
         };
-        let open: Vec<A> = (0..self.facts.len())
-            .filter(|a| *a != h && self.facts[*a].designated && s.known[*a].is_none())
+        // Only designated facts of a frontier knot may be chosen, also on a
+        // downstream turn; the others follow their rules once it is cut.
+        let frontier = self.frontier_facts(s)?;
+        let mut open: Vec<A> = frontier
+            .into_iter()
+            .filter(|a| *a != h && self.facts[*a].designated)
             .collect();
         if open.is_empty() || s.failed.contains_key(&[vec![h], open.clone()].concat()) {
             return Ok(Ok(false));
@@ -2374,10 +2493,13 @@ impl Flow<'_> {
         // Discovery: the values every H-model on the path gives these facts
         // together. A candidate is installed only after both checks pass in
         // its own scope, one literal at a time, so each recorded proof is
-        // exactly the one validated. A sweep resumed in the same S reuses it.
-        let context = s.order.len();
+        // exactly the one validated. After each choice rules settle what it
+        // decides, and only candidates still on the frontier remain. The
+        // discovery is reused while the outcomes and carried choices stand.
+        let context = (s.outcomes.len(), s.guarded.len());
+        let covered = |targets: &BTreeSet<A>| open.iter().all(|a| targets.contains(a));
         let candidates = match &s.discovered {
-            Some((at, found)) if *at == context => found.clone(),
+            Some((at, targets, found)) if *at == context && covered(targets) => found.clone(),
             _ => {
                 let targets: Vec<GroundAtom> =
                     open.iter().map(|a| self.facts[*a].ground.clone()).collect();
@@ -2398,23 +2520,31 @@ impl Flow<'_> {
                         return Ok(Ok(false));
                     }
                 };
-                s.discovered = Some((context, found.clone()));
+                s.discovered = Some((context, open.iter().copied().collect(), found.clone()));
                 found
             }
         };
         let mut installed = false;
+        let mut asked = vec![];
+        let failed_key = [vec![h], open.clone()].concat();
         for (atom, value) in candidates {
             let a = self.index(&atom)?;
-            // A check 1 disagreement or a cutoff stands until S grows.
-            if s.known[a].is_some() || s.attempted.get(&(a, value)) == Some(&s.order.len()) {
+            // A check 1 disagreement or a cutoff stands until S grows; a
+            // candidate off the frontier now follows its rules.
+            if s.known[a].is_some()
+                || !open.contains(&a)
+                || s.attempted.get(&(a, value)) == Some(&s.order.len())
+            {
                 continue;
             }
             // The sweep budget: yield to a split by rules alone, and resume
             // with the candidates left.
             if self.swept() {
                 s.paused = true;
+                self.asked_event("check 1", true, s, &asked);
                 return Ok(Ok(installed));
             }
+            asked.push(a);
             let assumed = self.literals(&s.assumed);
             let scope = std::slice::from_ref(&atom);
             // Check 1: some run of the path has an H-model, and all give L.
@@ -2439,29 +2569,32 @@ impl Flow<'_> {
                 }
             }
             // Check 2 is the lowering's promise for a designated relation:
-            // trusted unless validation is asked for. Only a proof of it
-            // covers classification existence.
+            // trusted unless validation is asked for.
             if !self.options.validate_lowering {
                 self.settle_proved(s, a, value, true, true, steps);
                 installed = true;
+                open = self.still_open_choices(s, h, steps)?;
                 continue;
             }
             // Check 2: with H's equations but its truth open, every run of
-            // the path has an interpretation with the earlier choices and L.
+            // the path has an interpretation with the earlier choices and L,
+            // each choice relaxed to `d ⇒ B ∨ ¬H`.
             let mut literals = assumed;
             literals.push((atom.clone(), value));
+            let mut relaxed = path.clone();
+            relaxed.chosen = literals.iter().map(|(a, _)| a.clone()).collect();
             self.ask("plan_total (check 2)", s)?;
             self.asked_about("check 2", vec![(a, Some(value))]);
             match self.optional().plan_total(
-                &path,
+                &relaxed,
                 scope,
                 &literals,
                 PlanHypothesis::Unconstrained,
                 &self.check_options(),
             )? {
-                // Every run of the path has an interpretation holding H's
-                // equations: classification existence on the path.
-                Search::None => s.existence = true,
+                // The interpretations may use a relaxed choice, so they are
+                // no evidence of classification existence: that stays owed.
+                Search::None => {}
                 // The promise fails on this input: validation stops here,
                 // with the earlier choices in force on the path.
                 Search::Exists(observation) => {
@@ -2494,14 +2627,24 @@ impl Flow<'_> {
             }
             self.settle_proved(s, a, value, true, false, steps);
             installed = true;
+            open = self.still_open_choices(s, h, steps)?;
         }
+        self.asked_event("check 1", true, s, &asked);
         if !installed {
-            s.failed.insert(
-                [vec![h], open].concat(),
-                Unsettled::HypothesisChecks(s.refusals.clone()),
-            );
+            s.failed
+                .insert(failed_key, Unsettled::HypothesisChecks(s.refusals.clone()));
         }
         Ok(Ok(installed))
+    }
+    /// After a choice under H: rules settle what it decides, and the
+    /// designated facts still on the frontier remain eligible.
+    fn still_open_choices(&mut self, s: &mut State, h: A, steps: &mut Vec<Step>) -> Result<Vec<A>> {
+        self.evaluate(s, steps)?;
+        Ok(self
+            .frontier_facts(s)?
+            .into_iter()
+            .filter(|a| *a != h && self.facts[*a].designated)
+            .collect())
     }
     /// Stop the build on a confirmed lowering violation, reporting the
     /// input, the path, the earlier choices and the proposed literals.
@@ -2714,6 +2857,11 @@ impl Flow<'_> {
                     )
                 })
                 .collect(),
+            chosen: s
+                .assumed
+                .iter()
+                .map(|(a, _)| self.facts[*a].ground.clone())
+                .collect(),
         })
     }
     fn path_formula(&self, f: &Rc<F>) -> PathFormula {
@@ -2799,20 +2947,67 @@ impl Flow<'_> {
         }
         Ok(Ok(fallback))
     }
-    /// Settled derived facts that may split the open ones: those their live
-    /// rules test, then H, then the rest of their cone.
-    fn candidates(&mut self, s: &State, knot: &BTreeSet<A>) -> Result<Vec<A>> {
-        let open: Vec<A> = (0..self.facts.len())
-            .filter(|a| !self.facts[*a].input && s.known[*a].is_none())
-            .collect();
+    /// Settled derived facts that may split the open ones, through live
+    /// rules only. On the frontier's own turn: the computed premises of its
+    /// live rules, most read first. On a downstream turn (`widened` with a
+    /// frontier): the premises the other open facts' live rules read, then
+    /// the rest of their live cone, without the frontier's exhausted ones.
+    /// With no frontier: every open fact's premises, then H, then the rest
+    /// of their live cone. The cap applies to the list of that turn. A
+    /// computed H follows a frontier or downstream list outside the cap: a
+    /// split on H is its own classification step.
+    fn candidates(&mut self, s: &State, frontier: &BTreeSet<A>, widened: bool) -> Result<Vec<A>> {
         let facts = &self.facts;
         let eligible = |a: A| !facts[a].input && s.known[a] == Some(Known::Computed);
-        let mut candidates = vec![];
-        let mut seen = BTreeSet::new();
-        // The knot's computed premises first, in fact and rule order, so the
-        // cap cannot be filled by premises downstream of it.
-        let mut knot_premises = 0;
-        for &a in knot.iter().chain(open.iter().filter(|a| !knot.contains(a))) {
+        // The frontier's computed premises by the live ground rules that
+        // read them, each rule counted once, first encounter breaking ties,
+        // so the cap cannot drop a widely read premise.
+        let mut readers: Vec<(A, usize)> = vec![];
+        let mut at = BTreeMap::new();
+        for &a in frontier {
+            self.work.tick(facts[a].rules.len() + 1)?;
+            for (body, _) in &facts[a].rules {
+                if self.dead(s, body) {
+                    continue;
+                }
+                let mut counted = BTreeSet::new();
+                for &(b, _) in body {
+                    if eligible(b) && counted.insert(b) {
+                        let i = *at.entry(b).or_insert_with(|| {
+                            readers.push((b, 0));
+                            readers.len() - 1
+                        });
+                        readers[i].1 += 1;
+                    }
+                }
+            }
+        }
+        let frontier_premises = readers.len();
+        readers.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let ranked: Vec<A> = readers.into_iter().map(|(b, _)| b).collect();
+        let classification = |candidates: &mut Vec<A>| {
+            if let Some(h) = self.hypothesis.filter(|h| eligible(*h)) {
+                if !candidates.contains(&h) {
+                    candidates.push(h);
+                }
+            }
+        };
+        if !widened {
+            self.shortlist = (frontier_premises, ranked.len());
+            let mut candidates = ranked;
+            candidates.truncate(self.options.max_split_candidates);
+            classification(&mut candidates);
+            return Ok(candidates);
+        }
+        // A downstream turn starts where the frontier's candidates failed;
+        // with no frontier every open fact takes part.
+        let turn = !frontier.is_empty();
+        let open: Vec<A> = (0..facts.len())
+            .filter(|a| !facts[*a].input && s.known[*a].is_none() && !frontier.contains(a))
+            .collect();
+        let mut seen: BTreeSet<A> = ranked.iter().copied().collect();
+        let mut candidates = if turn { vec![] } else { ranked };
+        for &a in &open {
             for (body, _) in &facts[a].rules {
                 if self.dead(s, body) {
                     continue;
@@ -2820,22 +3015,24 @@ impl Flow<'_> {
                 for (b, _) in body {
                     if eligible(*b) && seen.insert(*b) {
                         candidates.push(*b);
-                        if knot.contains(&a) {
-                            knot_premises += 1;
-                        }
                     }
                 }
             }
         }
-        if let Some(h) = self.hypothesis.filter(|h| eligible(*h)) {
-            if seen.insert(h) {
-                candidates.push(h);
+        if !turn {
+            if let Some(h) = self.hypothesis.filter(|h| eligible(*h)) {
+                if seen.insert(h) {
+                    candidates.push(h);
+                }
             }
         }
         let mut pending = open.clone();
         let mut visited: BTreeSet<A> = open.iter().copied().collect();
         while let Some(a) = pending.pop() {
             for (body, _) in &facts[a].rules {
+                if self.dead(s, body) {
+                    continue;
+                }
                 for (b, _) in body {
                     if visited.insert(*b) {
                         pending.push(*b);
@@ -2846,9 +3043,12 @@ impl Flow<'_> {
                 }
             }
         }
-        self.work.tick(visited.len())?;
-        self.shortlist = (knot_premises, candidates.len());
+        self.shortlist = (if turn { 0 } else { frontier_premises }, candidates.len());
         candidates.truncate(self.options.max_split_candidates);
+        if turn {
+            classification(&mut candidates);
+        }
+        self.work.tick(visited.len())?;
         Ok(candidates)
     }
     /// A split whose arm settles facts by rules alone, asking the checker
@@ -2919,12 +3119,17 @@ impl Flow<'_> {
     /// arm (the basis both decision paths share).
     fn ranked(&mut self, s: &State) -> Result<Vec<(A, [usize; 2])>> {
         let started = Instant::now();
-        // The parent's open cycles, live self-loops included: a split is
-        // ranked first by the cycle facts it settles in each arm.
-        let cyclic = self.cyclic(s)?;
+        // The parent's frontier knots, live self-loops included: a split is
+        // ranked first by the frontier facts it settles in each arm.
+        let frontier = self.frontier_facts(s)?;
+        let widened = frontier.is_empty() || s.downstream;
         let mut scored = vec![];
         let mut rest = vec![];
-        for (order, c) in self.candidates(s, &cyclic)?.into_iter().enumerate() {
+        for (order, c) in self
+            .candidates(s, &frontier, widened)?
+            .into_iter()
+            .enumerate()
+        {
             self.trials.0 += 2;
             let mut gains = [0; 2];
             let mut cycle = [0; 2];
@@ -2936,14 +3141,14 @@ impl Flow<'_> {
                 *gain = s.open - t.open;
                 *cycle = t.order[s.order.len()..]
                     .iter()
-                    .filter(|a| cyclic.contains(a))
+                    .filter(|a| frontier.contains(a))
                     .count();
             }
             if gains == [0, 0] {
                 rest.push((c, gains));
             } else {
-                // Cycle progress on both arms, then total cycle progress;
-                // the all-fact score breaks ties.
+                // Frontier progress on both arms, then total frontier
+                // progress; the all-fact score breaks ties.
                 let key = (
                     cycle.iter().all(|g| *g > 0),
                     cycle[0] + cycle[1],

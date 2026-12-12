@@ -113,8 +113,8 @@ work to `Limits::max_work`
 and checks cancellation/deadline between operations; a solver operation has its
 own cooperative timeout and can finish after the driver deadline, which is then
 reported as inconclusive. `Options` caps plan nodes (100,000) and oracle calls (256),
-with the existing per-call `OracleLimits`. Additional defaults are 16 nested splits
-(hard safety ceiling 64), 128 attempted splits, 256 candidate guard/component pairs
+with the existing per-call `OracleLimits`. Additional defaults are 64 nested splits
+(also the hard safety ceiling), 128 attempted splits, 256 candidate guard/component pairs
 per ranking step and 64 support-removal trials per build. Both arms' construction
 counts against the shared node/work/call allowances, even if later pruned. The node
 cap counts operations; reported size additionally counts their implicit joins.
@@ -238,7 +238,13 @@ on each path that a proven rejection does not end. `Options::hypothesis_settles`
 names the relations whose facts may be settled directly under the hypothesis H; in
 `plan-den`, repeat `--hypothesis-settles RELATION`. Designating a relation is the
 lowering's promise that each such choice leaves every run of its path an
-interpretation (check 2). For ordinary settlement the lowering also promises
+interpretation (check 2). In every question that leaves H open, a chosen
+designated fact `d` keeps `B ⇒ d` but needs only `d ⇒ B ∨ ¬H`, where `B` is the
+disjunction of its rule bodies. A true choice may thus lack support on a run that
+H rejects, which replaces an explicit escape rule. A literal that would make H
+true still needs support. Check 1 and the accepted runs use the rules as
+written. A check 2 is no evidence of classification existence. For ordinary
+settlement the lowering also promises
 that every input reaching the step has an interpretation of the component's
 scope consistent with the path and earlier choices (ordinary totality).
 Both promises are trusted by default. `Options::validate_lowering`
@@ -249,6 +255,19 @@ join's arm stays in force on the runs that took that arm, so later checks and
 replay see it. Validation is meant for small programs that test a lowering;
 corpus runs trust it. `Options::max_nodes` bounds every
 step of the exported tree, arm steps and branch ends included.
+
+**The frontier.** Proof, choice and split work goes to the frontier: the open
+cycles (several facts, or a live self-loop) that depend on no other open cycle.
+Independent cycles are on it together. Split candidates are the computed premises
+of the frontier's live rules, ordered by the number of those rules that read them,
+before the candidate cap applies. Other open facts wait for their rules once the
+frontier is cut. Before a path blocks they get one turn: first the splits only
+they read, then their proofs. The turn ends at its first progress. Only designated
+facts in a frontier cycle are chosen under H, on that turn too.
+When H has already been computed, it is also eligible as a split candidate on
+the frontier and deferred turns. If the capped list omits H, it is added before
+the candidates are scored. This split branches on the computed classification
+and can finish its false arm without a designated proof.
 
 **The loop.** On each path the planner:
 
@@ -290,7 +309,8 @@ reported in the events and preserves the verdict.
 - `compute`: the fact's expression over its prerequisites and the inputs, and its
   original rules (`definition`), which those values decide;
 - `settle`: a value proved for every run reaching the step, under the path or
-  under H, with its prerequisites (branch outcomes and earlier choices);
+  under H, with its prerequisites (branch outcomes and earlier choices). A true
+  choice under H may contradict its rules only on a run that is not accepted;
 - `join`: the arm for the computed value of `on`, then the listed facts for the
   rest of the block; the arm's other values stay private;
 - end `complete`, `rejected` (records H false) or `branch` on a settled fact.

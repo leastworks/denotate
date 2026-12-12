@@ -325,15 +325,15 @@ fn a_free_input_never_breaks_a_cycle() {
     ] {
         expect(&text, &[], Expect::Blocked(facts, Why::BothValues));
     }
-    // Under H the guard is a raw input too: readable = true is incompatible
-    // where tag is false, and nothing derived tells those runs apart.
+    // Under H the guard is a raw input too, but no split is needed: the
+    // designation relaxes readable = true to `readable ⇒ h ∨ ¬h` where tag
+    // is false, so the choice holds on every run and h rejects there.
     expect(
         &format!(
             "input tag();input g();relation h();relation readable();h():-tag(),readable();readable():-h();relation out();out():-g();{V}"
         ),
         &["readable"],
-        // readable's choice under H fails check 2 where tag is false.
-        Expect::LoweringViolation("check 2", "readable"),
+        Expect::Ready(0),
     );
     // H says nothing about a: check 1 fails, so a stays open, in both modes.
     expect(

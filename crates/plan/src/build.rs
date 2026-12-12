@@ -88,7 +88,7 @@ impl Default for Options {
         Self {
             max_nodes: 100_000,
             max_oracle_calls: None,
-            max_split_depth: 16,
+            max_split_depth: 64,
             max_splits: 128,
             max_split_candidates: 256,
             max_support_trials: 64,
