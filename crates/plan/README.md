@@ -289,9 +289,22 @@ the candidates are scored. This split branches on the computed classification
 and can finish its false arm without a designated proof.
 
 **Budgets.** Scheduling uses counted allowances for oracle calls, solves,
-conflicts, worlds and dependencies. The planner passes the invocation deadline
-to its questions and stops the build when it expires. Checker preparation and
-search can still encounter their own elapsed-time limits.
+conflicts, worlds, dependencies and work. Each ordinary question receives
+`question_work` (1G by default) across all its searches. The two root
+classification probes share `classification_probe_work` (100M). Each ranking
+probe receives `ranking_probe_work` (20M), and each question in a trace
+diagnosis receives its own `question_work`. Nested search work is counted
+once in the shared allowance. A question that exhausts its work during
+preparation or solving returns a cutoff. For example, a ranking probe that
+runs out of work leaves its score unknown.
+
+By default, `plan-den` runs a completion plan without a deadline. With
+`--timeout-ms`, the same counted allowances are used. When the deadline is
+reached, a watchdog stops the build and findings so far are retained. A
+caller cancellation is returned as `Cancelled`. Opt-in pruning views
+(`--completion-prune`) still use time slices. Odd-cycle explanations keep a
+100 ms diagnostic allowance. When a work pool is set, both those explanations
+and the split candidate's guard report are funded separately.
 
 **The loop.** On each path the planner:
 
@@ -315,12 +328,14 @@ A path rejects once no run reaching it has an interpretation of H's cone with H.
 Later facts may stay open there. Classification no-meaning and ambiguity block
 export. On a complete path every run the plan accepts (every run, without H) must
 satisfy the whole program's equations with its computed values. A failing run is
-diagnosed on its exact input, with the authored program only. If the
-classification accepts it and the whole program has no model with H, it is
-reported as processing no-meaning. Two such models that differ on a decision are
-processing ambiguity. Otherwise it stays a trace violation, with the mismatching
-facts and any cut-off diagnostic question. A path that cannot
-settle a fact reports the facts, their remaining rules and why proof failed.
+diagnosed on its exact input, with the authored program only. When H is
+declared, classification existence is checked first. If the classification
+equations have no model for either value of H, classification no-meaning is
+reported. If the classification accepts the input and the whole program has no
+model with H, processing no-meaning is reported. Two such models that differ
+on a decision are processing ambiguity. Otherwise it stays a trace violation,
+with the mismatching facts and any cut-off diagnostic question. A path that
+cannot settle a fact reports the facts, their remaining rules and why proof failed.
 
 **Root cycle warnings.** In completion mode, `plan-den` reports
 `plan-input-only-cycle` for a residual cyclic component that reads at least one

@@ -9,20 +9,9 @@ pub(super) fn export(
     args: &Args,
     v: denotate_ir::VerificationId,
 ) -> Result<(u8, Value), String> {
-    let planner = Planner::prepare(
-        &p.corpus,
-        &p.domains,
-        &p.keys,
-        v,
-        &args.limits,
-        q::QueryLimits {
-            max_solves: args.queries.max_solves,
-            max_solver_polls: args.queries.max_solver_polls,
-            max_conflicts: args.queries.max_conflicts,
-            max_propagations: args.queries.max_propagations,
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let (limits, queries) = limits(args);
+    let planner = Planner::prepare(&p.corpus, &p.domains, &p.keys, v, &limits, queries)
+        .map_err(|e| e.to_string())?;
     let (build, events, warnings) = planner
         .build_with_diagnostics(&args.options)
         .map_err(|e| e.to_string())?;
@@ -85,6 +74,22 @@ pub(super) fn export(
     );
     qualify_constants(p, &mut json);
     Ok((code, json))
+}
+/// Counted limits decide the work, the same whatever `--timeout-ms` says; a
+/// deadline only when that flag is passed, and then it only stops the build.
+pub(super) fn limits(args: &Args) -> (Limits, q::QueryLimits) {
+    let (mut l, mut queries, explicit) = args.unscaled.clone();
+    sat_policy::counted(&mut l, &mut queries, &explicit);
+    l.completion_sizes = args.limits.completion_sizes.clone();
+    (
+        l,
+        q::QueryLimits {
+            max_solves: queries.max_solves,
+            max_solver_polls: queries.max_solver_polls,
+            max_conflicts: queries.max_conflicts,
+            max_propagations: queries.max_propagations,
+        },
+    )
 }
 fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
     let atom = |a: &denotate_check::GroundAtom| {

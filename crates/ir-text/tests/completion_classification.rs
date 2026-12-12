@@ -171,13 +171,16 @@ fn no_meaning_on_one_arm_is_reported_on_that_arm() {
         panic!("a reachable arm without meaning blocks export")
     };
     // Trusted, odd's vacuous value is installed and the accepted run's trace
-    // check names odd at x and y; with validation the build stops on odd's
+    // check fails at x and y; on that input the classification has no model,
+    // which is what is reported. With validation the build stops on odd's
     // broken totality promise at the same input.
     let odd = key(&p, "odd", &[]);
     let (x, y) = (ground(&p, "x", &[]), ground(&p, "y", &[]));
     assert!(
-        problems.iter().any(|q| matches!(q, Problem::TraceViolation { facts, observation, .. }
-            if facts.contains(&odd) && observation.present.contains(&x) && observation.present.contains(&y))),
+        problems
+            .iter()
+            .any(|q| matches!(q, Problem::NoMeaning { observation, .. }
+            if observation.present.contains(&x) && observation.present.contains(&y))),
         "{problems:#?}"
     );
     let validated = Options {
@@ -784,8 +787,9 @@ fn a_designation_is_trusted_and_validated_only_on_request() {
     );
     assert_eq!(asked(&events, "plan_total"), 0, "{events:?}");
     assert!(!reused(&events).contains("check 2"), "{events:?}");
-    // Scheduling reported a problem, so no final certification runs.
-    assert_eq!(asked(&events, "plan_classification_gap"), 0, "{events:?}");
+    // Scheduling reported a problem, so no final certification runs; the
+    // trace input's own diagnosis asks classification existence once.
+    assert_eq!(asked(&events, "plan_classification_gap"), 1, "{events:?}");
     // Validated: check 2's first counterexample, enabled false, stops the
     // build.
     let validated = Options {
@@ -1237,7 +1241,7 @@ fn a_cut_off_trace_diagnosis_keeps_the_violation() {
     ));
     let (x, y) = (ground(&p, "x", &[]), ground(&p, "y", &[]));
     let bad = key(&p, "bad", &[]);
-    // A local limit: no world for the processing question.
+    // A local limit: no world for the first diagnostic question.
     let mut local = deferred();
     local.meaning.max_worlds = 0;
     let (local_build, events) = built(&p, &local, Default::default());
@@ -1245,7 +1249,7 @@ fn a_cut_off_trace_diagnosis_keeps_the_violation() {
         panic!("{local_build:#?}")
     };
     assert!(
-        matches!(problems.as_slice(), [Problem::TraceViolation { facts, observation, diagnosis: Some(("processing existence", cause)), .. }]
+        matches!(problems.as_slice(), [Problem::TraceViolation { facts, observation, diagnosis: Some(("classification existence", cause)), .. }]
             if facts.contains(&bad) && observation.present.contains(&x)
                 && observation.present.contains(&y) && cause.resource == "worlds"),
         "{problems:#?}\n{events:?}"
@@ -1308,7 +1312,14 @@ fn a_trace_input_is_labelled_by_the_authored_program() {
         matches!(&d, TraceDiagnosis::Ambiguous(differing) if *differing == [ground(&p, "d", &[])]),
         "{d:?}"
     );
-    assert_eq!(asked, ["plan_processing_gap", "plan_processing_pair"]);
+    assert_eq!(
+        asked,
+        [
+            "plan_classification_gap",
+            "plan_processing_gap",
+            "plan_processing_pair"
+        ]
+    );
     // The same program on an input where d has one value: nothing to report.
     let (_, d, _) = diagnose(
         "input x(); relation h(); h() :- x(); relation d(); d() :- x(), d();
@@ -1316,11 +1327,205 @@ fn a_trace_input_is_labelled_by_the_authored_program() {
         &[],
     );
     assert!(matches!(d, TraceDiagnosis::Unexplained(None)), "{d:?}");
+    // The classification itself has no model where x holds.
+    let (_, d, asked) = diagnose(
+        &format!(
+            "input x(); relation odd(); odd() :- x(), !odd();
+             relation h(); h() :- x(), odd(); {V}"
+        ),
+        &["x"],
+    );
+    assert!(
+        matches!(d, TraceDiagnosis::ClassificationNoMeaning),
+        "{d:?}"
+    );
+    assert_eq!(asked, ["plan_classification_gap"]);
     // No model where x holds: processing no-meaning, without the pair.
     let (_, d, asked) = diagnose(
         &format!("input x(); relation h(); h() :- x(); relation bad(); bad() :- x(), !bad(); {V}"),
         &["x"],
     );
     assert!(matches!(d, TraceDiagnosis::NoMeaning), "{d:?}");
-    assert_eq!(asked, ["plan_processing_gap"]);
+    assert_eq!(asked, ["plan_classification_gap", "plan_processing_gap"]);
+}
+
+#[test]
+fn a_deadline_or_cancellation_only_stops_the_build() {
+    // Twenty-eight designated self-loops keep the planner busy. A deadline
+    // already reached stops the build as a deadline, never with a plan
+    // built from fallbacks; a cancelled caller gets the cancellation.
+    let mut source = String::from("input x(); relation r(); r() :- x();");
+    let mut needs = vec![];
+    for i in 0..28 {
+        source.push_str(&format!(
+            " relation a{i}(); a{i}() :- a{i}(), r(); a{i}() :- a{i}(), !r();"
+        ));
+        needs.push(format!("a{i}()"));
+    }
+    source.push_str(&format!(" relation h(); h() :- {}; {V}", needs.join(", ")));
+    let p = loaded(&source);
+    let options = Options {
+        hypothesis_settles: Some(
+            (0..28)
+                .map(|i| key(&p, &format!("a{i}"), &[]).relation)
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let planner = |limits: &Limits| {
+        Planner::prepare(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            limits,
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let expired = Limits {
+        timeout: std::time::Duration::ZERO,
+        ..Default::default()
+    };
+    match planner(&expired).build(&options).unwrap() {
+        Build::Inconclusive(denotate_check::CheckError::Deadline { .. }) => {}
+        Build::Problems(problems) => assert!(
+            problems.iter().any(
+                |q| matches!(q, Problem::Undecided { cause, .. } if cause.resource == "deadline")
+            ),
+            "{problems:#?}"
+        ),
+        other => panic!("{other:#?}"),
+    }
+    let cancelled = Limits::default();
+    cancelled.cancellation.cancel();
+    assert!(matches!(
+        planner(&cancelled).build(&options),
+        Err(denotate_check::CheckError::Cancelled)
+    ));
+    // Without a deadline the same build plans.
+    let unbounded = Limits {
+        timeout: std::time::Duration::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        planner(&unbounded).build(&options).unwrap(),
+        Build::Ready(_)
+    ));
+}
+
+#[test]
+fn a_deadline_at_a_question_keeps_its_row_through_the_warning_scan() {
+    // The first ordinary proof outlasts the deadline (its progress callback
+    // waits). The stop names that question and path, and the warning scan
+    // after it neither runs on the stopped build nor replaces the rows.
+    let mut source = String::from("input x(); relation r(); r() :- x();");
+    for i in 0..4 {
+        source.push_str(&format!(
+            " relation a{i}(); a{i}() :- a{i}(), r(); a{i}() :- a{i}(), !r();"
+        ));
+    }
+    source.push_str(" verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }");
+    let p = loaded(&source);
+    let waited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stages = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let (w, seen) = (waited.clone(), stages.clone());
+    let limits = Limits {
+        timeout: std::time::Duration::from_millis(100),
+        progress: denotate_check::CheckingProgress::new(move |event| {
+            seen.lock().unwrap().push(event.stage.to_string());
+            if event.stage.starts_with("completion plan forcing")
+                && !w.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }),
+        ..Default::default()
+    };
+    let (build, events, warnings) = Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &limits,
+        Default::default(),
+    )
+    .unwrap()
+    .build_with_diagnostics(&Options::default())
+    .unwrap();
+    assert!(
+        waited.load(std::sync::atomic::Ordering::Relaxed),
+        "{:?}",
+        stages.lock().unwrap()
+    );
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::Undecided { question, cause, .. }]
+            if question.starts_with("plan_forced") && cause.resource == "deadline"),
+        "{problems:#?}\n{events:?}"
+    );
+    assert!(warnings.is_empty());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("root cycle warning scan skipped")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn caller_cancellation_during_the_trace_check_reaches_the_diagnostics_caller() {
+    let p = loaded(
+        "input x(); relation a(); a() :- x();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let mut limits = Limits::default();
+    let caller = limits.cancellation.clone();
+    limits.progress = denotate_check::CheckingProgress::new(move |event| {
+        if event.stage == "completion plan whole program" {
+            caller.cancel();
+        }
+    });
+    let result = Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &limits,
+        Default::default(),
+    )
+    .unwrap()
+    .build_with_diagnostics(&Options::default());
+    assert!(
+        limits.cancellation.check().is_err(),
+        "trace callback was missed"
+    );
+    assert!(
+        matches!(result, Err(denotate_check::CheckError::Cancelled)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn the_root_probe_shares_one_work_allowance() {
+    // The root classification probes draw on one counted work allowance:
+    // with none left they are cut off by work, deterministically, and the
+    // questions go to the paths.
+    let p = loaded(&format!(
+        "{GATED} relation d(); d() :- g(), d(); h() :- d(); {V}"
+    ));
+    let options = Options {
+        classification_probe_work: 1,
+        ..Options::default()
+    };
+    let (_, events) = built(&p, &options, Default::default());
+    assert!(
+        events.iter().any(
+            |e| e.what.starts_with("probe cutoff: classification existence")
+                && e.what.contains("work")
+        ),
+        "{events:?}"
+    );
 }

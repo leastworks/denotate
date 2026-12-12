@@ -88,6 +88,17 @@ pub enum PlanHypothesis {
     /// H's equations are in R and H holds (check 1).
     Holds,
 }
+/// A limit reached while preparing a question (its cone or encoding) ends
+/// that question as a cutoff, like a limit reached while solving. Other
+/// errors, cancellation included, are passed on.
+fn prepared<T>(answer: Result<T>, cut: impl FnOnce(Inconclusive) -> T) -> Result<T> {
+    match answer {
+        Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
+            Ok(cut(inconclusive(e)?))
+        }
+        other => other,
+    }
+}
 impl PlanHypothesis {
     fn holds(self) -> bool {
         self == Self::Holds
@@ -96,7 +107,7 @@ impl PlanHypothesis {
 impl Engine {
     /// A permitted assignment whose computation takes the path's outcomes.
     pub fn plan_reachable(&self, path: &PlanPath) -> Result<Search<Observation>> {
-        self.scoped().plan_reachable_in(path)
+        prepared(self.scoped().plan_reachable_in(path), Search::Inconclusive)
     }
     /// A permitted assignment whose computation takes the path's outcomes
     /// and gives at least one of `proposals` the other value. Each proposed
@@ -107,7 +118,10 @@ impl Engine {
         path: &PlanPath,
         proposals: &[(GroundAtom, bool)],
     ) -> Result<Search<Observation>> {
-        self.scoped().plan_contradiction_in(path, proposals)
+        prepared(
+            self.scoped().plan_contradiction_in(path, proposals),
+            Search::Inconclusive,
+        )
     }
     /// An assignment of W(P) with an interpretation of E(R) in which the
     /// outcomes and literals hold. R is `scope` and the atoms of the outcomes
@@ -119,8 +133,11 @@ impl Engine {
         literals: &[(GroundAtom, bool)],
         hypothesis: PlanHypothesis,
     ) -> Result<Search<Observation>> {
-        self.scoped()
-            .plan_exists_in(path, scope, literals, hypothesis)
+        prepared(
+            self.scoped()
+                .plan_exists_in(path, scope, literals, hypothesis),
+            Search::Inconclusive,
+        )
     }
     /// An assignment of W(P) with no such interpretation, H's truth left
     /// open: `None` proves every assignment of the path has one. `hypothesis`
@@ -138,8 +155,11 @@ impl Engine {
                 "a totality question leaves H's truth open",
             ));
         }
-        self.scoped()
-            .plan_total_in(path, scope, literals, hypothesis, options)
+        prepared(
+            self.scoped()
+                .plan_total_in(path, scope, literals, hypothesis, options),
+            Search::Inconclusive,
+        )
     }
     /// The derived `targets` with one value over every assignment of W(P) and
     /// every interpretation of E(R) with the literals (H as `hypothesis`
@@ -153,8 +173,11 @@ impl Engine {
         hypothesis: PlanHypothesis,
         targets: &[GroundAtom],
     ) -> Result<PathForced> {
-        self.scoped()
-            .plan_forced_in(path, scope, literals, hypothesis, targets)
+        prepared(
+            self.scoped()
+                .plan_forced_in(path, scope, literals, hypothesis, targets),
+            PathForced::Inconclusive,
+        )
     }
 
     /// Like `plan_forced`, in chunks: each difference question covers at most
@@ -186,14 +209,27 @@ impl Engine {
         width: usize,
         patience: Option<usize>,
     ) -> Result<Discovery> {
-        self.scoped().plan_discovery_in(
-            path,
-            scope,
-            literals,
-            hypothesis,
-            targets,
-            width.max(1),
-            patience,
+        prepared(
+            self.scoped().plan_discovery_in(
+                path,
+                scope,
+                literals,
+                hypothesis,
+                targets,
+                width.max(1),
+                patience,
+            ),
+            |cutoff| Discovery {
+                varies: vec![],
+                agreed: vec![],
+                unanswered: targets.to_vec(),
+                empty: false,
+                cutoff: Some(cutoff),
+                rounds: 0,
+                widest: 0,
+                yielded: false,
+                longest_gap: 0,
+            },
         )
     }
     /// An assignment of W(P) whose classification equations E({H}) have an
@@ -202,7 +238,10 @@ impl Engine {
     /// false proves H true there. The outcomes constrain only the assignment,
     /// never the interpretation.
     pub fn plan_hypothesis(&self, path: &PlanPath, value: bool) -> Result<Search<Observation>> {
-        self.scoped().plan_hypothesis_in(path, value)
+        prepared(
+            self.scoped().plan_hypothesis_in(path, value),
+            Search::Inconclusive,
+        )
     }
 
     fn plan_hypothesis_in(&self, path: &PlanPath, value: bool) -> Result<Search<Observation>> {
@@ -233,7 +272,10 @@ impl Engine {
     /// run's values satisfy the whole program's equations. Every derived fact
     /// a computed fact's rules read must itself be computed.
     pub fn plan_violation(&self, path: &PlanPath, accepted: bool) -> Result<Search<Observation>> {
-        self.scoped().plan_violation_in(path, accepted, None)
+        prepared(
+            self.scoped().plan_violation_in(path, accepted, None),
+            Search::Inconclusive,
+        )
     }
     /// `plan_violation` comparing only the equations of `heads`; every value
     /// they read must still be computed in `path.computed`. The other
@@ -244,7 +286,10 @@ impl Engine {
         accepted: bool,
         heads: &[GroundAtom],
     ) -> Result<Search<Observation>> {
-        self.scoped().plan_violation_in(path, accepted, Some(heads))
+        prepared(
+            self.scoped().plan_violation_in(path, accepted, Some(heads)),
+            Search::Inconclusive,
+        )
     }
 
     fn plan_violation_in(
@@ -365,14 +410,17 @@ impl Engine {
     ) -> Result<Search<Observation>> {
         let this = self.scoped();
         let (cone, h) = this.classification_parts("plan classification existence")?;
-        this.plan_gap_in(
-            path,
-            "completion plan classification existence",
-            &cone,
-            false,
-            None,
-            h,
-            options,
+        prepared(
+            this.plan_gap_in(
+                path,
+                "completion plan classification existence",
+                &cone,
+                false,
+                None,
+                h,
+                options,
+            ),
+            Search::Inconclusive,
         )
     }
     /// Classification ambiguity on a path: an assignment of W(P) with two
@@ -386,11 +434,14 @@ impl Engine {
         let this = self.scoped();
         let (cone, _) = this.classification_parts("plan classification ambiguity")?;
         let members = this.classification.as_ref().unwrap().1.clone();
-        this.plan_pair_in(
-            path,
-            "completion plan classification ambiguity",
-            &cone,
-            Some(&members),
+        prepared(
+            this.plan_pair_in(
+                path,
+                "completion plan classification ambiguity",
+                &cone,
+                Some(&members),
+            ),
+            Search::Inconclusive,
         )
     }
     /// Processing existence on a path: an accepted assignment of W(P) (its
@@ -404,7 +455,7 @@ impl Engine {
     ) -> Result<Search<Observation>> {
         let this = self.scoped();
         let cone = this.cone.clone();
-        match this.classification.clone() {
+        let answer = match this.classification.clone() {
             Some((classification, _, h)) => this.plan_gap_in(
                 path,
                 "completion plan processing existence",
@@ -423,7 +474,8 @@ impl Engine {
                 usize::MAX,
                 options,
             ),
-        }
+        };
+        prepared(answer, Search::Inconclusive)
     }
     /// Processing ambiguity on a path: an assignment of W(P) with two
     /// H-models of the whole program (models without H when there is none)
@@ -434,7 +486,10 @@ impl Engine {
     ) -> Result<Search<(Observation, Vec<GroundAtom>)>> {
         let this = self.scoped();
         let cone = this.cone.clone();
-        this.plan_pair_in(path, "completion plan processing ambiguity", &cone, None)
+        prepared(
+            this.plan_pair_in(path, "completion plan processing ambiguity", &cone, None),
+            Search::Inconclusive,
+        )
     }
 
     fn classification_parts(&self, what: &'static str) -> Result<(Arc<Cone>, usize)> {

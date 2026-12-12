@@ -782,7 +782,7 @@ fn partition_from<T>(
                         ranking.used(),
                         ranking_started.elapsed(),
                     );
-                    budget.charge(ranking.used(), "completion child ranking")?;
+                    budget.charge_child(&ranking, "completion child ranking")?;
                     match answer {
                         Ok(choice) => choice,
                         Err(error) => {

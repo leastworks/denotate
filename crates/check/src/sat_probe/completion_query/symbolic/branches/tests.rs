@@ -1155,6 +1155,31 @@ fn exploration_probe_closes_questions_before_ranking_or_forcing() {
 }
 
 #[test]
+fn rolling_up_an_unsplit_probe_preserves_its_shared_work_count() {
+    let (_, e, _) = fixture(false, false, false);
+    let e = e.with_work_pool(usize::MAX);
+    let pool = e.limits.work_pool.as_ref().unwrap();
+    let mut budget = Budget::new(&e.limits);
+    let after_search = std::cell::Cell::new(0);
+    probe::run(
+        &e,
+        &CheckOptions::default(),
+        &mut budget,
+        &e.config,
+        0,
+        0,
+        &|child, opts| {
+            let result = child.symbolic_no_meaning(false, true, opts, 1);
+            after_search.set(pool.used());
+            result
+        },
+    )
+    .unwrap();
+    assert!(budget.used() > 0);
+    assert_eq!(pool.used(), after_search.get());
+}
+
+#[test]
 fn exploration_probe_cutoff_is_charged_and_leaves_the_structural_driver_available() {
     let (c, mut e, _) = fixture(false, false, false);
     e.limits.completion_exploration = true;

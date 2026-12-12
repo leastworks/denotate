@@ -705,10 +705,7 @@ fn simplify(
         only,
         used,
     );
-    budget.charge(
-        discovery_budget.used(),
-        "completion pruning target discovery",
-    )?;
+    budget.charge_child(&discovery_budget, "completion pruning target discovery")?;
     let targets = match targets {
         Ok(targets) => targets,
         Err(error) => {

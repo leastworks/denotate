@@ -114,6 +114,44 @@ impl std::error::Error for CheckError {}
 
 pub(crate) type Result<T> = std::result::Result<T, CheckError>;
 
+/// A work allowance shared by every budget whose limits carry it, clones
+/// included: one question's searches draw on it together, where `max_work`
+/// bounds each search alone. Counted, so the same input and options stop at
+/// the same point on any machine.
+#[derive(Debug, Clone)]
+pub struct WorkPool(Arc<(std::sync::atomic::AtomicUsize, usize)>);
+impl WorkPool {
+    pub fn new(cap: usize) -> Self {
+        Self(Arc::new((std::sync::atomic::AtomicUsize::new(0), cap)))
+    }
+    /// The work drawn so far, rejected draws included.
+    pub fn used(&self) -> usize {
+        self.0.0.load(Ordering::Relaxed)
+    }
+    pub fn cap(&self) -> usize {
+        self.0.1
+    }
+    fn shares(&self, other: &WorkPool) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    /// A rejected draw is still recorded (saturating), so once exhausted the
+    /// pool stays exhausted.
+    fn take(&self, amount: usize, phase: &'static str) -> Result<()> {
+        let before = self
+            .0
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_add(amount))
+            })
+            .unwrap_or_else(|n| n);
+        let after = before.checked_add(amount);
+        if after.is_none_or(|used| used > self.cap()) {
+            return Err(CheckError::limit(phase, "work", self.cap(), after));
+        }
+        Ok(())
+    }
+}
+
 /// One-way, per-run cancellation. Clones refer to the same request; a new run
 /// gets a fresh token. Cancellation does not interrupt a BDD operation mid-call.
 #[derive(Debug, Clone, Default)]
@@ -175,6 +213,9 @@ pub struct Limits {
     pub max_rules: usize,
     pub max_dependencies: usize,
     pub max_work: usize,
+    /// A work allowance shared across searches (see `WorkPool`); `None`
+    /// bounds each search by `max_work` alone.
+    pub work_pool: Option<WorkPool>,
     pub timeout: Duration,
     /// Optional cooperative deadline shared across operations/queries. Operational
     /// only; never part of semantic identity. CLI SAT runs set it after loading.
@@ -239,6 +280,7 @@ impl Default for Limits {
             max_rules: 200_000,
             max_dependencies: 1_000_000,
             max_work: 20_000_000,
+            work_pool: None,
             timeout: Duration::from_secs(10),
             run_deadline: None,
             search_guards: None,
@@ -535,6 +577,28 @@ impl<'a> Budget<'a> {
         self.start.elapsed()
     }
     pub fn charge(&mut self, amount: usize, phase: &'static str) -> Result<()> {
+        self.charge_from(amount, phase, true)
+    }
+    /// Charges a nested search's work to this ledger. Work the child already
+    /// drew from this budget's shared pool is not drawn again.
+    pub fn charge_child(&mut self, child: &Budget<'_>, phase: &'static str) -> Result<()> {
+        self.charge_child_work(child.used(), child.limits, phase)
+    }
+    /// A search spanning multiple budgets reports their aggregate work under
+    /// the same child limits.
+    pub(crate) fn charge_child_work(
+        &mut self,
+        amount: usize,
+        limits: &Limits,
+        phase: &'static str,
+    ) -> Result<()> {
+        let pooled = match (&self.limits.work_pool, &limits.work_pool) {
+            (Some(a), Some(b)) => !a.shares(b),
+            _ => true,
+        };
+        self.charge_from(amount, phase, pooled)
+    }
+    fn charge_from(&mut self, amount: usize, phase: &'static str, pooled: bool) -> Result<()> {
         if amount == 0 || self.charges_until_clock == 0 {
             self.check(phase)?;
             self.charges_until_clock = DEADLINE_POLL_CHARGES - 1;
@@ -565,6 +629,12 @@ impl<'a> Budget<'a> {
             );
             self.limits.progress.failure(&error);
             return Err(error);
+        }
+        if let Some(pool) = self.limits.work_pool.as_ref().filter(|_| pooled) {
+            if let Err(error) = pool.take(amount, phase) {
+                self.limits.progress.failure(&error);
+                return Err(error);
+            }
         }
         if let Some(start) = self.structural_split_start {
             let used = self.work - start;
@@ -789,5 +859,69 @@ mod shared_deadline_tests {
         let rebound = crate::DeterministicLimits::from(&limits).with_operations(&operations);
         assert_eq!(rebound.run_deadline, limits.run_deadline);
         assert!(Budget::new(&Limits::default()).check("BDD").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod work_pool_tests {
+    use super::*;
+
+    #[test]
+    fn searches_on_cloned_limits_draw_on_one_pool() {
+        let limits = Limits {
+            work_pool: Some(WorkPool::new(100)),
+            ..Default::default()
+        };
+        let clone = limits.clone();
+        let mut first = Budget::new(&limits);
+        let mut second = Budget::new(&clone);
+        // Each search alone is within max_work; together they pass the pool.
+        first.charge(60, "first").unwrap();
+        assert!(matches!(
+            second.charge(60, "second"),
+            Err(CheckError::LimitExceeded {
+                resource: "work",
+                ..
+            })
+        ));
+        assert_eq!(limits.work_pool.as_ref().unwrap().used(), 120);
+    }
+
+    #[test]
+    fn a_nested_search_draws_on_the_pool_once() {
+        let limits = Limits {
+            work_pool: Some(WorkPool::new(100)),
+            ..Default::default()
+        };
+        let mut parent = Budget::new(&limits);
+        let mut child = Budget::new(&limits);
+        child.charge(40, "child").unwrap();
+        parent.charge_child(&child, "roll-up").unwrap();
+        let mut sibling = Budget::new(&limits);
+        sibling.charge(40, "sibling").unwrap();
+        parent.charge_child(&sibling, "roll-up").unwrap();
+        // The parent's own ledger counts both; the pool counts each unit once.
+        assert_eq!(parent.used(), 80);
+        assert_eq!(limits.work_pool.as_ref().unwrap().used(), 80);
+        // A child with its own pool is drawn from the parent's on roll-up.
+        let own = Limits {
+            work_pool: Some(WorkPool::new(100)),
+            ..Default::default()
+        };
+        let mut other = Budget::new(&own);
+        other.charge(30, "other").unwrap();
+        assert!(parent.charge_child(&other, "roll-up").is_err());
+    }
+
+    #[test]
+    fn an_exhausted_pool_stays_exhausted() {
+        let pool = WorkPool::new(10);
+        assert!(pool.take(usize::MAX, "huge").is_err());
+        assert!(pool.take(1, "small").is_err());
+        assert_eq!(pool.used(), usize::MAX);
+        let largest = WorkPool::new(usize::MAX);
+        largest.take(usize::MAX, "full").unwrap();
+        assert!(largest.take(1, "overflow").is_err());
+        assert!(largest.take(1, "still full").is_err());
     }
 }

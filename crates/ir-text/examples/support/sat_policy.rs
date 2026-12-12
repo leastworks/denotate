@@ -67,6 +67,20 @@ pub fn apply(l: &mut Limits, q: &mut QueryLimits, explicit: &BTreeSet<String>) {
     });
 }
 
+/// Completion planning: the counted allowances `apply` gives at the default
+/// 120 s, whatever `--timeout-ms` says (explicit caps still win). The timeout
+/// is kept only when passed and otherwise unbounded; no run deadline is set.
+#[allow(dead_code)]
+pub fn counted(l: &mut Limits, q: &mut QueryLimits, explicit: &BTreeSet<String>) {
+    let passed = explicit.contains("--timeout-ms").then_some(l.timeout);
+    let mut flags = explicit.clone();
+    flags.remove("--timeout-ms");
+    l.timeout = Limits::default().timeout;
+    apply(l, q, &flags);
+    l.timeout = passed.unwrap_or(Duration::MAX);
+    l.run_deadline = None;
+}
+
 pub fn checks(c: &mut denotate_check::stable_query::CheckOptions, explicit: &BTreeSet<String>) {
     if !explicit.contains("--sat-max-worlds") {
         c.max_worlds = 100_000;

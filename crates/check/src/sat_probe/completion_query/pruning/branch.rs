@@ -200,7 +200,7 @@ pub(in crate::sat_probe::completion_query) fn trial<T>(
     pool.elapsed += elapsed;
     pool.attempts += report.attempts;
     pool.proved += report.records.len() + report.omitted;
-    outer.charge(budget.used(), "completion branch pruning")?;
+    outer.charge_child(&budget, "completion branch pruning")?;
     result.map(|value| Some((value, report)))
 }
 

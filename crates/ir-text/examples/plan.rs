@@ -20,9 +20,9 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --max-nodes N --max-oracle-calls N --max-available N\n\
   --max-split-depth N --max-splits N --max-split-candidates N --max-support-trials N\n\
   --compact (one-line JSON)\n\
-SAT defaults: shared cooperative 120000 ms after loading; 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
+SAT defaults: shared cooperative 120000 ms after loading (a completion plan has no deadline unless --timeout-ms is passed, and then the deadline only stops the build; its counted allowances do not depend on it); 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --question-work N|none (completion only; default 1000000000) is the checker work one question may use across all its searches; --classification-probe N (solves; 0 skips) and --classification-probe-work N (default 100000000) bound the root classification probes together; --ranking-probe-work N (default 20000000) bounds each ranking probe. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -38,6 +38,9 @@ struct Args {
     /// only).
     sweeps: bool,
     limits: Limits,
+    /// The limits, query limits and flags before the CLI's time-scaled
+    /// policy: a completion plan derives fixed counted allowances from them.
+    unscaled: (Limits, QueryLimits, std::collections::BTreeSet<String>),
     options: Options,
     queries: QueryLimits,
     /// One-line JSON: indentation dominates the size of a deep plan tree.
@@ -55,6 +58,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         searches: false,
         sweeps: false,
         limits: Limits::default(),
+        unscaled: Default::default(),
         options: Options::default(),
         queries: QueryLimits::default(),
         compact: false,
@@ -113,6 +117,25 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 result.options.discovery_width = number(&value)?;
                 result.sweeps = true;
             }
+            "--question-work" => {
+                result.options.question_work = match value.as_str() {
+                    "none" => None,
+                    n => Some(number(n)?),
+                };
+                result.sweeps = true;
+            }
+            "--classification-probe" => {
+                result.options.classification_probe = Some(number(&value)?);
+                result.sweeps = true;
+            }
+            "--classification-probe-work" => {
+                result.options.classification_probe_work = number(&value)?;
+                result.sweeps = true;
+            }
+            "--ranking-probe-work" => {
+                result.options.ranking_probe_work = number(&value)?;
+                result.sweeps = true;
+            }
             "--ranking-probes" => {
                 result.options.ranking_probes = number(&value)?;
                 result.sweeps = true;
@@ -157,6 +180,11 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if result.verification.is_empty() {
         return Err(USAGE.into());
     }
+    result.unscaled = (
+        result.limits.clone(),
+        result.queries.clone(),
+        explicit.clone(),
+    );
     completion_flags::validate(&result.completion, &result.limits, &explicit)?;
     sat_policy::apply(&mut result.limits, &mut result.queries, &explicit);
     sat_policy::checks(&mut result.options.meaning, &explicit);
@@ -181,7 +209,6 @@ fn matches(
 }
 fn export(p: &LoadedProgram, args: &Args) -> Result<(u8, Value), String> {
     let mut args = args.clone();
-    sat_policy::start(&mut args.limits);
     let sink = if args
         .limits
         .completion_sizes
@@ -250,6 +277,9 @@ fn export_inner(p: &LoadedProgram, args: &Args) -> Result<(u8, Value), String> {
         }
         return completion::export(p, &args, v.id);
     }
+    // One deadline across this verification's preparation and queries.
+    let mut args = args.clone();
+    sat_policy::start(&mut args.limits);
     if !args.settles.is_empty() || args.searches || args.sweeps {
         return Err(
             "--hypothesis-settles, --sweep-questions, --discovery-*, --ranking-probes, --validate-lowering and --completion-* search flags apply to completion verifications"
@@ -539,6 +569,54 @@ mod tests {
         )
         .unwrap();
         assert!(a.compact && a.outputs == ["out"]);
+    }
+    #[test]
+    fn a_completion_timeout_only_stops_the_build() {
+        let parsed = |extra: &[&str]| {
+            let mut a: Vec<String> = ["root", "--verification", "checks"]
+                .map(str::to_owned)
+                .into();
+            a.extend(extra.iter().map(|s| s.to_string()));
+            completion::limits(&parse(a).unwrap())
+        };
+        let counted = |(l, q): &(Limits, denotate_check::completion_query::QueryLimits)| {
+            (
+                l.max_work,
+                l.search_guards
+                    .as_ref()
+                    .map(|g| (g.work, g.solves, g.polls)),
+                (
+                    q.max_solves,
+                    q.max_solver_polls,
+                    q.max_conflicts,
+                    q.max_propagations,
+                ),
+            )
+        };
+        let omitted = parsed(&[]);
+        let short = parsed(&["--timeout-ms", "20000"]);
+        let long = parsed(&["--timeout-ms", "600000"]);
+        // No deadline unless asked for, and none started by the CLI.
+        assert_eq!(omitted.0.timeout, std::time::Duration::MAX);
+        assert_eq!(short.0.timeout, std::time::Duration::from_secs(20));
+        assert!(
+            [&omitted, &short, &long]
+                .iter()
+                .all(|l| l.0.run_deadline.is_none())
+        );
+        // The same counted allowances whatever the timeout.
+        assert_eq!(counted(&omitted), counted(&short));
+        assert_eq!(counted(&omitted), counted(&long));
+        // Explicit caps still win.
+        let capped = parsed(&[
+            "--timeout-ms",
+            "600000",
+            "--max-work",
+            "17",
+            "--sat-max-solves",
+            "3",
+        ]);
+        assert_eq!((capped.0.max_work, capped.1.max_solves), (17, 3));
     }
     #[test]
     fn export_contains_dependency_plan_and_source_origins() {

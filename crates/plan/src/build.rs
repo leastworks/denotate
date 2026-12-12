@@ -71,6 +71,15 @@ pub struct Options {
     /// probed with one forcing question each over the heaviest frontier
     /// facts (B1); 0 ranks by rules alone.
     pub ranking_probes: usize,
+    /// Completion plans: checker work one question may use across all its
+    /// searches. Counted, so where a question stops does not depend on the
+    /// machine; `None` leaves each search to `meaning`'s work limit alone.
+    pub question_work: Option<usize>,
+    /// Completion plans: checker work the root classification probes may
+    /// use together.
+    pub classification_probe_work: usize,
+    /// Completion plans: checker work each ranking probe may use.
+    pub ranking_probe_work: usize,
     /// Completion plans: compare every settled fact's equation in the
     /// accepted-trace check, the reference for the reduced check that
     /// compares only facts not computed from their own rules.
@@ -110,6 +119,9 @@ impl Default for Options {
             discovery_width: 256,
             discovery_patience: None,
             ranking_probes: 8,
+            question_work: Some(1_000_000_000),
+            classification_probe_work: 100_000_000,
+            ranking_probe_work: 20_000_000,
             full_trace: false,
         }
     }

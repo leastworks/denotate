@@ -12,6 +12,15 @@ use denotate_check::completion_query::{
 use denotate_check::{Inconclusive, Polarity};
 use denotate_ir::RuleKey;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// The time budget a build's questions see: in effect none, so every share
+/// they take of it is bounded by its counted share instead.
+const UNBOUNDED: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+/// How often the build's watchdog looks for the caller's deadline or
+/// cancellation.
+const WATCH: Duration = Duration::from_millis(20);
 mod export;
 mod run;
 pub use run::{Execution, Outcome, Proof};
@@ -246,6 +255,9 @@ pub struct Event {
 /// counterexample (A9).
 #[derive(Debug, Clone)]
 pub enum TraceDiagnosis {
+    /// The classification itself has no model on the input: classification
+    /// no-meaning, whatever the plan computed.
+    ClassificationNoMeaning,
     /// The classification accepts the input and the whole program has no
     /// model with H there (no model at all without H).
     NoMeaning,
@@ -257,9 +269,11 @@ pub enum TraceDiagnosis {
 }
 /// Diagnose one input with the authored classification and whole-program
 /// equations: its complete assignment is pinned, false inputs included, and
-/// no plan value, outcome or choice enters. Processing existence is asked
-/// first, then processing ambiguity if existence holds. `ask` is told each
-/// question before it is asked.
+/// no plan value, outcome or choice enters. With a hypothesis,
+/// classification existence is asked first; then processing existence, then
+/// processing ambiguity if existence holds. Each question gets the engine's
+/// shared work allowance afresh. `ask` is told each question before it is
+/// asked.
 pub fn trace_diagnosis(
     engine: &q::Engine,
     observation: &denotate_check::Observation,
@@ -274,8 +288,28 @@ pub fn trace_diagnosis(
             .collect(),
         ..Default::default()
     };
+    if engine.planning_has_hypothesis() {
+        ask("plan_classification_gap")?;
+        match engine
+            .with_fresh_work_pool()
+            .plan_classification_gap(&at, options)?
+        {
+            Search::Exists(_) => return Ok(TraceDiagnosis::ClassificationNoMeaning),
+            Search::Inconclusive(c) => {
+                return Ok(TraceDiagnosis::Unexplained(Some((
+                    "classification existence",
+                    c,
+                ))));
+            }
+            Search::None => {}
+            Search::NotAnalysed => unreachable!(),
+        }
+    }
     ask("plan_processing_gap")?;
-    match engine.plan_processing_gap(&at, options)? {
+    match engine
+        .with_fresh_work_pool()
+        .plan_processing_gap(&at, options)?
+    {
         Search::Exists(_) => return Ok(TraceDiagnosis::NoMeaning),
         Search::Inconclusive(c) => {
             return Ok(TraceDiagnosis::Unexplained(Some((
@@ -287,12 +321,16 @@ pub fn trace_diagnosis(
         Search::NotAnalysed => unreachable!(),
     }
     ask("plan_processing_pair")?;
-    Ok(match engine.plan_processing_pair(&at)? {
-        Search::Exists((_, differing)) => TraceDiagnosis::Ambiguous(differing),
-        Search::Inconclusive(c) => TraceDiagnosis::Unexplained(Some(("processing ambiguity", c))),
-        Search::None => TraceDiagnosis::Unexplained(None),
-        Search::NotAnalysed => unreachable!(),
-    })
+    Ok(
+        match engine.with_fresh_work_pool().plan_processing_pair(&at)? {
+            Search::Exists((_, differing)) => TraceDiagnosis::Ambiguous(differing),
+            Search::Inconclusive(c) => {
+                TraceDiagnosis::Unexplained(Some(("processing ambiguity", c)))
+            }
+            Search::None => TraceDiagnosis::Unexplained(None),
+            Search::NotAnalysed => unreachable!(),
+        },
+    )
 }
 /// A program form the planner accepts but may be unable to finish.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,6 +529,10 @@ struct Arm {
     settled: BTreeSet<A>,
 }
 struct Flow<'e> {
+    /// The caller's deadline cancelled the build: a cancellation is then a
+    /// deadline stop, with the caller's time limit.
+    expired: &'e AtomicBool,
+    timeout: Duration,
     engine: &'e q::Engine,
     options: &'e Options,
     work: Work<'e>,
@@ -569,21 +611,86 @@ impl Planner<'_> {
         let build = self.build_inner(options, &mut events, Some(&mut warnings))?;
         Ok((build, events, warnings))
     }
+    /// The caller's time limit only cancels the build: its questions see no
+    /// deadline, so what they do is decided by counted budgets, and a
+    /// watchdog stops the build when the caller's time runs out or the
+    /// caller cancels. Reaching the deadline is reported as a deadline stop.
     fn build_inner(
         &self,
         options: &Options,
         events: &mut Vec<Event>,
         warnings: Option<&mut Vec<Warning>>,
     ) -> Result<Build> {
-        match self.build_program(options, events, warnings) {
+        self.limits.cancellation.check()?;
+        let mut limits = self.limits.clone();
+        let deadline = match (
+            Instant::now().checked_add(self.limits.timeout),
+            self.limits.run_deadline,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let deadline_stop = || {
+            Ok(Build::Inconclusive(CheckError::deadline(
+                "plan construction",
+                self.limits.timeout,
+            )))
+        };
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return deadline_stop();
+        }
+        limits.timeout = UNBOUNDED;
+        limits.run_deadline = None;
+        limits.cancellation = Default::default();
+        let expired = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let (done, finished) = std::sync::mpsc::channel::<()>();
+            let (build, caller) = (&limits.cancellation, &self.limits.cancellation);
+            let expired = &expired;
+            scope.spawn(move || {
+                loop {
+                    if caller.check().is_err() {
+                        build.cancel();
+                        return;
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        expired.store(true, Ordering::Relaxed);
+                        build.cancel();
+                        return;
+                    }
+                    let wait = deadline.map_or(WATCH, |d| {
+                        d.saturating_duration_since(Instant::now()).min(WATCH)
+                    });
+                    match finished.recv_timeout(wait) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => return,
+                    }
+                }
+            });
+            let result = self.build_program(&limits, expired, options, events, warnings);
+            drop(done);
+            result
+        });
+        // Before publication: a caller that cancelled gets no result, even
+        // if the build finished before the watchdog saw it. Past the
+        // deadline only a stop that names its findings is kept.
+        self.limits.cancellation.check()?;
+        let expired =
+            expired.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d);
+        match result {
             Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
                 Ok(Build::Inconclusive(e))
             }
+            Err(CheckError::Cancelled) if expired => deadline_stop(),
+            Ok(Build::Problems(p)) => Ok(Build::Problems(p)),
+            Ok(_) if expired => deadline_stop(),
             other => other,
         }
     }
     fn build_program(
         &self,
+        limits: &Limits,
+        expired: &AtomicBool,
         options: &Options,
         events: &mut Vec<Event>,
         warnings: Option<&mut Vec<Warning>>,
@@ -594,7 +701,7 @@ impl Planner<'_> {
             &self.domains,
             self.keys,
             self.verification,
-            &self.limits,
+            limits,
             self.queries.clone(),
             &[],
         )? {
@@ -629,7 +736,7 @@ impl Planner<'_> {
             q::WorldAnswer::World(_) => {}
         }
         let mut work = Work {
-            limits: &self.limits,
+            limits,
             start: Instant::now(),
             work: 0,
         };
@@ -704,6 +811,8 @@ impl Planner<'_> {
             ..options.completion_search.clone()
         })?;
         let mut flow = Flow {
+            expired,
+            timeout: self.limits.timeout,
             engine: &engine,
             options,
             work,
@@ -737,13 +846,18 @@ impl Planner<'_> {
         let build = self.schedule(&mut flow)?;
         // A diagnostic may use remaining work after the verdict has been
         // determined. Exhausting that allowance preserves the build result.
+        // A stopped build (deadline or caller) skips it, keeping its findings.
         if let Some(warnings) = warnings {
-            if flow.invocation_over() {
-                flow.event("root cycle warning scan skipped at deadline".into());
+            if flow.invocation_over() || limits.cancellation.check().is_err() {
+                flow.event("root cycle warning scan skipped: the build was stopped".into());
             } else {
                 match flow.raw_input_cycles() {
                     Ok(found) => *warnings = found,
-                    Err(e @ (CheckError::LimitExceeded { .. } | CheckError::Deadline { .. })) => {
+                    Err(
+                        e @ (CheckError::LimitExceeded { .. }
+                        | CheckError::Deadline { .. }
+                        | CheckError::Cancelled),
+                    ) => {
                         flow.event(format!("root cycle warning scan incomplete: {e}"));
                     }
                     Err(e) => return Err(e),
@@ -1325,6 +1439,14 @@ impl Flow<'_> {
             self.ask(question, s)
         });
         let (diagnosis, stop) = match answer {
+            Ok(TraceDiagnosis::ClassificationNoMeaning) => {
+                self.event("witness: classification no-meaning on the trace input".into());
+                self.record(Problem::NoMeaning {
+                    path: self.path_facts(s),
+                    observation,
+                });
+                return Ok(());
+            }
             Ok(TraceDiagnosis::NoMeaning) => {
                 self.event("witness: processing no-meaning on the trace input".into());
                 self.record(Problem::ProcessingNoMeaning {
@@ -1349,8 +1471,9 @@ impl Flow<'_> {
                 (Some((question, cause)), stop)
             }
             Err(e) => {
-                let cause = cutoff(&e).ok_or(e.clone())?;
+                let cause = self.cause(&e).ok_or(e.clone())?;
                 let question = match self.last {
+                    "plan_classification_gap" => "classification existence",
                     "plan_processing_pair" => "processing ambiguity",
                     _ => "processing existence",
                 };
@@ -1525,8 +1648,13 @@ impl Flow<'_> {
     /// Scheduling questions use the invocation deadline without a planner
     /// time slice. The checker retains its own counted and elapsed limits.
     fn questions(&self) -> q::Engine {
-        self.engine
-            .planning_probe(usize::MAX, Instant::now() + self.remaining())
+        let e = self
+            .engine
+            .planning_probe(usize::MAX, Instant::now() + self.remaining());
+        match self.options.question_work {
+            Some(work) => e.with_work_pool(work),
+            None => e,
+        }
     }
     /// Time left before the invocation's own deadline.
     fn remaining(&self) -> std::time::Duration {
@@ -1544,6 +1672,12 @@ impl Flow<'_> {
     /// build: the operation and path it stopped are reported with every
     /// finding so far.
     fn stopped(&mut self, error: CheckError) -> Result<Build> {
+        let error = match error {
+            CheckError::Cancelled if self.expired.load(Ordering::Relaxed) => {
+                CheckError::deadline("plan construction", self.timeout)
+            }
+            other => other,
+        };
         let (phase, resource, details) = match error {
             CheckError::Deadline { phase, details } => (phase, "deadline", details),
             CheckError::LimitExceeded {
@@ -1594,9 +1728,11 @@ impl Flow<'_> {
             self.event("probe skipped".into());
             return Ok(());
         }
+        // The probes' searches share one counted work allowance.
         let probe = self
             .engine
-            .planning_probe(solves, Instant::now() + self.remaining());
+            .planning_probe(solves, Instant::now() + self.remaining())
+            .with_work_pool(self.options.classification_probe_work);
         let options = self.check_options();
         self.call("planning_classification_total")?;
         match probe.planning_classification_total(&q::RuntimePath::new(), &options)? {
@@ -1788,7 +1924,7 @@ impl Flow<'_> {
                 }
                 Ok(Search::Inconclusive(c)) => c,
                 Ok(Search::NotAnalysed) => unreachable!(),
-                Err(e) => cutoff(&e).ok_or(e)?,
+                Err(e) => self.cause(&e).ok_or(e)?,
             };
             self.event(format!(
                 "certification incomplete: {question} at {} by {}",
@@ -1858,7 +1994,7 @@ impl Flow<'_> {
             match self.processing(s, &mut diagnosis) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
-                Err(e) => match cutoff(&e) {
+                Err(e) => match self.cause(&e) {
                     Some(cause) => {
                         let question = match self.last {
                             "plan_processing_gap" => "processing existence",
@@ -1902,7 +2038,7 @@ impl Flow<'_> {
                 explained += 1;
                 match self.explain(s, k) {
                     Ok(w) => why = w,
-                    Err(e) => match cutoff(&e) {
+                    Err(e) => match self.cause(&e) {
                         Some(cause) => {
                             diagnosis.get_or_insert(("unforced component", cause));
                             stop = Some(e);
@@ -3670,13 +3806,16 @@ impl Flow<'_> {
                     .collect();
                 let path = self.path(&t)?;
                 self.ask("plan_forced (ranking)", &t)?;
-                match self.questions().plan_forced(
-                    &path,
-                    &[],
-                    &self.literals(&t.assumed),
-                    PlanHypothesis::Omitted,
-                    &targets,
-                )? {
+                match self
+                    .questions()
+                    .with_work_pool(self.options.ranking_probe_work)
+                    .plan_forced(
+                        &path,
+                        &[],
+                        &self.literals(&t.assumed),
+                        PlanHypothesis::Omitted,
+                        &targets,
+                    )? {
                     PathForced::Forced(f) => {
                         let forced: BTreeSet<&GroundAtom> = f.iter().map(|(a, _)| a).collect();
                         let gained: usize = open
@@ -3938,6 +4077,18 @@ fn constants(s: &State, body: &[(A, bool)]) -> BTreeSet<A> {
         .collect()
 }
 /// An invocation limit as a cutoff cause; `None` for any other error.
+impl Flow<'_> {
+    /// A stop that leaves the build's findings standing: a counted limit,
+    /// or the caller's deadline.
+    fn cause(&self, e: &CheckError) -> Option<Inconclusive> {
+        match e {
+            CheckError::Cancelled if self.expired.load(Ordering::Relaxed) => {
+                cutoff(&CheckError::deadline("plan construction", self.timeout))
+            }
+            e => cutoff(e),
+        }
+    }
+}
 fn cutoff(e: &CheckError) -> Option<Inconclusive> {
     match e {
         CheckError::Deadline { phase, details } => Some(Inconclusive {

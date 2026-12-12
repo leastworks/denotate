@@ -3048,6 +3048,29 @@ fn a_probed_two_sided_split_comes_before_a_one_sided_profile() {
 }
 
 #[test]
+fn an_exhausted_ranking_work_pool_still_allows_the_rules_only_split() {
+    let p = loaded(
+        "input x(); relation t(); t() :- x();
+         relation p(); p() :- t(), p(); p() :- t(), !p();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    for ranking_probes in [0, 8] {
+        let options = Options {
+            ranking_probes,
+            ranking_probe_work: 1,
+            sweep_questions: Some(1),
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let Build::Ready(plan) = build else {
+            panic!("{build:?}\n{events:?}")
+        };
+        assert_eq!(plan.splits(), 1);
+        assert_eq!(validate_all(&p, &plan), 2);
+    }
+}
+
+#[test]
 fn one_sided_and_unanswered_probes_keep_the_rules_order() {
     // Without t, g is the only candidate: probed one-sided, it is demoted,
     // not removed, and still taken.

@@ -34,6 +34,8 @@ pub(super) fn explain_always(
     };
     limits.timeout = limits.completion_slice(limits.timeout, 1, Duration::from_millis(100));
     limits.completion_sizes = None;
+    // Advisory: never drawn from a question's shared allowance.
+    limits.work_pool = None;
     // This advisory work has its own work/time allowance. The enclosing run's
     // global deadline and cancellation still apply.
     let mut out = crate::CompletionOddExplanation::default();

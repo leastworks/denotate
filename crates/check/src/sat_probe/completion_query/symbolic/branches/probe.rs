@@ -78,7 +78,7 @@ pub(super) fn run<T>(
         work,
         started.elapsed(),
     );
-    budget.charge(work, phase)?;
+    budget.charge_child_work(work, &probe.limits, phase)?;
     match result? {
         answer @ (Search::None | Search::Exists(_)) => Ok(Some(answer)),
         Search::Inconclusive(_) => Ok(None),

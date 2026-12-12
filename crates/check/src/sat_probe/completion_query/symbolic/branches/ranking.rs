@@ -828,7 +828,7 @@ fn verify(
     }
     let mut trials = Budget::new(&limits);
     let setup = bundle.trial_base(classification, e.classification.is_some(), &mut trials);
-    b.charge(trials.used(), "completion trial parent setup")?;
+    b.charge_child(&trials, "completion trial parent setup")?;
     let bundle = match setup {
         Ok(bundle) => bundle,
         Err(error) => {
@@ -1038,9 +1038,9 @@ fn verify(
             trial.used(),
             trial_started.elapsed(),
         );
-        b.charge(trial.used(), "completion split trials")?;
+        b.charge_child(&trial, "completion split trials")?;
         let ledger_cutoff = trials
-            .charge(trial.used(), "completion split candidate trials")
+            .charge_child(&trial, "completion split candidate trials")
             .err();
         match result {
             Ok(()) if row.child_trials.iter().any(|c| c.cycles_cut > 0) => completed.push(i),
@@ -1103,10 +1103,16 @@ fn verify(
     }
     if let Some(i) = completed.first().copied() {
         let mut limits = e.limits.clone();
+        // The timed guard inventory only populates the report. On a pooled
+        // question its duration must not consume the next search's work.
+        let scheduling_pool = limits.work_pool.take();
         limits.timeout =
             e.limits
                 .completion_slice(b.remaining_time(), 16, Duration::from_millis(50));
         limits.max_work = b.remaining() / e.limits.completion_share(16);
+        if let Some(pool) = &scheduling_pool {
+            limits.max_work = limits.max_work.min(pool.cap().saturating_sub(pool.used()));
+        }
         let started = Instant::now();
         let mut used = 0usize;
         let mut room = 32usize;
@@ -1145,10 +1151,12 @@ fn verify(
                 telemetry[i].derived_guards_complete = false;
             }
         }
-        if let Err(error) = b.charge(used, "completion branch guard telemetry") {
-            e.limits.cancellation.check()?;
-            inconclusive(error)?;
-            telemetry[i].derived_guards_complete = false;
+        if scheduling_pool.is_none() {
+            if let Err(error) = b.charge(used, "completion branch guard telemetry") {
+                e.limits.cancellation.check()?;
+                inconclusive(error)?;
+                telemetry[i].derived_guards_complete = false;
+            }
         }
     }
     Ok(completed.first().map(|i| {

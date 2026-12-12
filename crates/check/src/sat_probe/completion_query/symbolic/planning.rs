@@ -934,6 +934,25 @@ impl Engine {
         });
         e
     }
+    /// This engine with a fresh copy of its shared work allowance, if it
+    /// has one: the next question does not draw on earlier questions' work.
+    pub fn with_fresh_work_pool(&self) -> Engine {
+        match &self.limits.work_pool {
+            Some(pool) => self.with_work_pool(pool.cap()),
+            None => self.clone(),
+        }
+    }
+    /// The verification has a hypothesis, so classification questions apply.
+    pub fn planning_has_hypothesis(&self) -> bool {
+        self.classification.is_some()
+    }
+    /// This engine with a work allowance shared by all its searches (a
+    /// `WorkPool`): one planner question, or one probe of many searches.
+    pub fn with_work_pool(&self, work: usize) -> Engine {
+        let mut e = self.clone();
+        e.limits.work_pool = Some(crate::WorkPool::new(work));
+        e
+    }
     /// This engine's per-question solve allowance.
     pub fn planning_solves(&self) -> usize {
         self.config.max_solves

@@ -806,7 +806,7 @@ impl Bundle {
                     ..Default::default()
                 });
             }
-            b.charge(local.used(), "completion forcing work")?;
+            b.charge_child(&local, "completion forcing work")?;
         }
         Ok(())
     }
