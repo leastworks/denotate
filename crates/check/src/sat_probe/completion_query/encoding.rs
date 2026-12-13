@@ -278,13 +278,20 @@ pub(super) fn encode_shared(
                 }
             }
         }
-        let mut heads: BTreeSet<_> = c.rules.iter().map(|r| r.head).collect();
-        heads.extend(
-            c.fixed
-                .iter()
-                .enumerate()
-                .filter_map(|(i, v)| v.is_some().then_some(i)),
-        );
+        // Rule heads and fixed atoms, ascending and once each: a mask, not a
+        // set, since fixed atoms span the whole program in every encoding.
+        let mut head = vec![false; vars.len().max(c.fixed.len())];
+        for r in c.rules.iter() {
+            head[r.head] = true;
+        }
+        for (i, v) in c.fixed.iter().enumerate() {
+            head[i] |= v.is_some();
+        }
+        let heads: Vec<usize> = head
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.then_some(i))
+            .collect();
         let read = vars
             .iter()
             .enumerate()
@@ -293,10 +300,7 @@ pub(super) fn encode_shared(
         b.charge(vars.len() + c.rules.len(), "completion validation index")?;
         Ok(Encoding {
             vars,
-            validation: Some(Validation {
-                read,
-                heads: heads.into_iter().collect(),
-            }),
+            validation: Some(Validation { read, heads }),
         })
     })();
     if let Some((_, stats)) = &mut cnf.measurement {

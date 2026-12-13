@@ -129,6 +129,133 @@ fn size(a: &Interpretations) -> usize {
 }
 
 #[test]
+fn a_plan_question_has_the_same_work_boundary_on_a_fresh_engine_and_a_clone() {
+    let mut c = Corpus::new();
+    let x = rel(&mut c, "x", true);
+    let a = rel(&mut c, "a", false);
+    rule(&mut c, a, &[(x, false)]);
+    for i in 0..100 {
+        let unrelated = rel(&mut c, &format!("z{i}"), false);
+        rule(&mut c, unrelated, &[(x, false)]);
+    }
+    let v = verification(&mut c, None, &[]);
+    let keys = keys(&c);
+    let fresh = || match Engine::prepare_for_planning(
+        &c,
+        &Domains::new(),
+        &keys,
+        v,
+        &Limits::default(),
+        QueryLimits::default(),
+        &[],
+    )
+    .unwrap()
+    {
+        Preparation::Ready(engine) => engine,
+        _ => panic!("planning engine preparation was inconclusive"),
+    };
+    let ask = |engine: &Engine| {
+        engine
+            .plan_exists(
+                &PlanPath::default(),
+                &[atom(a)],
+                &[],
+                PlanHypothesis::Omitted,
+            )
+            .unwrap()
+    };
+
+    let engine = fresh();
+    assert!(ask(&engine).exists());
+    let measured = engine.with_work_pool(usize::MAX);
+    assert!(ask(&measured).exists());
+    let work = measured.limits.work_pool.as_ref().unwrap().used();
+    let first = fresh().with_work_pool(work);
+    let answer = ask(&first);
+    assert!(answer.exists(), "{answer:?}");
+    assert!(ask(&engine.with_work_pool(work)).exists());
+
+    let cold = ask(&fresh().with_work_pool(work - 1));
+    let warm = ask(&engine.with_work_pool(work - 1));
+    match (cold, warm) {
+        (Search::Inconclusive(cold), Search::Inconclusive(warm)) => {
+            assert_eq!(cold.resource, "work");
+            assert_eq!(cold, warm);
+        }
+        answers => panic!("expected a work cutoff on both engines: {answers:?}"),
+    }
+}
+
+#[test]
+fn a_progress_callback_may_ask_while_the_producer_index_is_built() {
+    // The first question's index build runs out of work; its failure
+    // callback asks a question on another clone, which must not wait for
+    // the first. Then the fresh clone answers as if nothing had failed.
+    let mut c = Corpus::new();
+    let x = rel(&mut c, "x", true);
+    let a = rel(&mut c, "a", false);
+    rule(&mut c, a, &[(x, false)]);
+    for i in 0..100 {
+        let unrelated = rel(&mut c, &format!("z{i}"), false);
+        rule(&mut c, unrelated, &[(x, false)]);
+    }
+    let v = verification(&mut c, None, &[]);
+    let Preparation::Ready(engine) = Engine::prepare_for_planning(
+        &c,
+        &Domains::new(),
+        &keys(&c),
+        v,
+        &Limits::default(),
+        QueryLimits::default(),
+        &[],
+    )
+    .unwrap() else {
+        panic!("planning engine preparation was inconclusive")
+    };
+    let ask = move |engine: &Engine| {
+        engine
+            .plan_exists(
+                &PlanPath::default(),
+                &[atom(a)],
+                &[],
+                PlanHypothesis::Omitted,
+            )
+            .unwrap()
+    };
+    let (send, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner = Arc::new(std::sync::Mutex::new(None::<bool>));
+        let mut starved = engine.clone();
+        let (other, flag, answer) = (engine.clone(), asked.clone(), inner.clone());
+        starved.limits.max_work = 5;
+        starved.limits.progress = crate::CheckingProgress::new(move |event| {
+            if matches!(
+                event.failure,
+                Some(CheckError::LimitExceeded {
+                    phase: "dependency cones",
+                    resource: "work",
+                    ..
+                })
+            ) && !flag.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                *answer.lock().unwrap() = Some(ask(&other).exists());
+            }
+        });
+        let first = ask(&starved);
+        let _ = send.send((first, *inner.lock().unwrap(), ask(&engine).exists()));
+    });
+    let (first, inner, after) = done
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the callback's question waited for the first question");
+    assert!(
+        matches!(first, Search::Inconclusive(c) if c.resource == "work"),
+        "{first:?}"
+    );
+    assert_eq!((inner, after), (Some(true), true));
+}
+
+#[test]
 fn self_support_is_a_completion_model_and_hypothesis_can_select_it() {
     let mut c = Corpus::new();
     let p = rel(&mut c, "p", false);

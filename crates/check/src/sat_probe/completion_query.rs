@@ -259,6 +259,11 @@ pub struct Engine {
     /// sizes are measured (it reads only the declared input groups and the
     /// assumptions, both fixed at preparation).
     group_index: Arc<std::sync::Mutex<Option<Arc<symbolic::GroupIndexOutcome>>>>,
+    /// The program's rules by head, built by the first plan question that
+    /// needs a dependency cone and shared by every engine clone; it reads
+    /// only the program, so it is kept with the program it was built from.
+    producers:
+        Arc<std::sync::Mutex<Option<(Arc<GroundProgram>, Arc<crate::contracts::ProducerIndex>)>>>,
     exploration_work: Option<Arc<std::sync::atomic::AtomicUsize>>,
     program: Arc<GroundProgram>,
     original: Arc<crate::ground::OriginalDependencies>,
@@ -424,6 +429,7 @@ impl Engine {
             branch_phase: None,
             ledger: None,
             group_index: Default::default(),
+            producers: Default::default(),
             exploration_work: None,
             program: Arc::new(program),
             original,

@@ -907,6 +907,36 @@ impl Engine {
             Search::NotAnalysed => unreachable!(),
         })
     }
+    /// The program's producer index, shared by the engine's clones.
+    /// Building it is program preparation with its own work
+    /// allowance (`max_work`, no question pool), so a question's work and
+    /// where it stops do not depend on whether an earlier question built it.
+    /// No lock is held while building. Concurrent or reentrant callers can
+    /// build in parallel; the first completed index published is reused.
+    fn producer_index(&self) -> Result<Arc<crate::contracts::ProducerIndex>> {
+        type Slot = Option<(Arc<GroundProgram>, Arc<crate::contracts::ProducerIndex>)>;
+        let cached = |slot: &Slot| {
+            slot.as_ref()
+                .filter(|(program, _)| Arc::ptr_eq(program, &self.program))
+                .map(|(_, index)| index.clone())
+        };
+        let lock = || self.producers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = cached(&lock()) {
+            return Ok(index);
+        }
+        let mut limits = self.limits.clone();
+        limits.work_pool = None;
+        let index = Arc::new(crate::contracts::ProducerIndex::new(
+            &self.program,
+            &mut Budget::new(&limits),
+        )?);
+        let mut slot = lock();
+        if let Some(built) = cached(&slot) {
+            return Ok(built);
+        }
+        *slot = Some((self.program.clone(), index.clone()));
+        Ok(index)
+    }
     /// The cone of the scope, the outcomes and the literals (and H unless
     /// omitted), and the
     /// literals that must hold in an interpretation: outcomes first. An atom
@@ -954,9 +984,9 @@ impl Engine {
                 roots.push(h.clone());
             }
         }
-        let members = self
-            .program
-            .dependency_cone_with_budget(roots, &mut budget)?
+        let index = self.producer_index()?;
+        let members = crate::contracts::ConeIndex::shared(&self.program, &index)
+            .build(roots, &mut budget)?
             .facts;
         budget.charge(
             self.cone.atoms.len() + self.cone.rules.len(),

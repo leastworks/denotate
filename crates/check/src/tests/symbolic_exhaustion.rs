@@ -258,3 +258,36 @@ fn forced_unknowns_and_all_remaining_exact_facts_agree_with_independent_models()
     }
     assert!(unlimited.is_complete());
 }
+
+#[test]
+fn a_shared_producer_index_gives_the_same_cones() {
+    // Plan questions build their cones from one index per program; each
+    // root's cone must equal the cone from an index built for it alone.
+    let (mut c, wide, ..) = wide();
+    let cyclic = relation(&mut c, "cyclic", false);
+    let other = relation(&mut c, "other", false);
+    rule(&mut c, cyclic, &[(other, true), (wide, false)]);
+    rule(&mut c, other, &[(cyclic, true)]);
+    let limits = Limits::default();
+    let p = GroundProgram::prepare(&c, &Domains::new(), &limits).unwrap();
+    let mut budget = Budget::new(&limits);
+    let index = crate::contracts::ProducerIndex::new(&p, &mut budget).unwrap();
+    let shared = ConeIndex::shared(&p, &index);
+    for root in p.atoms() {
+        let own = ConeIndex::new(&p, &mut budget)
+            .unwrap()
+            .build([root.clone()], &mut budget)
+            .unwrap();
+        let from_shared = shared.build([root.clone()], &mut budget).unwrap();
+        assert_eq!(
+            (&own.facts, &own.rules, &own.components, &own.blocked_by),
+            (
+                &from_shared.facts,
+                &from_shared.rules,
+                &from_shared.components,
+                &from_shared.blocked_by
+            ),
+            "{root:?}"
+        );
+    }
+}

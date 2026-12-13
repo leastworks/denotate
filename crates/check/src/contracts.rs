@@ -20,9 +20,30 @@ pub struct DependencyCone {
     pub blocked_by: BTreeSet<ComponentId>,
 }
 
+/// The rules producing each head, by rule id, in program order. Owned, so
+/// one index can serve the cones of many questions on the same program.
+#[derive(Debug)]
+pub(crate) struct ProducerIndex(BTreeMap<GroundAtom, Vec<GroundRuleId>>);
+impl ProducerIndex {
+    pub(crate) fn new(program: &GroundProgram, budget: &mut Budget<'_>) -> Result<Self> {
+        let mut producers = BTreeMap::<_, Vec<_>>::new();
+        for rule in program.rules() {
+            budget.tick("dependency cones")?;
+            producers
+                .entry(rule.head.atom.clone())
+                .or_default()
+                .push(rule.id);
+        }
+        Ok(Self(producers))
+    }
+}
+enum Producers<'p> {
+    Own(BTreeMap<&'p GroundAtom, Vec<&'p GroundRule>>),
+    Shared(&'p ProducerIndex),
+}
 pub(crate) struct ConeIndex<'p> {
     program: &'p GroundProgram,
-    producers: BTreeMap<&'p GroundAtom, Vec<&'p GroundRule>>,
+    producers: Producers<'p>,
 }
 impl<'p> ConeIndex<'p> {
     pub(crate) fn new(program: &'p GroundProgram, budget: &mut Budget<'_>) -> Result<Self> {
@@ -31,7 +52,40 @@ impl<'p> ConeIndex<'p> {
             budget.tick("dependency cones")?;
             producers.entry(&rule.head.atom).or_default().push(rule);
         }
-        Ok(Self { program, producers })
+        Ok(Self {
+            program,
+            producers: Producers::Own(producers),
+        })
+    }
+    /// Cones over a prebuilt index of the same program.
+    pub(crate) fn shared(program: &'p GroundProgram, index: &'p ProducerIndex) -> Self {
+        Self {
+            program,
+            producers: Producers::Shared(index),
+        }
+    }
+    /// Each producer of `fact` in turn, without collecting them first, so
+    /// the budget is checked per rule.
+    fn each_producer(
+        &self,
+        fact: &GroundAtom,
+        mut visit: impl FnMut(&'p GroundRule) -> Result<()>,
+    ) -> Result<()> {
+        match &self.producers {
+            Producers::Own(map) => {
+                for rule in map.get(fact).into_iter().flatten() {
+                    visit(rule)?;
+                }
+            }
+            Producers::Shared(index) => {
+                for id in index.0.get(fact).into_iter().flatten() {
+                    visit(self.program.rule(*id).ok_or(CheckError::InvalidRequest(
+                        "a producer index from another program",
+                    ))?)?;
+                }
+            }
+        }
+        Ok(())
     }
     pub(crate) fn build(
         &self,
@@ -64,29 +118,28 @@ impl<'p> ConeIndex<'p> {
                     cone.blocked_by.insert(*root);
                 }
             }
-            if let Some(rules) = self.producers.get(&fact) {
-                for rule in rules {
+            self.each_producer(&fact, |rule| {
+                budget.tick("dependency cones")?;
+                cone.rules.insert(rule.id);
+                for literal in rule.dependency_literals() {
                     budget.tick("dependency cones")?;
-                    cone.rules.insert(rule.id);
-                    for literal in rule.dependency_literals() {
-                        budget.tick("dependency cones")?;
-                        pending.push(literal.term.atom.clone());
-                    }
-                    // Joint replacement removes executable forwarding edges.
-                    // Keep their already-certified positive sources in replay
-                    // scopes so findings can still show authored derivations.
-                    for replacement in &rule.replacements {
-                        budget.tick("joint evidence dependencies")?;
-                        if let Some(literal) =
-                            self.program.joint_premise(rule.id, replacement.occurrence)
-                        {
-                            if literal.polarity == Polarity::Positive {
-                                pending.push(literal.term.atom.clone());
-                            }
+                    pending.push(literal.term.atom.clone());
+                }
+                // Joint replacement removes executable forwarding edges.
+                // Keep their already-certified positive sources in replay
+                // scopes so findings can still show authored derivations.
+                for replacement in &rule.replacements {
+                    budget.tick("joint evidence dependencies")?;
+                    if let Some(literal) =
+                        self.program.joint_premise(rule.id, replacement.occurrence)
+                    {
+                        if literal.polarity == Polarity::Positive {
+                            pending.push(literal.term.atom.clone());
                         }
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(cone)
     }
