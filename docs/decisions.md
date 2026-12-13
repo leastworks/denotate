@@ -41,11 +41,11 @@ bug, especially when rejecting observations is allowed.
 
 After an unsatisfiable H query, check the same classification cone without
 H. One independently validated interpretation suffices; its uniqueness is irrelevant.
-If none exists, report classification no-meaning. Exhaustion is inconclusive.
+If none exists, report classification no-meaning for that observation. The later
+[diagnostic policy](#classification-no-meaning-is-a-diagnostic) makes a confirmed
+case a warning and an unsettled no-meaning search an information note.
 `no_rejections` forbids only the combination of existence without H and nonexistence
-with H; classification no-meaning independently fails the verification. Both facts
-are retained in rejection evidence. An all-rejected label excludes no-meaning and
-unknown observations.
+with H. Both facts are retained in rejection evidence.
 
 ## Completion determinacy can select decision relations
 

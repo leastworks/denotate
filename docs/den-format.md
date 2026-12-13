@@ -420,9 +420,10 @@ ambiguity. With H, classification uses only H's live upstream **ground**
 dependency cone C, requiring H true. Decisions outside C do not enlarge it.
 One decision interpretation accepts the observation; several are classification
 ambiguity. If there is none, a second query checks C **without H**: an interpretation
-there establishes rejection; no interpretation is classification no-meaning, a
-specification failure. For example, `h() :- !h();` cannot be dismissed as rejection.
-If either required query exhausts, its unanswered question stays inconclusive.
+there establishes rejection. If no interpretation exists even with H unconstrained,
+the checker reports a classification no-meaning warning for that observation.
+For example, `h() :- !h();` has no consistent truth value. A confirmed warning or
+an inconclusive classification no-meaning search leaves the verification status unchanged.
 
 Processing then retains C's equations and H, pins only the established decision
 values in C, and checks whole-program existence and decision determinacy. Unselected
@@ -464,8 +465,8 @@ processing no meaning. The SAT completion path supports
 Other coverage work and notices remain explicitly unanalysed. `no_rejections(H)`
 fails exactly when some permitted observation has an interpretation of C without H,
 but none with H. Its evidence includes both the validated interpretation without H
-and confirmation that the query with H is unsatisfiable. Classification no-meaning
-and ambiguity fail verification separately; neither is rejection.
+and confirmation that the query with H is unsatisfiable. Classification ambiguity
+fails verification. Classification no-meaning is reported separately as a warning.
 
 Completion SAT may stop enumerating counterexamples once an obligation has several
 confirmed failures. The obligation remains failed; the reported count is explicitly
@@ -473,8 +474,8 @@ confirmed failures. The obligation remains failed; the reported count is explici
 solver cutoff. `check-den --empty-examples N|all` controls this completion triage
 bound as well as retained examples; `all` continues under the usual query limits.
 
-Only when every permitted observation rejects, with no classification no-meaning,
-ambiguity or unknown observation, does the result say `all-rejected`:
+With certified assumptions, the result says `all-rejected` when at least one
+observation rejects and the searches establish that none are accepted or ambiguous:
 processing is not applicable and processing obligations are vacuous. This is allowed
 unless `no_rejections` is selected; it is never an unqualified program proof.
 Inconsistent W remains a context error. Exit precedence is 2 for required incomplete
