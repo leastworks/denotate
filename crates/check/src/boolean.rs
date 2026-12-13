@@ -278,11 +278,13 @@ impl ConditionContext {
             let mut factor = context.true_condition();
             for atom in &group.atoms {
                 let value = context.input_with_budget(atom, budget)?;
-                let conflict = context.apply(&seen, &value, op_function::and, budget)?;
-                factor = context.apply(&factor, &conflict, op_function::and_not, budget)?;
+                if group.kind.has_uniqueness() {
+                    let conflict = context.apply(&seen, &value, op_function::and, budget)?;
+                    factor = context.apply(&factor, &conflict, op_function::and_not, budget)?;
+                }
                 seen = context.apply(&seen, &value, op_function::or, budget)?;
             }
-            if group.kind == denotate_ir::Cardinality::ExactlyOne {
+            if group.kind.has_coverage() {
                 factor = context.apply(&factor, &seen, op_function::and, budget)?;
             }
             context.permitted =

@@ -521,6 +521,7 @@ fn scope(
                         .map(|n| -> Result<_> {
                             let kind = match text(source, field(source, n, "kind")?) {
                                 "exactly_one" => denotate_ir::Cardinality::ExactlyOne,
+                                "at_least_one" => denotate_ir::Cardinality::AtLeastOne,
                                 _ => denotate_ir::Cardinality::AtMostOne,
                             };
                             let columns = n

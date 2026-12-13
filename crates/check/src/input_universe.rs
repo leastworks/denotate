@@ -56,7 +56,8 @@ impl GroundProgram {
             result.extend(
                 groups
                     .into_values()
-                    .filter(|g| declaration.kind == Cardinality::ExactlyOne || g.len() > 1)
+                    // A singleton matters only when it must be covered.
+                    .filter(|g| declaration.kind.has_coverage() || g.len() > 1)
                     .map(|atoms| UniverseGroup {
                         relation: *relation,
                         kind: declaration.kind,
@@ -67,16 +68,14 @@ impl GroundProgram {
         self.universe_groups = result;
         Ok(())
     }
-    /// Input-only selected AMO groups can conflict with declared exactly-one
-    /// groups. Compute this after choosing the input order; retain only the truth
+    /// Input-only selected AMO groups can conflict with declared covering
+    /// (exactly-one or at-least-one) groups. Compute this after choosing the
+    /// input order; retain only the truth
     /// of consistency, so a later fresh variable map cannot misbind a condition.
     pub(crate) fn check_input_consistency(&mut self, budget: &mut Budget<'_>) -> Result<()> {
         self.input_constraints_inconsistent = false;
         if !self.input_groups.is_empty()
-            && self
-                .universe_groups
-                .iter()
-                .any(|g| g.kind == Cardinality::ExactlyOne)
+            && self.universe_groups.iter().any(|g| g.kind.has_coverage())
         {
             self.input_constraints_inconsistent = ConditionContext::build(self, budget)?
                 .permitted_worlds()
@@ -90,7 +89,7 @@ impl GroundProgram {
     pub fn input_universe_is_empty(&self) -> bool {
         self.universe_groups
             .iter()
-            .any(|g| g.kind == Cardinality::ExactlyOne && g.atoms.is_empty())
+            .any(|g| g.kind.has_coverage() && g.atoms.is_empty())
     }
     /// Closed structural support, represented by the declared group indices it touches.
     /// Includes blocked components; selected assumptions never prune these dependencies.

@@ -153,9 +153,9 @@ input result(output: Output, value: Value) within result_candidate
 ```
 
 There is at most one cardinality clause per input. It follows optional `within`
-and precedes optional `loc(...)`. Only `at_most_one` and `exactly_one` are allowed;
-columns name distinct parameters of this input. A single column may omit the
-parentheses. `group_by: ()` describes one group containing all eligible tuples
+and precedes optional `loc(...)`. `at_most_one`, `at_least_one` and `exactly_one`
+are allowed. Columns name distinct parameters of this input. A single column
+may omit the parentheses. `group_by: ()` describes one group containing all eligible tuples
 when at least one tuple is eligible, and no groups otherwise.
 
 These declarations define the legal input universe **U** in every verification,
@@ -166,9 +166,9 @@ Its construction depends on the resolved domains and fixed `within` facts, never
 on selected assumptions or admission proofs.
 
 An input declaration's groups are the projection of its eligible tuples onto the
-grouping columns. Exactly-one requires one tuple in each candidate-bearing group;
-it imposes no requirement on a grouping tuple with no candidates. Eligibility uses
-the program's resolved domains and fixed `within` facts. With no eligible tuples
+grouping columns. At-least-one permits any nonempty subset of a group. Exactly-one
+requires exactly one tuple in that group. Eligibility uses the program's resolved
+domains and fixed `within` facts. With no eligible tuples
 there are no groups, even for `group_by: ()`; the empty input assignment is legal.
 An empty non-grouping domain has the same effect for an input without `within`.
 Group construction remains bounded preparation work; exhaustion is inconclusive.

@@ -246,7 +246,7 @@ impl Cardinality {
     }
 }
 
-/// One partition of an input's tuples; only AtMostOne and ExactlyOne are valid.
+/// One partition of eligible input tuples, with coverage, uniqueness, or both.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InputCardinality {
     pub kind: Cardinality,
@@ -1140,9 +1140,9 @@ impl Corpus {
         if r.role != RelationRole::Input {
             return Err(invalid("cardinality belongs on an input"));
         }
-        if !matches!(kind, Cardinality::AtMostOne | Cardinality::ExactlyOne) {
+        if kind == Cardinality::Empty {
             return Err(invalid(
-                "input cardinality must be at_most_one or exactly_one",
+                "input cardinality must be at_most_one, at_least_one or exactly_one",
             ));
         }
         if r.input_cardinality.is_some() {

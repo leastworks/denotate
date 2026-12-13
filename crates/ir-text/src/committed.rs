@@ -1,6 +1,6 @@
 //! Bounded streaming export of one verification's committed ground program.
 //! No discovery or filesystem access: callers own atomic publication and metadata.
-use crate::{NameKind, print::relation_names, spelling};
+use crate::{NameKind, cardinality_keyword, print::relation_names, spelling};
 use denotate_check::{
     Cancellation, GroundAtom, GroundProgram, GroundRule, Polarity, SettledExpression,
 };
@@ -234,12 +234,7 @@ fn contract(
         None
     }
     .unwrap_or(&names.all[&relation.into()]);
-    let kind = match requirement.kind() {
-        Cardinality::Empty => "empty",
-        Cardinality::AtMostOne => "at_most_one",
-        Cardinality::AtLeastOne => "at_least_one",
-        Cardinality::ExactlyOne => "exactly_one",
-    };
+    let kind = cardinality_keyword(requirement.kind());
     write!(out, "{kind}({name}")?;
     if requirement.kind() != Cardinality::Empty {
         write!(out, ", group_by: (")?;
@@ -505,15 +500,7 @@ pub fn write_committed(
             write!(out, " within {provider}")?;
         }
         if let Some(card) = &r.input_cardinality {
-            write!(
-                out,
-                " {}(group_by: (",
-                if card.kind == denotate_ir::Cardinality::ExactlyOne {
-                    "exactly_one"
-                } else {
-                    "at_most_one"
-                }
-            )?;
+            write!(out, " {}(group_by: (", cardinality_keyword(card.kind))?;
             for (index, column) in card.group_by.iter().enumerate() {
                 if index > 0 {
                     write!(out, ", ")?;

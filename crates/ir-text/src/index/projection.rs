@@ -732,7 +732,10 @@ impl Projection {
                     || (after
                         .first()
                         .is_some_and(|first| first.span.start != t.span.start)
-                        && matches!(t.text.as_str(), "at_most_one" | "exactly_one"))
+                        && matches!(
+                            t.text.as_str(),
+                            "at_most_one" | "at_least_one" | "exactly_one"
+                        ))
             };
             if !after.iter().any(|t| t.span.end <= byte && boundary(t)) {
                 let name: Vec<_> = after.iter().take_while(|t| !boundary(t)).collect();

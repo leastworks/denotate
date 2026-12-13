@@ -254,7 +254,7 @@ pub fn summary(results: &ScopedResults) -> Value {
         "incomplete":results.incomplete.iter().map(|(k,r)|crate::with_limit_details(json!({"region":k.0.iter().map(atom_data).collect::<Vec<_>>(),"phase":r.phase,"resource":r.resource}), r.details)).collect::<Vec<_>>()
     });
     if !results.input_universe.is_empty() {
-        summary["inputUniverse"] = json!({"state": if results.empty_input_universe { "empty" } else { "nonempty" }, "declarations": results.input_universe.iter().map(|(r,c)| json!({"relation":relation(r), "kind":if c.kind == Cardinality::ExactlyOne { "exactly-one" } else { "at-most-one" }, "groupBy":c.group_by,"empty":results.empty_input_declarations.contains(r)})).collect::<Vec<_>>()});
+        summary["inputUniverse"] = json!({"state": if results.empty_input_universe { "empty" } else { "nonempty" }, "declarations": results.input_universe.iter().map(|(r,c)| json!({"relation":relation(r), "kind":match c.kind { Cardinality::ExactlyOne => "exactly-one", Cardinality::AtLeastOne => "at-least-one", _ => "at-most-one" }, "groupBy":c.group_by,"empty":results.empty_input_declarations.contains(r)})).collect::<Vec<_>>()});
     }
     if !results.unknown_atoms.is_empty() {
         summary["unknownAtoms"] = json!(results.unknown_atoms.iter().map(|(a,u)| json!({

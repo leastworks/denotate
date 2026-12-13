@@ -541,15 +541,19 @@ impl GroundProgram {
             for atom in &group.atoms {
                 budget.tick("input observation")?;
                 if present.contains(atom) {
-                    if found {
+                    if found && group.kind.has_uniqueness() {
                         return Err(CheckError::InvalidObservation(atom.clone()));
                     }
                     found = true;
                 }
             }
-            if !found && group.kind == denotate_ir::Cardinality::ExactlyOne {
+            if !found && group.kind.has_coverage() {
                 return Err(CheckError::InvalidInputGroup(
-                    "observation omits an exactly-one input group",
+                    if group.kind.has_uniqueness() {
+                        "observation omits an exactly-one input group"
+                    } else {
+                        "observation omits an at-least-one input group"
+                    },
                 ));
             }
         }

@@ -408,6 +408,10 @@
         "required": true,
         "types": [
           {
+            "type": "at_least_one",
+            "named": false
+          },
+          {
             "type": "at_most_one",
             "named": false
           },

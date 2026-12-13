@@ -670,7 +670,7 @@ the bounded writer and its independent failure reporting.
 
 ### Declared input universe
 
-`Corpus::constrain_input` attaches one `InputCardinality` (at-most-one or exactly-one)
+`Corpus::constrain_input` attaches one `InputCardinality` (at-most-one, at-least-one or exactly-one)
 to an input. Preparation groups eligible tuples by their declared columns, after
 applying resolved domains and fixed `within` facts. It creates no group without
 candidates, including for `group_by: ()`. The current disjoint input declarations

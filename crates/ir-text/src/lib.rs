@@ -16,7 +16,7 @@ pub use load::{DocumentInfo, LoadedProgram, load, load_with_resolver};
 pub use membership::{ActiveRoot, ProgramMembership, RootInfo, roots};
 pub use print::{
     ExportBundle, ExportError, ExportFile, ExportLayout, ExportProgram, NameKind, Ownership,
-    PrintOptions, print, spelling,
+    PrintOptions, cardinality_keyword, print, spelling,
 };
 
 use std::{ops::Range, sync::Arc};

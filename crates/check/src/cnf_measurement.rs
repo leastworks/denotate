@@ -444,7 +444,11 @@ mod tests {
     #[test]
     fn declared_cardinality_matches_exhaustive_input_worlds() {
         use denotate_ir::{Cardinality, Parameter, RelationRole};
-        for kind in [Cardinality::AtMostOne, Cardinality::ExactlyOne] {
+        for kind in [
+            Cardinality::AtMostOne,
+            Cardinality::AtLeastOne,
+            Cardinality::ExactlyOne,
+        ] {
             for n in 0..=8 {
                 let mut c = Corpus::new();
                 let sort = c.declare_sort("S").unwrap();
@@ -466,7 +470,15 @@ mod tests {
                 let m = Measurement::prepare(&c, &Domains::from([(sort, values)]), &l).unwrap();
                 let (cnf, _) = encode(&m.program, &mut Budget::new(&l)).unwrap();
                 let auxiliaries = cnf.owners.iter().filter(|(_, named)| !named).count();
-                assert_eq!(auxiliaries, if n <= 5 { 0 } else { n - 2 });
+                // Only uniqueness needs auxiliaries; coverage is one clause.
+                assert_eq!(
+                    auxiliaries,
+                    if n <= 5 || !kind.has_uniqueness() {
+                        0
+                    } else {
+                        n - 2
+                    }
+                );
                 for bits in 0..1usize << n {
                     let inputs: Vec<_> = (0..n).map(|i| bits & (1 << i) != 0).collect();
                     let permitted = assignments(auxiliaries).any(|aux| {
@@ -475,12 +487,13 @@ mod tests {
                         holds(&cnf, &values)
                     });
                     let count = bits.count_ones();
+                    // With no eligible tuple there is no group to cover.
                     assert_eq!(
                         permitted,
-                        if kind == Cardinality::ExactlyOne {
-                            n == 0 || count == 1
-                        } else {
-                            count <= 1
+                        match kind {
+                            Cardinality::ExactlyOne => n == 0 || count == 1,
+                            Cardinality::AtLeastOne => n == 0 || count >= 1,
+                            _ => count <= 1,
                         }
                     );
                 }

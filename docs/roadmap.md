@@ -173,8 +173,8 @@ forests, chains and term rings, with an independently checked tiny-world referen
 and a separate plain term-ring baseline. This is a lowering convention, not a
 change to Denotate's stable semantics.
 
-Inputs now declare scalar or exclusive assignments directly with
-[`at_most_one` or `exactly_one`](den-format.md#input-cardinality-domains), applying
+Inputs can declare coverage, uniqueness, or both with
+[`at_least_one`, `at_most_one`, or `exactly_one`](den-format.md#input-cardinality-domains), applying
 in every verification. Further input typing could express implications between
 predicates, such as thresholds. Another possible extension is checked lemmas:
 prove a compiler invariant without assuming it, then use the proven result.

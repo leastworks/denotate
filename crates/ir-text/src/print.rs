@@ -4,6 +4,16 @@ use denotate_check::Domains;
 use denotate_ir::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The keyword used for a cardinality in a `.den` declaration or contract.
+pub fn cardinality_keyword(kind: Cardinality) -> &'static str {
+    match kind {
+        Cardinality::Empty => "empty",
+        Cardinality::AtMostOne => "at_most_one",
+        Cardinality::AtLeastOne => "at_least_one",
+        Cardinality::ExactlyOne => "exactly_one",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ownership {
     User,
@@ -490,11 +500,7 @@ pub fn print(p: &ExportProgram<'_>, options: PrintOptions) -> Result<ExportBundl
                     .as_ref()
                     .map(|c| format!(
                         " {}(group_by: ({}))",
-                        if c.kind == Cardinality::ExactlyOne {
-                            "exactly_one"
-                        } else {
-                            "at_most_one"
-                        },
+                        cardinality_keyword(c.kind),
                         c.group_by
                             .iter()
                             .map(|i| spelling(&r.parameters[*i].name, NameKind::Parameter))
@@ -567,12 +573,7 @@ pub fn print(p: &ExportProgram<'_>, options: PrintOptions) -> Result<ExportBundl
             .cardinality()
             .map_or(&[][..], |r| r.group_by());
         let kind = match &o.requirement {
-            Requirement::Cardinality(r) => match r.kind() {
-                Cardinality::AtMostOne => "at_most_one",
-                Cardinality::AtLeastOne => "at_least_one",
-                Cardinality::ExactlyOne => "exactly_one",
-                Cardinality::Empty => "empty",
-            },
+            Requirement::Cardinality(r) => cardinality_keyword(r.kind()),
             Requirement::NoRejections { .. } => "no_rejections",
         };
         add(
@@ -589,12 +590,7 @@ pub fn print(p: &ExportProgram<'_>, options: PrintOptions) -> Result<ExportBundl
     for a in c.assumptions() {
         let relation = a.restriction.relation();
         let group_by = a.restriction.group_by();
-        let kind = match a.restriction.kind() {
-            Cardinality::Empty => "empty",
-            Cardinality::AtMostOne => "at_most_one",
-            Cardinality::AtLeastOne => "at_least_one",
-            Cardinality::ExactlyOne => "exactly_one",
-        };
+        let kind = cardinality_keyword(a.restriction.kind());
         add(
             a.id.into(),
             format!(

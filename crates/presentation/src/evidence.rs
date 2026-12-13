@@ -617,7 +617,7 @@ pub fn context_findings(
         findings.push(ContextFinding {
             identity: Identity::EmptyInputUniverse,
             kind: Kind::EmptyInputUniverse,
-            message: "Input declarations permit no input world: an exactly-one group has no candidate tuple; obligations were not checked.".into(),
+            message: "Input declarations permit no input world: an exactly-one or at-least-one group has no candidate tuple; obligations were not checked.".into(),
             notes: vec![], contributions,
         });
     }

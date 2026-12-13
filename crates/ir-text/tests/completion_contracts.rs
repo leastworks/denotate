@@ -360,3 +360,35 @@ fn unused_bounded_input_is_unknown_in_models_and_refused_by_world_queries() {
         .is_err()
     );
 }
+
+#[test]
+fn input_declarations_bound_completion_worlds() {
+    // `bad` has no meaning where no input is present, and `copy` repeats
+    // the input: each declaration decides whether the empty world and the
+    // world with both tuples are permitted.
+    for (kind, empty_world, both) in [
+        ("at_most_one", true, false),
+        ("at_least_one", false, true),
+        ("exactly_one", false, false),
+    ] {
+        let p = loaded(&format!(
+            "sort S; const a, b: S; input i(x: S) {kind}(group_by: ());
+             relation copy(x: S); copy(X) :- i(X);
+             relation any(); any() :- i(X);
+             relation bad(); bad() :- !any(), !bad();
+             obligation single: at_most_one(copy, group_by: ());
+             verification v{{semantics:completion;decisions:[];assumptions:[];obligations:[single];}}"
+        ));
+        let r = checked(&p);
+        assert_eq!(r.context, Context::Permitted, "{kind}");
+        assert!(!r.is_incomplete(), "{kind} {:?}", r.incomplete);
+        assert_eq!(r.meaning.no_meaning.exists(), empty_world, "{kind}");
+        let single = p
+            .corpus
+            .obligations()
+            .find(|o| o.name == "single")
+            .unwrap()
+            .id;
+        assert_eq!(r.obligations[&single].failed(), both, "{kind}");
+    }
+}

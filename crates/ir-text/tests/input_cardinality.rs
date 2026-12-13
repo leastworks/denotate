@@ -34,7 +34,7 @@ const VERIFY: &str = "verification checks { assumptions: []; obligations: [valid
 
 #[test]
 fn declarations_filter_exactly_the_legal_worlds_without_selected_assumptions() {
-    for kind in ["at_most_one", "exactly_one"] {
+    for kind in ["at_most_one", "at_least_one", "exactly_one"] {
         for grouping in ["()", "(x)"] {
             let p = load_text(&format!("sort S; const a,b:S; input i(x:S) {kind}(group_by: {grouping}); relation bad(); obligation valid: empty(bad); {VERIFY}")).unwrap();
             let limits = Limits::default();
@@ -51,8 +51,10 @@ fn declarations_filter_exactly_the_legal_worlds_without_selected_assumptions() {
                 let count = bits.count_ones();
                 let expected = match (kind, grouping) {
                     ("at_most_one", "()") => count <= 1,
+                    ("at_least_one", "()") => count >= 1,
                     ("exactly_one", "()") => count == 1,
-                    ("exactly_one", _) => count == 2,
+                    // Each value is its own group: covering needs both.
+                    ("exactly_one" | "at_least_one", _) => count == 2,
                     _ => true,
                 };
                 let world = inputs
@@ -78,6 +80,10 @@ fn declarations_filter_exactly_the_legal_worlds_without_selected_assumptions() {
                         .is_empty()
                 );
                 assert_eq!(presentation.status["inputUniverse"]["state"], "nonempty");
+                assert_eq!(
+                    presentation.status["inputUniverse"]["declarations"][0]["kind"],
+                    kind.replace('_', "-")
+                );
                 assert_eq!(cold, run(&p, &mut session, masked).0);
             }
         }
@@ -145,7 +151,7 @@ fn no_eligible_tuples_have_no_groups_even_with_empty_group_by() {
 fn invalid_declaration_shapes_are_rejected() {
     for text in [
         "relation r() at_most_one(group_by: ());",
-        "input r() at_least_one(group_by: ());",
+        "input r() empty(group_by: ());",
         "input r() at_most_one(group_by: ()) exactly_one(group_by: ());",
         "input r() exactly_one(group_by: (missing));",
         "sort S; input r(x:S) at_most_one(group_by: (x,x));",
@@ -168,7 +174,7 @@ fn masked_admission_preserves_every_legal_stable_model() {
         "!y()",
         "y()",
     ];
-    for cardinality in ["at_most_one", "exactly_one"] {
+    for cardinality in ["at_most_one", "at_least_one", "exactly_one"] {
         for body in bodies {
             for extra in [
                 "",
@@ -186,8 +192,12 @@ fn masked_admission_preserves_every_legal_stable_model() {
                 let after = admitted.rules().cloned().collect::<Vec<_>>();
                 let meaning = admitted.symbolic(&limits).unwrap();
                 for world in subsets(&inputs.iter().cloned().collect::<Vec<_>>()) {
-                    let legal =
-                        world.len() <= 1 && (cardinality == "at_most_one" || world.len() == 1);
+                    let legal = match cardinality {
+                        "at_most_one" => world.len() <= 1,
+                        "at_least_one" => !world.is_empty(),
+                        "exactly_one" => world.len() == 1,
+                        _ => unreachable!(),
+                    };
                     if !legal {
                         continue;
                     }
@@ -356,7 +366,7 @@ fn eligible_projection_matches_every_tiny_world_in_bdd_and_sat() {
             .filter(|(i, _)| candidates & (1 << i) != 0)
             .map(|(_, (o, v))| format!("allowed({o},{v});"))
             .collect::<String>();
-        for kind in ["at_most_one", "exactly_one"] {
+        for kind in ["at_most_one", "at_least_one", "exactly_one"] {
             for group in ["()", "(output)"] {
                 let p = load_text(&format!(
                     "sort O; const a,b,c:O; sort V; const x,y:V;
@@ -381,10 +391,10 @@ fn eligible_projection_matches_every_tiny_world_in_bdd_and_sat() {
                     let legal = bits & !candidates == 0
                         && masks.iter().filter(|m| **m != 0).all(|m| {
                             let count = (bits & m).count_ones();
-                            if kind == "exactly_one" {
-                                count == 1
-                            } else {
-                                count <= 1
+                            match kind {
+                                "exactly_one" => count == 1,
+                                "at_least_one" => count >= 1,
+                                _ => count <= 1,
                             }
                         });
                     let world = atoms

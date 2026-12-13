@@ -666,11 +666,7 @@ fn check_program(
                 output,
                 "Input universe: {} {}(group_by: ({}))",
                 name(p.corpus.namespace(r.id).unwrap(), &r.name),
-                if card.kind == denotate_ir::Cardinality::ExactlyOne {
-                    "exactly_one"
-                } else {
-                    "at_most_one"
-                },
+                denotate_ir_text::cardinality_keyword(card.kind),
                 card.group_by
                     .iter()
                     .map(|i| denotate_ir_text::spelling(
@@ -2585,20 +2581,22 @@ verification checks{assumptions:[];obligations:[no_absent];}",
     }
     #[test]
     fn input_cardinality_is_visible_and_no_candidates_means_no_groups() {
-        for (facts, code) in [("eligible(a);", 0), ("", 0)] {
-            let f = Fixture::new(&format!(
-                "sort S; const a:S; relation eligible(x:S); {facts} input i(x:S) within eligible exactly_one(group_by: ()); relation clear(); obligation ok:empty(clear); verification v{{assumptions:[];obligations:[ok];}}"
-            ));
-            let (actual, human) = f.run(&[]);
-            assert_eq!(actual, code, "{human}");
-            assert!(
-                human.contains("Input universe: ::i exactly_one(group_by: ())"),
-                "{human}"
-            );
-            let (actual, json) = f.run(&["--json"]);
-            assert_eq!(actual, code, "{json}");
-            assert!(json.contains("inputUniverse"), "{json}");
-            assert_eq!(json.contains("empty-input-universe"), code == 1, "{json}");
+        for kind in ["at_most_one", "at_least_one", "exactly_one"] {
+            for (facts, code) in [("eligible(a);", 0), ("", 0)] {
+                let f = Fixture::new(&format!(
+                    "sort S; const a:S; relation eligible(x:S); {facts} input i(x:S) within eligible {kind}(group_by: ()); relation clear(); obligation ok:empty(clear); verification v{{assumptions:[];obligations:[ok];}}"
+                ));
+                let (actual, human) = f.run(&[]);
+                assert_eq!(actual, code, "{human}");
+                assert!(
+                    human.contains(&format!("Input universe: ::i {kind}(group_by: ())")),
+                    "{human}"
+                );
+                let (actual, json) = f.run(&["--json"]);
+                assert_eq!(actual, code, "{json}");
+                assert!(json.contains("inputUniverse"), "{json}");
+                assert_eq!(json.contains("empty-input-universe"), code == 1, "{json}");
+            }
         }
     }
     #[test]

@@ -1586,7 +1586,7 @@ impl PreparedCheck<'_> {
                 .program
                 .universe_groups
                 .iter()
-                .filter(|g| g.kind == denotate_ir::Cardinality::ExactlyOne && g.atoms.is_empty())
+                .filter(|g| g.kind.has_coverage() && g.atoms.is_empty())
                 .map(|g| keys.relation(g.relation).cloned().map_err(CheckError::Keys))
                 .collect::<Result<_>>()?,
             input_universe: self

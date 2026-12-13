@@ -283,16 +283,17 @@ complexity guarantee nor a default-order change follows from this representation
 ## Input cardinality is part of the input universe
 
 Scalar values and exclusive enum/check outcomes describe which input assignments
-can represent a message. Declare at-most-one or exactly-one on the input, beside
+can represent a message. Declare coverage, uniqueness, or both on the input, beside
 `within`, rather than requiring every verification to select the same assumption.
 This is visible input typing, not global activation of a named assumption. General
 constraints on derived relations remain named and selected. One grouping per input
 is supported initially; binary encoding and cross-input implications are deferred.
 
 Input declaration groups are projections of eligible tuples onto the grouping
-columns, not the Cartesian product of the grouping domains. Exactly-one chooses a
-tuple only in each candidate-bearing group. This makes sparse output-pair domains
-expressible directly as input typing. No candidates means no groups, including for
+columns, not the Cartesian product of the grouping domains. At-least-one permits
+any nonempty subset of each candidate-bearing group. Exactly-one requires exactly one
+tuple from each such group. This makes sparse output-pair domains expressible
+directly as input typing. No candidates means no groups, including for
 `group_by: ()`; an empty value domain without `within` behaves the same way. This
 revises the initial rule that such missing groups made U empty. The current disjoint,
 one-declaration-per-input model therefore always has a legal input assignment.
