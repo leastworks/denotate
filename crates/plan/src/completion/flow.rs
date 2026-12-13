@@ -488,6 +488,11 @@ struct State {
     fallback_paused: Option<(usize, usize, usize, usize)>,
     /// The path context and scheduling turn last checked for bulk fixes.
     bulk_tried: Option<((usize, usize, usize, usize), bool)>,
+    /// Candidates a bulk fix showed to vary on this path, valid while the
+    /// path has the recorded number of outcomes. A fix adds outcomes that
+    /// hold on every reachable input, so it leaves the reachable inputs and
+    /// these facts' variation unchanged; a split's outcome does not.
+    shown_varying: (usize, BTreeSet<A>),
     /// The discovery's candidates under H, with the targets it covered, for
     /// the outcomes and carried choices (by count) it was asked under. A
     /// choice under H holds in every H-model, so it leaves the answer valid.
@@ -965,6 +970,7 @@ impl Flow<'_> {
             downstream_tried: None,
             fallback_tried: None,
             bulk_tried: None,
+            shown_varying: (0, BTreeSet::new()),
             fallback_paused: None,
             discovered: None,
         };
@@ -3324,14 +3330,28 @@ impl Flow<'_> {
         if candidates.is_empty() {
             return Ok(false);
         }
-        let path = self.path_with(s, &candidates)?;
+        // Candidates an earlier fix on this path showed to vary still vary:
+        // they are not proposed again.
+        if s.shown_varying.0 != s.outcomes.len() {
+            s.shown_varying = (s.outcomes.len(), BTreeSet::new());
+        }
+        let asked: Vec<A> = candidates
+            .iter()
+            .copied()
+            .filter(|c| !s.shown_varying.1.contains(c))
+            .collect();
+        let skipped = candidates.len() - asked.len();
+        if asked.is_empty() {
+            return Ok(false);
+        }
+        let path = self.path_with(s, &asked)?;
         // One question: a reachable assignment proposes each candidate's
         // value, and further solves on the same encoding drop every proposal
         // some reachable assignment contradicts.
         self.ask("plan_constants", s)?;
         let found = self
             .questions()
-            .plan_constants(&path, &self.grounds(&candidates))?;
+            .plan_constants(&path, &self.grounds(&asked))?;
         if let Some(cause) = found.cutoff {
             self.soft(cause)?;
             return Ok(false);
@@ -3341,6 +3361,12 @@ impl Flow<'_> {
             .iter()
             .map(|(atom, v)| Ok((self.index(atom)?, *v)))
             .collect::<Result<_>>()?;
+        if found.reachable {
+            let constant: BTreeSet<A> = proposals.iter().map(|(c, _)| *c).collect();
+            s.shown_varying
+                .1
+                .extend(asked.iter().copied().filter(|c| !constant.contains(c)));
+        }
         if proposals.is_empty() {
             return Ok(false);
         }
@@ -3354,10 +3380,15 @@ impl Flow<'_> {
             names.push("…".into());
         }
         self.event(format!(
-            "fixed {} of {} candidates at {} in one question, {rounds} solves: {}",
+            "fixed {} of {} candidates at {}{} in one question, {rounds} solves: {}",
             proposals.len(),
             candidates.len(),
             self.path_label(s),
+            if skipped > 0 {
+                format!(" ({skipped} shown to vary earlier, not asked)")
+            } else {
+                String::new()
+            },
             names.join(", ")
         ));
         // The fixed outcomes extend every later question's scope: proof
@@ -3366,6 +3397,8 @@ impl Flow<'_> {
             s.known[c] = Some(Known::Constant(v));
             s.outcomes.push((c, v));
         }
+        // Fixed outcomes keep the reachable inputs: the memo stays valid.
+        s.shown_varying.0 = s.outcomes.len();
         s.failed.clear();
         s.attempted.clear();
         s.discovered = None;

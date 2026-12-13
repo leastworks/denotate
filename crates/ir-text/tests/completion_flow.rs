@@ -3294,3 +3294,47 @@ fn path_constants_match_enumeration_and_the_contradiction_loop() {
     }
     assert!(unreachable > 0 && constant > 0 && varying > 0);
 }
+
+#[test]
+fn a_fix_round_does_not_ask_again_what_an_earlier_round_showed_to_vary() {
+    // The knot reads v = x, w = y, u = x and k, which is always false. The
+    // first round fixes k and shows v, w and u varying; fixing k keeps the
+    // reachable inputs, so the next round on the path has nothing to ask.
+    // A split adds an outcome: on each arm of the split on v, u is constant
+    // and is fixed there.
+    let p = loaded(
+        "input x(); input y();
+         relation v(); v() :- x(); relation w(); w() :- y(); relation u(); u() :- x();
+         relation k(); k() :- x(), !x();
+         relation p(); relation q();
+         p() :- v(), !q(); q() :- w(), !p(); p() :- k(), p(); q() :- u(), q();
+         verification v1 { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let asked = |events: &[denotate_plan::completion::Event]| {
+        events
+            .iter()
+            .find_map(|e| e.what.strip_prefix("done: "))
+            .and_then(|done| done.split("\"plan_constants\": ").nth(1))
+            .and_then(|n| n.split([',', '}']).next())
+            .map_or(0, |n| n.trim().parse::<usize>().unwrap())
+    };
+    let options = Options {
+        max_split_depth: 0,
+        ..Options::default()
+    };
+    let (_, events) = built_with_events(&p, &options);
+    let fixed = batches(&events);
+    assert!(
+        matches!(fixed.as_slice(), [w] if w.ends_with("solves: k = false")),
+        "{events:?}"
+    );
+    assert_eq!(asked(&events), 1, "{events:?}");
+    let (_, events) = built_with_events(&p, &Options::default());
+    let fixed = batches(&events);
+    for arm in ["u = true", "u = false"] {
+        assert!(
+            fixed.iter().any(|w| w.ends_with(&format!("solves: {arm}"))),
+            "{events:?}"
+        );
+    }
+}

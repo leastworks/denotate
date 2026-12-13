@@ -274,7 +274,9 @@ installation still requires a successful ordinary totality check.
 current turn are tested together, in one question on one encoding: one run
 reaching the path proposes each value, and each further run whose computation
 contradicts a proposal removes it. The survivors are fixed at once, with no
-branch and no depth, also at a split limit. A split's rules-only trial starts
+branch and no depth, also at a split limit. Fixed constants hold on every
+reachable input, so a candidate shown to vary stays varying on the path and is
+not proposed again until a split adds an outcome. A split's rules-only trial starts
 from the candidate's readers, since the path is at a rules fixpoint, and is
 undone on one working copy. The first
 `ranking_probes` candidates (default 8) in the reader-ordered shortlist are
