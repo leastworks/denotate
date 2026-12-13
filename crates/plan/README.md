@@ -264,11 +264,19 @@ of the frontier's live rules, ordered by the number of those rules that read the
 before the candidate cap applies. Other open facts wait for their rules once the
 frontier is cut. Before a path blocks they get one turn: first the splits only
 they read, then their proofs. The turn ends at its first progress.
+Proofs start from one discovery over every component of the turn. A fact shown
+to vary there varies in its own component, so each component's forcing question
+targets only the remaining facts. If discovery covered exactly the component's
+scope, its proved agreements can be installed directly. In validation mode
+installation still requires a successful ordinary totality check.
 
 **Fixes and split ranking.** Before split trials, the computed candidates of the
-current turn are tested together: one run reaching the path proposes each value,
-and each run whose computation contradicts a proposal removes it. The survivors
-are fixed at once, with no branch and no depth, also at a split limit. The first
+current turn are tested together, in one question on one encoding: one run
+reaching the path proposes each value, and each further run whose computation
+contradicts a proposal removes it. The survivors are fixed at once, with no
+branch and no depth, also at a split limit. A split's rules-only trial starts
+from the candidate's readers, since the path is at a rules fixpoint, and is
+undone on one working copy. The first
 `ranking_probes` candidates (default 8) in the reader-ordered shortlist are
 probed: on each arm, one forcing question over the frontier facts most read by
 frontier rules. Candidates that resolve weight on both arms come first, by the

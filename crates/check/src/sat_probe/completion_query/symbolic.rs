@@ -695,25 +695,13 @@ impl<'a, 'b, 'l> Solver<'a, 'b, 'l> {
         result
     }
     fn property_values(&mut self, cone: &Cone, encoded: &Encoded) -> Result<Vec<bool>> {
-        if self.property_index.is_none() {
-            self.property_index = Some(validation::Index::new(
-                cone,
-                encoded,
-                self.run.truth,
-                self.run.budget,
-            )?);
-        }
         let started = self.run.budget.used();
-        let result = self
-            .property_state
-            .update(
-                cone,
-                encoded,
-                self.property_index.as_ref().unwrap(),
-                &self.run.cnf,
-                self.run.budget,
-            )
-            .map(|v| v.to_vec());
+        let result = self.property_state.model_values(
+            cone,
+            encoded,
+            &mut self.property_index,
+            &mut self.run,
+        );
         self.stats.validation_work += self.run.budget.used() - started;
         self.metrics();
         result
@@ -788,33 +776,19 @@ impl<'a, 'b, 'l> Solver<'a, 'b, 'l> {
         }
         let (a, b, diff) = self.eligibility.take().unwrap();
         let (cone, _, h) = self.run.engine.classification.as_ref().unwrap();
-        if self.eligibility_index.is_none() {
-            self.eligibility_index = Some(validation::Index::new(
-                cone,
-                &a,
-                self.run.truth,
-                self.run.budget,
-            )?);
-        }
         let started = self.run.budget.used();
-        let av = self.eligibility_states[0]
-            .update(
-                cone,
-                &a,
-                self.eligibility_index.as_ref().unwrap(),
-                &self.run.cnf,
-                self.run.budget,
-            )?
-            .to_vec();
-        let bv = self.eligibility_states[1]
-            .update(
-                cone,
-                &b,
-                self.eligibility_index.as_ref().unwrap(),
-                &self.run.cnf,
-                self.run.budget,
-            )?
-            .to_vec();
+        let av = self.eligibility_states[0].model_values(
+            cone,
+            &a,
+            &mut self.eligibility_index,
+            &mut self.run,
+        )?;
+        let bv = self.eligibility_states[1].model_values(
+            cone,
+            &b,
+            &mut self.eligibility_index,
+            &mut self.run,
+        )?;
         self.stats.validation_work += self.run.budget.used() - started;
         let mut left = cover(cone, &av, Some(*h), self.run.budget)?;
         existence::lift(cone, &av, &a, &mut left, self)?;

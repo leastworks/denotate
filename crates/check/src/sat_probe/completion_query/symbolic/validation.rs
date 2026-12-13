@@ -34,6 +34,24 @@ pub(super) struct State {
     heads_queued: Vec<bool>,
 }
 impl State {
+    pub fn model_values(
+        &mut self,
+        cone: &Cone,
+        encoded: &Encoded,
+        index: &mut Option<Index>,
+        run: &mut Run<'_, '_, '_>,
+    ) -> Result<Vec<bool>> {
+        if !run.budget.limits.completion_paranoid {
+            return checked_assignment(cone, &encoded.encoding, &run.cnf, run.budget);
+        }
+        let index = match index {
+            Some(index) => index,
+            None => index.insert(Index::new(cone, encoded, run.truth, run.budget)?),
+        };
+        Ok(self
+            .update(cone, encoded, index, &run.cnf, run.budget)?
+            .to_vec())
+    }
     pub fn update<'a>(
         &'a mut self,
         c: &Cone,
@@ -136,6 +154,40 @@ mod tests {
     use crate::sat_probe::completion_query::tests::{prepare, verification};
     use crate::test_support::rewrites::{rel, rule};
     #[test]
+    fn model_values_check_the_original_equations_only_when_enabled() {
+        let mut c = denotate_ir::Corpus::new();
+        let x = rel(&mut c, "x", true);
+        let p = rel(&mut c, "p", false);
+        rule(&mut c, p, &[(x, false)]);
+        let v = verification(&mut c, None, &[]);
+        let mut e = prepare(&c, v, &crate::Domains::new());
+        let x = e.program.atom_index[&GroundAtom::new(x, [])];
+        let p = e.program.atom_index[&GroundAtom::new(p, [])];
+        for enabled in [false, true] {
+            e.limits.completion_paranoid = enabled;
+            let mut budget = Budget::new(&e.limits);
+            let mut solver = Solver::new(&e, &mut budget).unwrap();
+            let encoded = solver.encode(&e.cone, false).unwrap();
+            let (mut state, mut index) = (State::default(), None);
+            // With the equation gate inactive, SAT can supply a good model,
+            // then an assignment that violates p = x on the same encoding.
+            for value in [true, false] {
+                let bits = &encoded.encoding.vars;
+                let pins = [bits[x], if value { bits[p] } else { !bits[p] }];
+                assert!(solver.solve(&[], &pins).unwrap());
+                let result = state.model_values(&e.cone, &encoded, &mut index, &mut solver.run);
+                if enabled && !value {
+                    assert!(matches!(result, Err(CheckError::Internal(_))));
+                } else {
+                    let values = result.unwrap();
+                    assert_eq!((values[x], values[p]), (true, value));
+                }
+                assert_eq!(index.is_some(), enabled);
+            }
+        }
+    }
+
+    #[test]
     fn successive_assignments_match_full_original_equation_validation() {
         let mut c = denotate_ir::Corpus::new();
         let i = rel(&mut c, "i", true);
@@ -146,7 +198,8 @@ mod tests {
         rule(&mut c, p, &[(j, true)]);
         rule(&mut c, q, &[(p, false), (q, false)]);
         let v = verification(&mut c, None, &[]);
-        let e = prepare(&c, v, &crate::Domains::new());
+        let mut e = prepare(&c, v, &crate::Domains::new());
+        e.limits.completion_paranoid = true;
         let mut budget = Budget::new(&e.limits);
         let mut s = Solver::new(&e, &mut budget).unwrap();
         let encoded = s.encode(&e.cone, false).unwrap();

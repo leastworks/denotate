@@ -644,7 +644,10 @@ Completion existence composes proofs of component totality over free provider
 assignments. A local failure never becomes a diagnostic: the checker retains that
 component's upstream cone and searches permitted observations there. Positive SCCs
 always extend their providers. Validation checks original equations, independently
-of model display and scope-local CNF folding. Invocation-local indexes and counters
+of model display and scope-local CNF folding. This encoder cross-check is enabled
+by default in debug builds and can be enabled in release with `--paranoid`.
+It consumes question work and can cause a cutoff. Accepted-plan trace checks
+are required in both modes. Invocation-local indexes and counters
 are rebuilt with each encoding; they add no reuse identity.
 
 The shared completion presenter owns bounded evidence projection. It emits one

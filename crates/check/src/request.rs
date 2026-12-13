@@ -90,6 +90,7 @@ impl DeterministicLimits {
             max_dependencies: self.max_dependencies,
             max_work: self.max_work,
             work_pool: None,
+            completion_paranoid: cfg!(debug_assertions),
             max_bdd_variables: self.max_bdd_variables,
             max_bdd_nodes: self.max_bdd_nodes,
             max_bdd_tasks: self.max_bdd_tasks,

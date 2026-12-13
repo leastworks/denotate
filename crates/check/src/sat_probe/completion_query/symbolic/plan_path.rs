@@ -50,6 +50,19 @@ pub enum PathForced {
     Forced(Vec<(GroundAtom, bool)>),
     Inconclusive(Inconclusive),
 }
+/// Which proposed facts are constant over the reachable assignments of a
+/// path, by their computation (see `plan_constants`).
+#[derive(Debug, Clone, Default)]
+pub struct PathConstants {
+    /// Some permitted assignment reaches the path.
+    pub reachable: bool,
+    /// The candidates with one computed value on every reachable assignment.
+    pub constants: Vec<(GroundAtom, bool)>,
+    /// Solves, the first (reachability) included.
+    pub solves: usize,
+    /// The limit that stopped the question; nothing is concluded then.
+    pub cutoff: Option<Inconclusive>,
+}
 /// What a chunked discovery learned about its targets. Each conclusion is
 /// kept when the question is cut off.
 #[derive(Debug, Clone, Default)]
@@ -121,6 +134,26 @@ impl Engine {
         prepared(
             self.scoped().plan_contradiction_in(path, proposals),
             Search::Inconclusive,
+        )
+    }
+    /// The candidates whose computed value is the same on every permitted
+    /// assignment reaching the path: one reachable assignment proposes each
+    /// candidate's value there, and each further solve looks for one that
+    /// contradicts a standing proposal, dropping every proposal it
+    /// contradicts. The same set as asking `plan_contradiction` until it
+    /// finds none, in one encoding. Each candidate must be computed in
+    /// `path.computed`.
+    pub fn plan_constants(
+        &self,
+        path: &PlanPath,
+        candidates: &[GroundAtom],
+    ) -> Result<PathConstants> {
+        prepared(
+            self.scoped().plan_constants_in(path, candidates),
+            |cutoff| PathConstants {
+                cutoff: Some(cutoff),
+                ..Default::default()
+            },
         )
     }
     /// An assignment of W(P) with an interpretation of E(R) in which the
@@ -605,6 +638,80 @@ impl Engine {
             }
             pins.push(s.run.cnf.or(&differs, s.run.budget)?);
             Ok(s.solve(&[], &pins)?.then(|| s.world()).transpose()?)
+        })
+    }
+    fn plan_constants_in(
+        &self,
+        path: &PlanPath,
+        candidates: &[GroundAtom],
+    ) -> Result<PathConstants> {
+        let phase = "completion plan constants";
+        let mut ledger = None;
+        let search = self.symbolic_search_in(&path.inputs, phase, 1, |s| {
+            ledger = Some(s.run.ledger.clone());
+            let pins = path_pins(s, path)?;
+            let defined = path_defined(s, path, candidates.iter().collect())?;
+            let lits = candidates
+                .iter()
+                .map(|a| {
+                    defined.get(a).copied().ok_or(CheckError::InvalidRequest(
+                        "a proposed constant has no computation",
+                    ))
+                })
+                .collect::<Result<Vec<Lit>>>()?;
+            if !s.solve(&[], &pins)? {
+                return Ok(None);
+            }
+            let value = |s: &Solver<'_, '_, '_>, l: Lit| {
+                s.run.cnf.solver.value_lit(l) == batsat::lbool::TRUE
+            };
+            let mut standing: Vec<(usize, bool)> = lits
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (i, value(s, *l)))
+                .collect();
+            while !standing.is_empty() {
+                s.run.budget.charge(standing.len(), phase)?;
+                let differs = s.gate()?;
+                s.run.cnf.gate = Some(differs);
+                let clause = standing
+                    .iter()
+                    .map(|(i, v)| if *v { !lits[*i] } else { lits[*i] })
+                    .collect();
+                s.run.cnf.clause(clause, s.run.budget)?;
+                s.run.cnf.gate = None;
+                let found = s.solve(&[differs], &pins)?;
+                if found {
+                    standing.retain(|(i, v)| value(s, lits[*i]) == *v);
+                }
+                s.retire(differs)?;
+                if !found {
+                    break;
+                }
+            }
+            Ok(Some(standing))
+        })?;
+        let solves = ledger.map_or(0, |l| l.used().max_solves);
+        Ok(match search {
+            Search::Exists(standing) => PathConstants {
+                reachable: true,
+                constants: standing
+                    .into_iter()
+                    .map(|(i, v)| (candidates[i].clone(), v))
+                    .collect(),
+                solves,
+                cutoff: None,
+            },
+            Search::None => PathConstants {
+                solves,
+                ..Default::default()
+            },
+            Search::Inconclusive(c) => PathConstants {
+                solves,
+                cutoff: Some(c),
+                ..Default::default()
+            },
+            Search::NotAnalysed => unreachable!(),
         })
     }
     fn plan_exists_in(

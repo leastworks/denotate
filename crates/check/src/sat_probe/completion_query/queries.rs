@@ -911,6 +911,9 @@ pub(super) fn validate_assignment(
     index: Option<&encoding::Validation>,
     b: &mut Budget<'_>,
 ) -> Result<()> {
+    if !b.limits.completion_paranoid {
+        return Ok(());
+    }
     let mut produced = vec![false; values.len()];
     for r in &cone.rules {
         b.charge(r.body.len() + 1, "completion model validation")?;

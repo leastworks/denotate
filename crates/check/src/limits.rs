@@ -204,6 +204,11 @@ pub struct Limits {
     /// keeps solve assumptions from growing with cover rounds (the gate's clauses
     /// stay stored and counted), but changes the solver's search path.
     pub completion_retire_lift_gates: bool,
+    /// Recheck every SAT model against the original rules, constants and
+    /// input restrictions as a guard against encoder bugs. Validation consumes
+    /// question work. Enabled by default in debug builds and on request in
+    /// release (`--paranoid`).
+    pub completion_paranoid: bool,
     /// Opt-in completion measurement, excluded from semantic/cache configuration.
     pub completion_sizes: Option<crate::CompletionSizes>,
     pub profile: crate::Profile,
@@ -281,6 +286,7 @@ impl Default for Limits {
             max_dependencies: 1_000_000,
             max_work: 20_000_000,
             work_pool: None,
+            completion_paranoid: cfg!(debug_assertions),
             timeout: Duration::from_secs(10),
             run_deadline: None,
             search_guards: None,

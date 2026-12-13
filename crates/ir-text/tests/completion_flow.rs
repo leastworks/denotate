@@ -245,7 +245,12 @@ fn a_false_ordinary_promise_is_trusted_by_default_and_stops_validation() {
         validate_lowering: true,
         ..Options::default()
     };
-    let Build::Problems(problems) = build(&p, &validated) else {
+    let (validated_build, events) = built_with_events(&p, &validated);
+    assert!(
+        !events.iter().any(|e| e.what.starts_with("installed at ")),
+        "{events:?}"
+    );
+    let Build::Problems(problems) = validated_build else {
         panic!("validation stops on the broken promise")
     };
     let needs_review = key(&p, "needs_review", &[]);
@@ -2462,7 +2467,7 @@ fn split_depth_defaults_to_64_and_fixes_take_none() {
         assert!(
             batches(&events)
                 .iter()
-                .any(|w| w.ends_with(&format!("questions: {g} = false"))),
+                .any(|w| w.ends_with(&format!("solves: {g} = false"))),
             "{events:?}"
         );
     }
@@ -2695,7 +2700,9 @@ fn deferred_proofs_come_before_a_designated_choice() {
     let proof = events
         .iter()
         .position(|e| {
-            e.what.starts_with("proofs at [] over every open fact") && e.what.contains("e")
+            (e.what.starts_with("proofs at [] over every open fact")
+                || e.what.starts_with("installed at [] over every open fact"))
+                && e.what.contains("e")
         })
         .unwrap_or_else(|| panic!("{events:?}"));
     let check = events
@@ -2804,12 +2811,12 @@ fn a_guided_split_can_use_the_deferred_turns_one_candidate() {
     }
 }
 
-/// The batched fix events: every `fixed … in N questions: …` line.
+/// The batched fix events: every `fixed … in one question, N solves: …` line.
 fn batches(events: &[denotate_plan::completion::Event]) -> Vec<&str> {
     events
         .iter()
         .map(|e| e.what.as_str())
-        .filter(|w| w.starts_with("fixed ") && w.contains(" questions: "))
+        .filter(|w| w.starts_with("fixed ") && w.contains(" solves: "))
         .collect()
 }
 
@@ -2869,11 +2876,14 @@ fn constant_premises_are_fixed_in_one_batch() {
 fn a_computed_guard_is_fixed_by_its_computation_not_by_models() {
     // g = i, z = i ∧ ¬z, k = z ∨ j. Where i holds, z has no interpretation,
     // so every model has g false; but the plan computes g = i, which is
-    // true there. An always-false candidate makes the batch observable.
+    // true there. An always-false candidate makes the batch observable. A
+    // second frontier loop, y, reads g and never, so both are the batch's
+    // candidates before any proof: only never is fixed.
     let p = loaded(
         "input i(); input j();
          relation g(); g() :- i();
          relation z(); z() :- i(), !z();
+         relation y(); y() :- y(), g(), never();
          relation k(); k() :- z(); k() :- j();
          relation p(); relation q(); p() :- g(), !q(); q() :- k(), !p();
          relation never(); never() :- j(), !j(); p() :- never(), p();
@@ -2887,7 +2897,7 @@ fn a_computed_guard_is_fixed_by_its_computation_not_by_models() {
     let (build, events) = built_with_events(&p, &options);
     let fixed = batches(&events);
     assert!(
-        fixed.iter().any(|w| w.starts_with("fixed 1 of 3 candidates at []")
+        fixed.iter().any(|w| w.starts_with("fixed 1 of 2 candidates at []")
             && w.ends_with("never = false")),
         "{events:?}"
     );
@@ -3129,4 +3139,158 @@ fn one_sided_and_unanswered_probes_keep_the_rules_order() {
         "{probes:?}"
     );
     assert_eq!(cut, split(0, 1).1, "{probes:?}");
+}
+
+#[test]
+fn path_constants_match_enumeration_and_the_contradiction_loop() {
+    // Random computations over four inputs and random outcomes: the
+    // candidates `plan_constants` reports constant are exactly those with
+    // one value on every input reaching the path, and the same set the
+    // reachability and contradiction questions reach one witness at a time.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut text = String::from("input x0(); input x1(); input x2(); input x3();");
+    for k in 0..6 {
+        text += &format!("relation c{k}(); c{k}() :- x0();");
+    }
+    text += "verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }";
+    let p = loaded(&text);
+    let e = prepared(&p);
+    let input = |i: usize| ground(&p, &format!("x{i}"), &[]);
+    let fact = |k: usize| ground(&p, &format!("c{k}"), &[]);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let constant_path = PlanPath {
+        computed: vec![(
+            fact(0),
+            PathFormula {
+                nodes: vec![PathTerm::Constant(true)],
+                root: 0,
+            },
+        )],
+        ..Default::default()
+    };
+    for cap in [0, 1] {
+        let result = e
+            .planning_probe(cap, until)
+            .plan_constants(&constant_path, &[fact(0)])
+            .unwrap();
+        assert!(result.cutoff.is_some() && result.constants.is_empty());
+        assert_eq!(result.solves, cap);
+    }
+    let (mut unreachable, mut constant, mut varying) = (0, 0, 0);
+    for _ in 0..60 {
+        // c_k = left op right, each side an input, an earlier c or a constant.
+        let mut shapes = vec![];
+        let mut computed = vec![];
+        for k in 0..6 {
+            let mut leaf = || match next(4) {
+                0 if k > 0 => (1, next(k as u64) as usize),
+                1 => (2, next(2) as usize),
+                _ => (0, next(4) as usize),
+            };
+            let (l, r, op) = (leaf(), leaf(), next(3));
+            let term = |(kind, i): (u8, usize)| match kind {
+                0 => PathTerm::Read(input(i)),
+                1 => PathTerm::Read(fact(i)),
+                _ => PathTerm::Constant(i == 1),
+            };
+            let nodes = vec![
+                term(l),
+                term(r),
+                PathTerm::Not(1),
+                match op {
+                    0 => PathTerm::And(vec![0, 1]),
+                    1 => PathTerm::Or(vec![0, 1]),
+                    _ => PathTerm::And(vec![0, 2]),
+                },
+            ];
+            computed.push((fact(k), PathFormula { nodes, root: 3 }));
+            shapes.push((l, r, op));
+        }
+        let eval = |bits: u8| {
+            let mut v = [false; 6];
+            for (k, (l, r, op)) in shapes.iter().enumerate() {
+                let get = |(kind, i): (u8, usize), v: &[bool; 6]| match kind {
+                    0 => bits >> i & 1 == 1,
+                    1 => v[i],
+                    _ => i == 1,
+                };
+                let (a, b) = (get(*l, &v), get(*r, &v));
+                v[k] = match op {
+                    0 => a && b,
+                    1 => a || b,
+                    _ => a && !b,
+                };
+            }
+            v
+        };
+        let outcomes: Vec<(usize, bool)> = (0..next(3))
+            .map(|_| (next(6) as usize, next(2) == 0))
+            .collect();
+        let candidates: Vec<usize> = (0..6)
+            .filter(|k| !outcomes.iter().any(|(o, _)| o == k))
+            .collect();
+        let path = PlanPath {
+            computed,
+            outcomes: outcomes.iter().map(|(k, v)| (fact(*k), *v)).collect(),
+            ..Default::default()
+        };
+        // Enumeration.
+        let runs: Vec<[bool; 6]> = (0..16u8)
+            .map(eval)
+            .filter(|v| outcomes.iter().all(|(k, b)| v[*k] == *b))
+            .collect();
+        let expected: BTreeSet<(usize, bool)> = match runs.first() {
+            None => BTreeSet::new(),
+            Some(first) => candidates
+                .iter()
+                .filter(|k| runs.iter().all(|v| v[**k] == first[**k]))
+                .map(|k| (*k, first[*k]))
+                .collect(),
+        };
+        let grounds: Vec<GroundAtom> = candidates.iter().map(|k| fact(*k)).collect();
+        let found = e.plan_constants(&path, &grounds).unwrap();
+        assert!(found.cutoff.is_none());
+        assert_eq!(found.reachable, !runs.is_empty());
+        let index = |a: &GroundAtom| (0..6).find(|k| fact(*k) == *a).unwrap();
+        let got: BTreeSet<(usize, bool)> = found
+            .constants
+            .iter()
+            .map(|(a, v)| (index(a), *v))
+            .collect();
+        assert_eq!(got, expected, "{shapes:?} {outcomes:?}");
+        // The question-per-witness loop.
+        let on = |w: &denotate_check::Observation| {
+            eval((0..4).fold(0u8, |b, i| b | (w.present.contains(&input(i)) as u8) << i))
+        };
+        let mut looped = BTreeSet::new();
+        if let Search::Exists(w) = e.plan_reachable(&path).unwrap() {
+            let first = on(&w);
+            let mut proposals: Vec<(usize, bool)> =
+                candidates.iter().map(|k| (*k, first[*k])).collect();
+            loop {
+                let literals: Vec<(GroundAtom, bool)> =
+                    proposals.iter().map(|(k, v)| (fact(*k), *v)).collect();
+                match e.plan_contradiction(&path, &literals).unwrap() {
+                    Search::Exists(w) => {
+                        let values = on(&w);
+                        proposals.retain(|(k, v)| values[*k] == *v);
+                    }
+                    Search::None => break,
+                    other => panic!("inconclusive reference question: {other:?}"),
+                }
+            }
+            looped = proposals.into_iter().collect();
+        }
+        assert_eq!(got, looped);
+        unreachable += runs.is_empty() as usize;
+        constant += got.len();
+        varying += (!runs.is_empty() && got.len() < candidates.len()) as usize;
+    }
+    assert!(unreachable > 0 && constant > 0 && varying > 0);
 }
