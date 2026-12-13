@@ -1,7 +1,7 @@
 #[allow(dead_code)]
 mod support;
 use serde_json::{json, Value};
-use support::apply_edits;
+use support::{apply_edits, try_apply_edits};
 
 fn edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> Value {
     json!({"range":{"start":{"line":start.0,"character":start.1},
@@ -29,13 +29,22 @@ fn applies_unsorted_edits_using_original_utf16_positions_and_preserves_line_endi
 
 #[test]
 fn rejects_invalid_utf16_positions_reversed_ranges_and_overlaps() {
-    for edits in [
-        vec![edit((0, 1), (0, 2), "x")], // inside the emoji's surrogate pair
-        vec![edit((1, 0), (1, 0), "x")], // nonexistent line
-        vec![edit((0, 99), (0, 99), "x")], // beyond line end
-        vec![edit((0, 3), (0, 2), "x")],
-        vec![edit((0, 0), (0, 3), "x"), edit((0, 2), (0, 4), "y")],
+    for (edits, error) in [
+        (
+            vec![edit((0, 1), (0, 2), "x")],
+            "position splits a UTF-16 surrogate pair",
+        ),
+        (vec![edit((1, 0), (1, 0), "x")], "line outside document"),
+        (
+            vec![edit((0, 99), (0, 99), "x")],
+            "column past end of document",
+        ),
+        (vec![edit((0, 3), (0, 2), "x")], "reversed edit range"),
+        (
+            vec![edit((0, 0), (0, 3), "x"), edit((0, 2), (0, 4), "y")],
+            "overlapping edits",
+        ),
     ] {
-        assert!(std::panic::catch_unwind(|| apply_edits("😀ab", &edits)).is_err());
+        assert_eq!(try_apply_edits("😀ab", &edits), Err(error));
     }
 }

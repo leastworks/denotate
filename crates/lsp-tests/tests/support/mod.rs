@@ -16,6 +16,12 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// Reject invalid ranges instead of letting a malformed server edit pass a test.
 #[allow(dead_code)] // This support module is compiled into each integration test.
 pub fn apply_edits(text: &str, edits: &[Value]) -> String {
+    try_apply_edits(text, edits).unwrap_or_else(|e| panic!("invalid edit: {e}"))
+}
+
+/// `apply_edits` reporting the first invalid edit instead of panicking.
+#[allow(dead_code)]
+pub fn try_apply_edits(text: &str, edits: &[Value]) -> Result<String, &'static str> {
     let mut lines = vec![0];
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -34,44 +40,49 @@ pub fn apply_edits(text: &str, edits: &[Value]) -> String {
         }
     }
     let offset = |position: &Value| {
-        let line = position["line"].as_u64().expect("line number") as usize;
-        let column = position["character"].as_u64().expect("UTF-16 column") as usize;
-        let start = *lines.get(line).expect("line outside document");
+        let line = position["line"].as_u64().ok_or("line number")? as usize;
+        let column = position["character"].as_u64().ok_or("UTF-16 column")? as usize;
+        let start = *lines.get(line).ok_or("line outside document")?;
         let mut units = 0;
         for (byte, ch) in text[start..].char_indices() {
             if units == column {
-                return start + byte;
+                return Ok(start + byte);
             }
-            assert!(ch != '\r' && ch != '\n', "column past end of line");
+            if ch == '\r' || ch == '\n' {
+                return Err("column past end of line");
+            }
             units += ch.len_utf16();
-            assert!(units <= column, "position splits a UTF-16 surrogate pair");
+            if units > column {
+                return Err("position splits a UTF-16 surrogate pair");
+            }
         }
-        assert_eq!(units, column, "column past end of document");
-        text.len()
+        if units != column {
+            return Err("column past end of document");
+        }
+        Ok(text.len())
     };
-    let mut ranges: Vec<_> = edits
+    let mut ranges = edits
         .iter()
         .map(|edit| {
-            let start = offset(&edit["range"]["start"]);
-            let end = offset(&edit["range"]["end"]);
-            assert!(start <= end, "reversed edit range");
-            (
-                start,
-                end,
-                edit["newText"].as_str().expect("edit replacement"),
-            )
+            let start = offset(&edit["range"]["start"])?;
+            let end = offset(&edit["range"]["end"])?;
+            if start > end {
+                return Err("reversed edit range");
+            }
+            let replacement = edit["newText"].as_str().ok_or("edit replacement")?;
+            Ok((start, end, replacement))
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     // Stable order preserves the supplied order for insertions at one position.
     ranges.sort_by_key(|(start, end, _)| (*start, *end));
-    for pair in ranges.windows(2) {
-        assert!(pair[0].1 <= pair[1].0, "overlapping edits");
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err("overlapping edits");
     }
     let mut result = text.to_owned();
     for (start, end, replacement) in ranges.into_iter().rev() {
         result.replace_range(start..end, replacement);
     }
-    result
+    Ok(result)
 }
 
 pub fn root() -> PathBuf {
