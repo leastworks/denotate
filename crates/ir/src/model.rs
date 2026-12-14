@@ -64,6 +64,10 @@ pub enum ConstructionError {
         input: RelationId,
         reason: &'static str,
     },
+    InvalidTiming {
+        relation: RelationId,
+        reason: &'static str,
+    },
     DuplicateReference {
         verification: String,
         reference: OccurrenceId,
@@ -124,6 +128,12 @@ pub struct Relation {
     pub input_domain: Option<RelationId>,
     /// Assignment cardinality in the declared input universe.
     pub input_cardinality: Option<InputCardinality>,
+    /// Used only to order steps: each ground fact has one value on every
+    /// permitted input, which the checker verifies before relying on it.
+    pub precedence: bool,
+    /// An input that exists only once a call has run, so a read of it waits
+    /// for the call's guard.
+    pub result: bool,
 }
 
 /// Names identify variables within a rule, never across rules. Reusing a Term
@@ -700,6 +710,8 @@ impl Corpus {
                 parameters,
                 input_domain: None,
                 input_cardinality: None,
+                precedence: false,
+                result: false,
             },
         );
         self.occurrences.insert(id.into());
@@ -754,6 +766,8 @@ impl Corpus {
                 parameters: vec![],
                 input_domain: None,
                 input_cardinality: None,
+                precedence: false,
+                result: false,
             },
         );
         self.generated_relations.insert(id);
@@ -1151,6 +1165,38 @@ impl Corpus {
         let group_by = self.group_columns(input, group_by)?;
         self.relations.get_mut(&input).unwrap().input_cardinality =
             Some(InputCardinality { kind, group_by });
+        Ok(())
+    }
+
+    /// Declare a derived relation as a precedence relation.
+    pub fn declare_precedence(&mut self, relation: RelationId) -> Result<()> {
+        let r = self
+            .relation(relation)
+            .ok_or(ConstructionError::UnknownRelation(relation))?;
+        let invalid = |reason| ConstructionError::InvalidTiming { relation, reason };
+        if r.role != RelationRole::Derived {
+            return Err(invalid("precedence belongs on a derived relation"));
+        }
+        if r.precedence {
+            return Err(invalid("only one precedence declaration per relation"));
+        }
+        self.relations.get_mut(&relation).unwrap().precedence = true;
+        Ok(())
+    }
+
+    /// Declare an input as a call's result.
+    pub fn declare_result(&mut self, relation: RelationId) -> Result<()> {
+        let r = self
+            .relation(relation)
+            .ok_or(ConstructionError::UnknownRelation(relation))?;
+        let invalid = |reason| ConstructionError::InvalidTiming { relation, reason };
+        if r.role != RelationRole::Input {
+            return Err(invalid("result belongs on an input"));
+        }
+        if r.result {
+            return Err(invalid("only one result declaration per input"));
+        }
+        self.relations.get_mut(&relation).unwrap().result = true;
         Ok(())
     }
 

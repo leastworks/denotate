@@ -22,6 +22,11 @@ pub(crate) struct Atom {
     pub terms: Vec<Term>,
     pub span: Range<usize>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Timing {
+    Precedence,
+    Result,
+}
 #[derive(Clone, Debug)]
 pub(crate) enum Decl {
     Sort(Name),
@@ -32,6 +37,8 @@ pub(crate) enum Decl {
         Vec<(Name, Name)>,
         Option<Name>,
         Option<(denotate_ir::Cardinality, Vec<Name>)>,
+        /// Declared `precedence` or `result`.
+        Option<Timing>,
     ),
     Rule(Atom, Vec<(bool, Atom)>),
     Contract {
@@ -531,6 +538,11 @@ fn scope(
                             Ok((kind, columns))
                         })
                         .transpose()?,
+                    node.child_by_field_name("timing")
+                        .map(|n| match text(source, n) {
+                            "precedence" => Timing::Precedence,
+                            _ => Timing::Result,
+                        }),
                 )
             }
             "statement" => {

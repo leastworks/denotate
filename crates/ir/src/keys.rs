@@ -190,6 +190,8 @@ pub struct RelationSchema {
     pub input: bool,
     pub input_domain: Option<RelationKey>,
     pub input_cardinality: Option<crate::InputCardinality>,
+    pub precedence: bool,
+    pub result: bool,
     pub parameters: Vec<(Arc<str>, SortKey)>,
 }
 
@@ -284,6 +286,8 @@ impl SemanticKeys {
         self.relation(relation.id)?;
         Ok(RelationSchema {
             input_cardinality: relation.input_cardinality.clone(),
+            precedence: relation.precedence,
+            result: relation.result,
             input: relation.role == RelationRole::Input,
             input_domain: relation
                 .input_domain

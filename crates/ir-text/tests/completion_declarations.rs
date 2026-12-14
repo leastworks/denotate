@@ -372,3 +372,50 @@ fn unsupported_library_verification_has_a_labeled_fallback_and_related_hypothesi
     assert!(shown.diagnostics[0].fallback);
     assert_eq!(shown.diagnostics[0].related.len(), 1);
 }
+
+#[test]
+fn precedence_round_trips_and_belongs_on_a_derived_relation() {
+    let p = single(
+        "input raw(); relation ready() precedence; ready() :- raw(); ready() :- !raw(); verification v {semantics:completion; assumptions:[]; obligations:[];}",
+    );
+    let ready = p.corpus.relations().find(|r| r.name == "ready").unwrap();
+    assert!(ready.precedence);
+    assert!(
+        !p.corpus
+            .relations()
+            .find(|r| r.name == "raw")
+            .unwrap()
+            .precedence
+    );
+    roundtrip(&p);
+    let source = SourceFile::new("file:///program.den", 1, "input raw() precedence;");
+    let error = load(
+        &ProgramMembership::single("root", [source.uri.clone()]),
+        &[source],
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("precedence belongs on a derived relation"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn result_round_trips_and_belongs_on_an_input() {
+    let p = single(
+        "input raw() result; relation r(); r() :- raw(); verification v {semantics:completion; assumptions:[]; obligations:[];}",
+    );
+    let raw = p.corpus.relations().find(|r| r.name == "raw").unwrap();
+    assert!(raw.result && !raw.precedence);
+    roundtrip(&p);
+    let source = SourceFile::new("file:///program.den", 1, "relation r() result;");
+    let error = load(
+        &ProgramMembership::single("root", [source.uri.clone()]),
+        &[source],
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("result belongs on an input"),
+        "{error:?}"
+    );
+}

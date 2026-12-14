@@ -280,6 +280,9 @@ pub struct Engine {
     decisions: Option<BTreeSet<RelationId>>,
     selection: Vec<(denotate_ir::ObligationId, denotate_ir::Requirement)>,
     notices: BTreeSet<denotate_ir::NoticeId>,
+    /// Certified constants substituted in this engine's plan questions (see
+    /// `Engine::with_constants`), by atom index.
+    constants: Arc<BTreeMap<usize, bool>>,
 }
 
 fn inconclusive(error: CheckError) -> Result<Inconclusive> {
@@ -456,6 +459,7 @@ impl Engine {
                 .map(|id| (*id, corpus.obligation(*id).unwrap().requirement.clone()))
                 .collect(),
             notices: declaration.notices.iter().copied().collect(),
+            constants: Arc::default(),
         })
     }
 

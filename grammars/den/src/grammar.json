@@ -515,6 +515,31 @@
           "type": "CHOICE",
           "members": [
             {
+              "type": "FIELD",
+              "name": "timing",
+              "content": {
+                "type": "CHOICE",
+                "members": [
+                  {
+                    "type": "STRING",
+                    "value": "precedence"
+                  },
+                  {
+                    "type": "STRING",
+                    "value": "result"
+                  }
+                ]
+              }
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
               "type": "SYMBOL",
               "name": "location"
             },

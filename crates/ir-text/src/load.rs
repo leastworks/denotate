@@ -1,6 +1,6 @@
 use crate::{
     Diagnostic, ProgramMembership, Result, SourceFile,
-    ast::{self, Atom as AstAtom, Decl, Name, Scope, Statement, namespace_key},
+    ast::{self, Atom as AstAtom, Decl, Name, Scope, Statement, Timing, namespace_key},
     error,
 };
 use denotate_check::{CheckRequest, Domains, Limits};
@@ -115,6 +115,7 @@ fn ir_construction<T>(
             ConstructionError::UnknownSort(_) => "Unknown sort in IR construction".into(),
             ConstructionError::UnknownConstant(_) => "Unknown constant in IR construction".into(),
             ConstructionError::InvalidInputCardinality { reason, .. } => reason.to_string(),
+            ConstructionError::InvalidTiming { reason, .. } => reason.to_string(),
             ConstructionError::InvalidHypothesis(_) => {
                 "Hypothesis must be a zero-arity relation".into()
             }
@@ -625,7 +626,7 @@ pub fn load_with_resolver(
                         b.origin(m, id, n.span.clone())?;
                     }
                 }
-                Decl::Relation(n, input, parameters, _, _) => {
+                Decl::Relation(n, input, parameters, _, _, _) => {
                     let lookup = (module.clone(), n.text.clone(), n.generated);
                     if b.relations.contains_key(&lookup) {
                         return Err(diagnostic(
@@ -712,7 +713,7 @@ pub fn load_with_resolver(
     let mut input_domain_sites = BTreeMap::new();
     for m in &scopes {
         for s in &m.statements {
-            if let Decl::Relation(n, _, _, Some(provider), _) = &s.decl {
+            if let Decl::Relation(n, _, _, Some(provider), _, _) = &s.decl {
                 let input = b.relation(m, n)?;
                 let provider_id = b.relation(m, provider)?;
                 ir_construction(
@@ -727,7 +728,7 @@ pub fn load_with_resolver(
     }
     for m in &scopes {
         for s in &m.statements {
-            if let Decl::Relation(n, _, _, _, Some((kind, columns))) = &s.decl {
+            if let Decl::Relation(n, _, _, _, Some((kind, columns)), _) = &s.decl {
                 let input = b.relation(m, n)?;
                 ir_construction(
                     m,
@@ -739,6 +740,14 @@ pub fn load_with_resolver(
                     ),
                     &b.program.corpus,
                 )?;
+            }
+            if let Decl::Relation(n, _, _, _, _, Some(timing)) = &s.decl {
+                let relation = b.relation(m, n)?;
+                let declared = match timing {
+                    Timing::Precedence => b.program.corpus.declare_precedence(relation),
+                    Timing::Result => b.program.corpus.declare_result(relation),
+                };
+                ir_construction(m, n.span.clone(), declared, &b.program.corpus)?;
             }
         }
     }

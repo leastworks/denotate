@@ -92,6 +92,16 @@ impl<'p> ConeIndex<'p> {
         roots: impl IntoIterator<Item = GroundAtom>,
         budget: &mut Budget<'_>,
     ) -> Result<DependencyCone> {
+        self.build_stopping(roots, |_| false, budget)
+    }
+    /// The cone of `roots`, entering no producer of a fact `stop` accepts:
+    /// such a fact is a member with no rules of its own.
+    pub(crate) fn build_stopping(
+        &self,
+        roots: impl IntoIterator<Item = GroundAtom>,
+        stop: impl Fn(&GroundAtom) -> bool,
+        budget: &mut Budget<'_>,
+    ) -> Result<DependencyCone> {
         let mut cone = DependencyCone {
             roots: BTreeSet::new(),
             facts: BTreeSet::new(),
@@ -117,6 +127,9 @@ impl<'p> ConeIndex<'p> {
                     budget.tick("dependency cones")?;
                     cone.blocked_by.insert(*root);
                 }
+            }
+            if stop(&fact) {
+                continue;
             }
             self.each_producer(&fact, |rule| {
                 budget.tick("dependency cones")?;

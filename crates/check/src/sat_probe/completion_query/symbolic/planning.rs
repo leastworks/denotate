@@ -953,6 +953,26 @@ impl Engine {
         e.limits.work_pool = Some(crate::WorkPool::new(work));
         e
     }
+    /// This engine with certified precedence constants substituted in its
+    /// plan questions: each fact keeps its value and no equation, and cones
+    /// stop there. Only for value questions whose models may come from a
+    /// larger family (see plan 010, precedence relations).
+    pub fn with_constants(&self, constants: &[(GroundAtom, bool)]) -> Result<Engine> {
+        let mut map = BTreeMap::new();
+        for (a, v) in constants {
+            let i = *self
+                .program
+                .atom_index
+                .get(a)
+                .ok_or(CheckError::InvalidRequest(
+                    "a substituted constant is not in the program",
+                ))?;
+            map.insert(i, *v);
+        }
+        let mut e = self.clone();
+        e.constants = Arc::new(map);
+        Ok(e)
+    }
     /// This engine's per-question solve allowance.
     pub fn planning_solves(&self) -> usize {
         self.config.max_solves

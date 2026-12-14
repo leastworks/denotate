@@ -65,7 +65,7 @@ verify: test-crates test-scorecards test-den test-dsl-lsp test-dsl-extension tes
 verify-planner:
     cargo +1.93.0 test --locked -p denotate-plan
     cargo +1.93.0 test --locked -p denotate-check completion_query
-    cargo +1.93.0 test --locked -p denotate-ir-text --example plan --test completion_flow --test completion_classification --test completion_layer_one --test completion_plans --test completion_recorded --test completion_planning --test completion_declarations --test guarded_schema_plans
+    cargo +1.93.0 test --locked -p denotate-ir-text --example plan --test completion_flow --test completion_precedence --test completion_classification --test completion_layer_one --test completion_plans --test completion_recorded --test completion_planning --test completion_declarations --test guarded_schema_plans
     node --test --test-name-pattern='guarded schema plan' scripts/benchmark-tests/zoo.test.mjs
     cargo +1.93.0 fmt --all --check
 

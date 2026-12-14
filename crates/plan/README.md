@@ -270,6 +270,26 @@ targets only the remaining facts. If discovery covered exactly the component's
 scope, its proved agreements can be installed directly. In validation mode
 installation still requires a successful ordinary totality check.
 
+**Precedence relations.** Facts of relations declared `precedence` order steps
+only. Before scheduling, one checker question certifies that each has one value
+in every interpretation of its own cone on every permitted input. Anything less
+blocks the plan in both modes. Forcing, discovery, check 1 and ranking probes
+then substitute these constants; totality, existence, check 2, classification
+and trace checks keep the original equations. A proof found on the substituted
+equations is installed only once the original scope has an interpretation on a
+run of the path. The facts stay out of the value cycles, proof targets and
+splits, and are settled only by computation. Call literals are the values that
+follow from a precedence fact on the way to the guard of a guarded read: a body
+on that route that reads an input declared `result`, judged per body. Values
+after it keep their proofs. With no result declared, every body on the route
+that reads an input is a guarded read, and the route continues past it. Proofs and
+choices under H never settle a call literal, and the reference interpreter
+rejects a plan that does. A split that lets a precedence fact be computed counts
+as progress. A path blocked with every split tried, whose open facts still wait
+on each other through a precedence fact, is reported as `CannotSequence`; at a
+split limit, or when the candidate cap dropped a candidate, the block stays a
+search limit.
+
 **Fixes and split ranking.** Before split trials, the computed candidates of the
 current turn are tested together, in one question on one encoding: one run
 reaching the path proposes each value, and each further run whose computation

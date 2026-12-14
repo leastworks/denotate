@@ -235,6 +235,37 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
         } => {
             json!({"state":"inconclusive","question":question,"phase":cause.phase,"resource":cause.resource,"path":path_json(&path)})
         }
+        Problem::Precedence {
+            varies,
+            empty,
+            unresolved,
+            cutoff,
+        } => {
+            let varies = varies
+                .into_iter()
+                .map(|(fact, t, f)| {
+                    Ok(json!({"fact":denotate_plan::atom_json(&fact),"whenTrue":observation(&t)?,"whenFalse":observation(&f)?}))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut row = json!({"state":if cutoff.is_some() { "inconclusive" } else { "unresolved" },"code":"plan-precedence-uncertified","varies":varies,"empty":atoms(&empty),"unresolved":atoms(&unresolved)});
+            if let Some(c) = cutoff {
+                row["question"] = json!("precedence constancy");
+                row["phase"] = json!(c.phase);
+                row["resource"] = json!(c.resource);
+            }
+            row
+        }
+        Problem::CannotSequence { path, facts, rules } => {
+            let mut sources = denotate_ir_text::origins::SourceIndex::new(&p.sources);
+            let rules = rules
+                .into_iter()
+                .map(|(fact, rule)| {
+                    Ok(json!({"fact":denotate_plan::atom_json(&fact),
+                        "origins":origins_json(p, &mut sources, &std::collections::BTreeSet::from([rule]))?}))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            json!({"state":"unresolved","code":"plan-cannot-sequence","path":path_json(&path),"facts":atoms(&facts),"rules":rules})
+        }
         Problem::Blocked {
             path,
             facts,

@@ -89,6 +89,10 @@ pub struct Plan {
     hypothesis: Option<AtomKey>,
     inputs: BTreeSet<AtomKey>,
     facts: BTreeSet<AtomKey>,
+    /// Facts of precedence relations, settled only by computation.
+    precedence: BTreeSet<AtomKey>,
+    /// Values only computation after a wait may give (call literals).
+    waits: BTreeSet<(AtomKey, bool)>,
     root: Block,
     oracle_calls: usize,
 }
@@ -102,6 +106,14 @@ impl Plan {
     /// Every derived fact of the program.
     pub fn facts(&self) -> &BTreeSet<AtomKey> {
         &self.facts
+    }
+    /// Facts of precedence relations: settled only by computation.
+    pub fn precedence(&self) -> &BTreeSet<AtomKey> {
+        &self.precedence
+    }
+    /// Values only computation after a wait may give (call literals).
+    pub fn waits(&self) -> &BTreeSet<(AtomKey, bool)> {
+        &self.waits
     }
     pub fn root(&self) -> &Block {
         &self.root
@@ -242,6 +254,30 @@ pub enum Problem {
         path: PathFacts,
         differing: Vec<AtomKey>,
         observation: denotate_check::Observation,
+    },
+    /// No order exists on this path: once scheduling and splits were
+    /// exhausted, its open facts still wait on each other through a
+    /// precedence fact (like a DSL compiler's "cannot sequence"). `facts`
+    /// are the cycle's members and `rules` their live rules on the path.
+    CannotSequence {
+        path: PathFacts,
+        facts: Vec<AtomKey>,
+        rules: Vec<(AtomKey, RuleKey)>,
+    },
+    /// The declared precedence facts are not certified constant, so no plan
+    /// is exported. `varies` gives an input with an interpretation of the
+    /// fact's own cone making it true, then false; `empty` facts have no
+    /// interpretation on any permitted input; `unresolved` facts were not
+    /// decided before `cutoff`.
+    Precedence {
+        varies: Vec<(
+            AtomKey,
+            denotate_check::Observation,
+            denotate_check::Observation,
+        )>,
+        empty: Vec<AtomKey>,
+        unresolved: Vec<AtomKey>,
+        cutoff: Option<Inconclusive>,
     },
 }
 /// A step of the build, timed from its start (a measurement, never a test
@@ -390,6 +426,10 @@ struct Fact {
     ground: GroundAtom,
     input: bool,
     designated: bool,
+    /// Of a precedence relation: a constant used only to order steps.
+    precedence: bool,
+    /// An input declared a call's result.
+    result: bool,
     rules: Vec<(Vec<(A, bool)>, usize)>,
     readers: Vec<A>,
 }
@@ -582,6 +622,8 @@ struct Flow<'e> {
     halted: bool,
     /// The last shortlist: frontier premises, and candidates before the cap.
     shortlist: (usize, usize),
+    /// A shortlist in the current path context dropped a split candidate.
+    truncated: bool,
     /// The last ranking probes (B1) and the path context they were asked
     /// in: each probed candidate's weight resolved on its true and false
     /// arms, `None` where the probe gave no answer.
@@ -590,6 +632,13 @@ struct Flow<'e> {
         (usize, usize, usize, usize),
         Vec<(A, [Option<usize>; 2])>,
     )>,
+    /// The engine for value questions: the certified precedence constants
+    /// substituted, or `None` with no precedence facts declared.
+    values: Option<q::Engine>,
+    /// Call literals: a value a fact takes only once a precedence fact is
+    /// computed, on a route to the guard of a timed input read. Only rule
+    /// evaluation may settle a fact to such a value.
+    waits: BTreeSet<(A, bool)>,
 }
 
 impl Planner<'_> {
@@ -765,6 +814,12 @@ impl Planner<'_> {
                 ground: a.clone(),
                 input,
                 designated: !input && designated(a)?,
+                precedence: !input
+                    && self
+                        .corpus
+                        .relation(a.relation)
+                        .is_some_and(|r| r.precedence),
+                result: input && self.corpus.relation(a.relation).is_some_and(|r| r.result),
                 rules: vec![],
                 readers: vec![],
             });
@@ -846,7 +901,10 @@ impl Planner<'_> {
             trials: (0, std::time::Duration::ZERO),
             halted: false,
             shortlist: (0, 0),
+            truncated: false,
             probed: None,
+            values: None,
+            waits: BTreeSet::new(),
         };
         let build = self.schedule(&mut flow)?;
         // A diagnostic may use remaining work after the verdict has been
@@ -885,6 +943,11 @@ impl Planner<'_> {
         );
         if let Err(e) = flow.probe() {
             return flow.stopped(e);
+        }
+        if flow.problems.is_empty() {
+            if let Err(e) = flow.certify_precedence(self.corpus) {
+                return flow.stopped(e);
+            }
         }
         if !flow.problems.is_empty() {
             return Ok(Build::Problems(std::mem::take(&mut flow.problems)));
@@ -937,6 +1000,17 @@ impl Planner<'_> {
                 .filter(|f| !f.input)
                 .map(|f| f.key.clone())
                 .collect(),
+            precedence: flow
+                .facts
+                .iter()
+                .filter(|f| f.precedence)
+                .map(|f| f.key.clone())
+                .collect(),
+            waits: flow
+                .waits
+                .iter()
+                .map(|(a, v)| (flow.facts[*a].key.clone(), *v))
+                .collect(),
             root,
             oracle_calls: flow.calls,
         }))
@@ -986,6 +1060,7 @@ impl Flow<'_> {
     }
     /// The loop on one path. `None`: a problem was recorded.
     fn plan(&mut self, mut s: State, mut steps: Vec<Step>, depth: usize) -> Result<Option<Block>> {
+        let mut shortlist_context = None;
         loop {
             self.mark(&s);
             let propagated = self.propagate(&mut s, &mut steps)?;
@@ -1039,6 +1114,13 @@ impl Flow<'_> {
             } else {
                 None
             };
+            // Frontier, downstream and resumed turns all contribute to the
+            // same decision until a fact or a path constraint changes.
+            let context = s.context_key();
+            if shortlist_context != Some(context) {
+                self.truncated = false;
+                shortlist_context = Some(context);
+            }
             // B2: computed premises of the current turn that are constant on
             // every run reaching this path are fixed together, without a
             // branch and without depth, also at a split limit.
@@ -1653,10 +1735,17 @@ impl Flow<'_> {
     }
     /// Scheduling questions use the invocation deadline without a planner
     /// time slice. The checker retains its own counted and elapsed limits.
+    /// The checker for a value question: forcing and discovery may use the
+    /// certified precedence constants; existence, totality, check 2,
+    /// classification and trace questions keep the original equations.
+    fn value_questions(&self) -> q::Engine {
+        self.questions_on(self.values.as_ref().unwrap_or(self.engine))
+    }
     fn questions(&self) -> q::Engine {
-        let e = self
-            .engine
-            .planning_probe(usize::MAX, Instant::now() + self.remaining());
+        self.questions_on(self.engine)
+    }
+    fn questions_on(&self, engine: &q::Engine) -> q::Engine {
+        let e = engine.planning_probe(usize::MAX, Instant::now() + self.remaining());
         match self.options.question_work {
             Some(work) => e.with_work_pool(work),
             None => e,
@@ -1716,10 +1805,163 @@ impl Flow<'_> {
             .filter_map(|a| self.index.get(a).map(|i| self.facts[*i].key.clone()))
             .collect()
     }
-    /// The classification questions over every permitted assignment, on a
-    /// small share of the solve allowance. A witness is reported at once; a
-    /// conclusive answer covers every path; a cutoff leaves the question to
-    /// each complete or rejecting path, on the assignments reaching it.
+    /// Certify the declared precedence facts constant in one question before
+    /// any value question substitutes them. Anything short of a complete
+    /// certificate blocks export, in both lowering modes.
+    fn certify_precedence(&mut self, corpus: &denotate_ir::Corpus) -> Result<()> {
+        let facts: Vec<GroundAtom> = self
+            .facts
+            .iter()
+            .filter(|f| f.precedence)
+            .map(|f| f.ground.clone())
+            .collect();
+        if facts.is_empty() {
+            return Ok(());
+        }
+        self.call("precedence constancy")?;
+        let answer = self.questions().plan_constancy(&facts)?;
+        self.event(format!(
+            "precedence constancy: {} constant, {} vary, {} empty, {} unresolved, {} solves",
+            answer.constant.len(),
+            answer.varies.len(),
+            answer.empty.len(),
+            answer.unresolved.len(),
+            answer.solves
+        ));
+        if answer.certified() {
+            self.values = Some(self.engine.with_constants(&answer.constant)?);
+            let constants = answer
+                .constant
+                .iter()
+                .map(|(a, v)| Ok((self.index(a)?, *v)))
+                .collect::<Result<Vec<_>>>()?;
+            let has_declared_results = corpus.relations().any(|r| r.result);
+            self.waits = self.call_literals(&constants, has_declared_results)?;
+            self.event(format!("{} call literals", self.waits.len()));
+            return Ok(());
+        }
+        let key = |a: &GroundAtom| self.facts[self.index[a]].key.clone();
+        self.record(Problem::Precedence {
+            varies: answer
+                .varies
+                .iter()
+                .map(|(a, t, f)| (key(a), t.clone(), f.clone()))
+                .collect(),
+            empty: answer.empty.iter().map(key).collect(),
+            unresolved: answer.unresolved.iter().map(key).collect(),
+            cutoff: answer.cutoff,
+        });
+        Ok(())
+    }
+    /// The literals each value of which follows a wait. From each precedence
+    /// fact's constant, a literal reaches a reader's head through any body
+    /// reading it: the head is true once that body holds (the literal
+    /// agrees with the body's sign) and false once the wait kills the body.
+    /// A guarded read is a body on a route that reads a declared result,
+    /// judged per body, and the walk stops there: values after it keep their
+    /// proofs. With no result declared, any input may be one: every body
+    /// that reads an input is a guarded read and the walk continues through
+    /// it. The call literals are the route's literals that lead to a guarded
+    /// read's guard.
+    fn call_literals(
+        &mut self,
+        constants: &[(A, bool)],
+        has_declared_results: bool,
+    ) -> Result<BTreeSet<(A, bool)>> {
+        let reads = |flow: &Self, body: &[(A, bool)]| {
+            body.iter().any(|(x, _)| {
+                flow.facts[*x].input && (flow.facts[*x].result || !has_declared_results)
+            })
+        };
+        let mut route: BTreeSet<(A, bool)> = constants.iter().copied().collect();
+        let mut from: BTreeMap<(A, bool), Vec<(A, bool)>> = BTreeMap::new();
+        let mut stack: Vec<(A, bool)> = constants.to_vec();
+        let mut guarded = BTreeSet::new();
+        while let Some((p, v)) = stack.pop() {
+            for &h in &self.facts[p].readers {
+                if self.facts[h].precedence {
+                    continue;
+                }
+                self.work.tick(self.facts[h].rules.len() + 1)?;
+                for (k, (body, _)) in self.facts[h].rules.iter().enumerate() {
+                    if !body.iter().any(|(b, _)| *b == p) {
+                        continue;
+                    }
+                    if reads(self, body) {
+                        guarded.insert((h, k));
+                        if has_declared_results {
+                            continue;
+                        }
+                    }
+                    for &(b, positive) in body {
+                        if b != p {
+                            continue;
+                        }
+                        let next = (h, v == positive);
+                        from.entry(next).or_default().push((p, v));
+                        if route.insert(next) {
+                            stack.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        let mut stack = vec![];
+        for (h, k) in guarded {
+            self.work.tick(self.facts[h].rules[k].0.len())?;
+            stack.extend(
+                self.facts[h].rules[k]
+                    .0
+                    .iter()
+                    .copied()
+                    .filter(|l| route.contains(l)),
+            );
+        }
+        let mut calls = BTreeSet::new();
+        while let Some(l) = stack.pop() {
+            self.work.tick(1)?;
+            if calls.insert(l) {
+                stack.extend(from.get(&l).into_iter().flatten().copied());
+            }
+        }
+        calls.retain(|(a, _)| !self.facts[*a].precedence);
+        Ok(calls)
+    }
+    /// With precedence constants substituted, one interpretation of the
+    /// original question's scope on a run of the path, so that a proof
+    /// found on the reduced equations is not witnessed by their models
+    /// alone. Without substitution the proof's own model is the witness.
+    fn original_witness(
+        &mut self,
+        s: &State,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: PlanHypothesis,
+    ) -> Result<std::result::Result<(), Unsettled>> {
+        if self.values.is_none() {
+            return Ok(Ok(()));
+        }
+        self.ask("plan_exists (original witness)", s)?;
+        Ok(
+            match self
+                .questions()
+                .plan_exists(path, scope, literals, hypothesis)?
+            {
+                Search::Exists(_) => Ok(()),
+                Search::None => Err(Unsettled::Unforced),
+                Search::Inconclusive(c) => Err(Unsettled::Inconclusive(self.soft(c)?)),
+                Search::NotAnalysed => unreachable!(),
+            },
+        )
+    }
+    /// A proof, fix or choice under H may settle `a` to `value`: never a
+    /// precedence fact, and never a call literal.
+    fn may_prove(&self, a: A, value: bool) -> bool {
+        !self.facts[a].precedence && !self.waits.contains(&(a, value))
+    }
+    /// Probe classification on every permitted assignment. A cutoff leaves
+    /// the question to each complete or rejecting path.
     fn probe(&mut self) -> Result<()> {
         if self.hypothesis.is_none() {
             return Ok(());
@@ -1956,7 +2198,7 @@ impl Flow<'_> {
         s.acceptance_asked = true;
         let path = self.path(s)?;
         for value in [true, false] {
-            if !value && s.known[h].is_some() {
+            if !value && (s.known[h].is_some() || !self.may_prove(h, true)) {
                 break;
             }
             self.ask("plan_hypothesis", s)?;
@@ -2012,6 +2254,34 @@ impl Flow<'_> {
                     }
                     None => return Err(e),
                 },
+            }
+        }
+        if stop.is_none() && self.values.is_some() && reason == Blocked::NoSplit && !self.truncated
+        {
+            // With every split tried, a cycle of live waits through a
+            // precedence fact cannot be ordered on this path. At a split
+            // limit, or with candidates cut from the shortlist, the block
+            // stays a search limit.
+            let waiting = self
+                .open_graph(s, true)?
+                .into_iter()
+                .filter(|g| g.iter().any(|a| self.facts[*a].precedence))
+                .find(|g| self.is_cycle(s, g));
+            if let Some(cycle) = waiting {
+                let mut rules = vec![];
+                for &a in &cycle {
+                    for (body, source) in &self.facts[a].rules {
+                        if !self.dead(s, body) {
+                            rules.push((self.facts[a].key.clone(), self.sources[*source].clone()));
+                        }
+                    }
+                }
+                self.record(Problem::CannotSequence {
+                    path: self.path_facts(s),
+                    facts: cycle.iter().map(|a| self.facts[*a].key.clone()).collect(),
+                    rules,
+                });
+                return Ok(());
             }
         }
         let open: Vec<A> = (0..self.facts.len())
@@ -2428,8 +2698,20 @@ impl Flow<'_> {
     /// Open facts grouped by strongly connected component of their remaining
     /// rules, components that read no other open component first.
     fn open_components(&mut self, s: &State) -> Result<Vec<Vec<A>>> {
+        self.open_graph(s, false)
+    }
+    /// The open facts' strongly connected components over live rules. Value
+    /// questions see certified precedence facts as constants, so these
+    /// facts and their timing edges are left out unless `timing` asks for
+    /// the order of computation.
+    fn open_graph(&mut self, s: &State, timing: bool) -> Result<Vec<Vec<A>>> {
+        let substituted = !timing && self.values.is_some();
         let open: Vec<A> = (0..self.facts.len())
-            .filter(|a| !self.facts[*a].input && s.known[*a].is_none())
+            .filter(|a| {
+                !self.facts[*a].input
+                    && s.known[*a].is_none()
+                    && !(substituted && self.facts[*a].precedence)
+            })
             .collect();
         let local: BTreeMap<A, usize> = open.iter().enumerate().map(|(i, a)| (*a, i)).collect();
         let mut edges = vec![vec![]; open.len()];
@@ -2680,7 +2962,7 @@ impl Flow<'_> {
                 let all = self.grounds(&groups.concat());
                 self.ask("plan_forced (discovery)", s)?;
                 let started = Instant::now();
-                let found = self.questions().plan_discovery_with_patience(
+                let found = self.value_questions().plan_discovery_with_patience(
                     &path,
                     &all,
                     &assumed,
@@ -2777,7 +3059,7 @@ impl Flow<'_> {
                 self.ask("plan_forced", s)?;
                 self.asked_about("plan_forced", open.iter().map(|a| (*a, None)).collect());
                 asked.extend(open.iter().copied());
-                match self.questions().plan_forced(
+                match self.value_questions().plan_forced(
                     &path,
                     &targets,
                     &assumed,
@@ -2796,9 +3078,24 @@ impl Flow<'_> {
                     }
                 }
             }
+            // A call literal waits for its computation.
+            forced.retain(|(atom, value)| {
+                self.index
+                    .get(atom)
+                    .is_some_and(|a| self.may_prove(*a, *value))
+            });
             if forced.is_empty() {
                 // Why is asked only if a blocked path needs explaining.
                 s.failed.insert(key, Unsettled::Unforced);
+                continue;
+            }
+            // Forcing and discovery on the substituted equations cover every
+            // original interpretation, but their models may be the reduced
+            // family's only: one original interpretation must exist.
+            if let Err(why) =
+                self.original_witness(s, &path, &targets, &assumed, PlanHypothesis::Omitted)?
+            {
+                s.failed.insert(key, why);
                 continue;
             }
             // Totality in the component's scope is the lowering's promise:
@@ -2935,7 +3232,7 @@ impl Flow<'_> {
                 let targets: Vec<GroundAtom> =
                     open.iter().map(|a| self.facts[*a].ground.clone()).collect();
                 self.ask("plan_forced", s)?;
-                let found = match self.questions().plan_forced(
+                let found = match self.value_questions().plan_forced(
                     &path,
                     &[],
                     &self.literals(&s.assumed),
@@ -2963,6 +3260,7 @@ impl Flow<'_> {
             // candidate off the frontier follows its rules.
             if s.known[a].is_some()
                 || !open.contains(&a)
+                || !self.may_prove(a, value)
                 || s.attempted.get(&(a, value)) == Some(&s.order.len())
             {
                 continue;
@@ -2980,7 +3278,7 @@ impl Flow<'_> {
             // Check 1: some run of the path has an H-model, and all give L.
             self.ask("plan_forced", s)?;
             self.asked_about("check 1", vec![(a, Some(value))]);
-            match self.questions().plan_forced(
+            match self.value_questions().plan_forced(
                 &path,
                 scope,
                 &assumed,
@@ -2994,6 +3292,17 @@ impl Flow<'_> {
                 }
                 PathForced::Inconclusive(c) => {
                     self.soft(c)?;
+                    s.attempted.insert((a, value), s.order.len());
+                    continue;
+                }
+            }
+            // The positive part of check 1 needs an H-model in the original
+            // scope, not only in the substituted one.
+            let mut chosen = assumed.clone();
+            chosen.push((atom.clone(), value));
+            match self.original_witness(s, &path, scope, &chosen, PlanHypothesis::Holds)? {
+                Ok(()) => {}
+                Err(_) => {
                     s.attempted.insert((a, value), s.order.len());
                     continue;
                 }
@@ -3462,7 +3771,7 @@ impl Flow<'_> {
                     continue;
                 }
                 self.ask("plan_forced (guided)", &t)?;
-                match self.questions().plan_forced(
+                match self.value_questions().plan_forced(
                     &path,
                     &[],
                     &self.literals(&t.assumed),
@@ -3564,7 +3873,9 @@ impl Flow<'_> {
     /// split on H is its own classification step.
     fn candidates(&mut self, s: &State, frontier: &BTreeSet<A>, widened: bool) -> Result<Vec<A>> {
         let facts = &self.facts;
-        let eligible = |a: A| !facts[a].input && s.known[a] == Some(Known::Computed);
+        // A precedence fact is constant: splitting on it decides nothing.
+        let eligible =
+            |a: A| !facts[a].input && !facts[a].precedence && s.known[a] == Some(Known::Computed);
         // The frontier's computed premises by the live ground rules that
         // read them, each rule counted once, first encounter breaking ties,
         // so the cap cannot drop a widely read premise.
@@ -3601,6 +3912,7 @@ impl Flow<'_> {
         if !widened {
             self.shortlist = (frontier_premises, ranked.len());
             let mut candidates = ranked;
+            self.truncated |= candidates.len() > self.options.max_split_candidates;
             candidates.truncate(self.options.max_split_candidates);
             classification(&mut candidates);
             return Ok(candidates);
@@ -3650,6 +3962,7 @@ impl Flow<'_> {
             }
         }
         self.shortlist = (if turn { 0 } else { frontier_premises }, candidates.len());
+        self.truncated |= candidates.len() > self.options.max_split_candidates;
         candidates.truncate(self.options.max_split_candidates);
         if turn {
             classification(&mut candidates);
@@ -3754,9 +4067,10 @@ impl Flow<'_> {
                 let evaluated =
                     self.evaluate_from(&mut t, readers, &mut vec![], |work, n| work.tick(n));
                 *gain = s.open - t.open;
+                // A computed wait is progress, like a frontier fact.
                 *cycle = t.order[s.order.len()..]
                     .iter()
-                    .filter(|a| frontier.contains(a))
+                    .filter(|a| frontier.contains(a) || self.facts[**a].precedence)
                     .count();
                 // Undo: t is s again.
                 for a in t.order.drain(s.order.len()..) {
@@ -3778,7 +4092,7 @@ impl Flow<'_> {
                     })?;
                     let full_cycle = full.order[s.order.len()..]
                         .iter()
-                        .filter(|a| frontier.contains(a))
+                        .filter(|a| frontier.contains(a) || self.facts[**a].precedence)
                         .count();
                     assert_eq!(
                         (*gain, *cycle),
@@ -3931,7 +4245,7 @@ impl Flow<'_> {
                 let path = self.path(&t)?;
                 self.ask("plan_forced (ranking)", &t)?;
                 match self
-                    .questions()
+                    .value_questions()
                     .with_work_pool(self.options.ranking_probe_work)
                     .plan_forced(
                         &path,

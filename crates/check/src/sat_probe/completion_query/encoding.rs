@@ -316,6 +316,119 @@ pub(super) fn encode_shared(
     result
 }
 
+/// Every equation of `c` in force only while its head's activation literal
+/// is true, and activating a head activates its derived premises: assuming
+/// one atom's literal leaves exactly the equations of its own dependency cone
+/// in force, with every other derived atom free. One encoding thus answers
+/// questions with different scopes, each on its own cone. Returns the atom
+/// literals and the activation literal of every derived atom of `c`.
+pub(super) fn encode_activated(
+    c: &Cone,
+    cnf: &mut Cnf,
+    truth: Lit,
+    inputs: &[Lit],
+    b: &mut Budget<'_>,
+) -> Result<(Vec<Lit>, Vec<Option<Lit>>)> {
+    let fixed = fitting(c, b)?;
+    let mut vars = Vec::with_capacity(fixed.len());
+    for (i, value) in fixed.iter().enumerate() {
+        b.tick("completion activated encoding")?;
+        vars.push(match value {
+            _ if c.input[i] => inputs[i],
+            Some(true) => truth,
+            Some(false) => !truth,
+            None => cnf.var(b)?,
+        });
+    }
+    let mut active: Vec<Option<Lit>> = vec![None; vars.len()];
+    let mut activation = |i: usize, cnf: &mut Cnf, b: &mut Budget<'_>| -> Result<Lit> {
+        if let Some(l) = active[i] {
+            return Ok(l);
+        }
+        let l = cnf.var(b)?;
+        active[i] = Some(l);
+        Ok(l)
+    };
+    let mut producers = vec![Vec::new(); vars.len()];
+    let mut premises = BTreeSet::new();
+    for r in &c.rules {
+        b.charge(r.body.len() + 1, "completion activated encoding")?;
+        activation(r.head, cnf, b)?;
+        for (a, _) in &r.body {
+            if !c.input[*a] {
+                premises.insert((r.head, *a));
+            }
+        }
+        producers[r.head].push(&r.body);
+    }
+    for eq in &c.retained {
+        b.charge(eq.bodies.len() + 1, "completion activated encoding")?;
+        activation(eq.head, cnf, b)?;
+        for (a, _) in eq.bodies.iter().flatten() {
+            if !c.input[*a] {
+                premises.insert((eq.head, *a));
+            }
+        }
+    }
+    for (head, premise) in premises {
+        let from = activation(head, cnf, b)?;
+        let to = activation(premise, cnf, b)?;
+        cnf.clause(vec![!from, to], b)?;
+    }
+    let literal = |(a, positive): &(usize, bool)| if *positive { vars[*a] } else { !vars[*a] };
+    for (i, bodies) in producers.into_iter().enumerate() {
+        b.tick("completion activated equations")?;
+        if c.input[i] || fixed[i].is_some() || bodies.is_empty() {
+            continue;
+        }
+        // Each head's definitions are private to its gate: a conjunction
+        // shared with another head would lose its definition when only that
+        // head is active.
+        cnf.gate = active[i];
+        let mut logic = Booleans::new(truth);
+        let mut terms = Vec::new();
+        for body in bodies {
+            let lits: Vec<Lit> = body.iter().map(literal).collect();
+            let term = logic.and(&lits, cnf, b)?;
+            logic.clause(vec![!term, vars[i]], cnf, b)?;
+            terms.push(term);
+        }
+        logic.clause(std::iter::once(!vars[i]).chain(terms).collect(), cnf, b)?;
+        cnf.gate = None;
+    }
+    for eq in &c.retained {
+        cnf.gate = active[eq.head];
+        let mut logic = Booleans::new(truth);
+        let mut bodies = Vec::new();
+        for body in &eq.bodies {
+            b.charge(body.len() + 1, "completion activated equations")?;
+            let lits: Vec<Lit> = body.iter().map(literal).collect();
+            bodies.push(logic.and(&lits, cnf, b)?);
+        }
+        let rhs = logic.or(&bodies, cnf, b)?;
+        logic.clause(vec![!vars[eq.head], rhs], cnf, b)?;
+        logic.clause(vec![vars[eq.head], !rhs], cnf, b)?;
+        cnf.gate = None;
+    }
+    for (kind, group) in &c.groups {
+        b.charge(group.len() + 1, "completion activated groups")?;
+        let lits = group.iter().map(|i| vars[*i]).collect::<Vec<_>>();
+        let logic = Booleans::new(truth);
+        if kind.has_coverage() {
+            logic.clause(lits.clone(), cnf, b)?;
+        }
+        if kind.has_uniqueness() {
+            cnf.at_most_one(&lits, b)?;
+        }
+        if *kind == Cardinality::Empty {
+            for l in lits {
+                logic.clause(vec![!l], cnf, b)?;
+            }
+        }
+    }
+    Ok((vars, active))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{prepare, verification};

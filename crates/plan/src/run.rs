@@ -25,6 +25,9 @@ pub enum ExecutionError {
     /// A value proved at planning contradicts its definition on the run's
     /// values: an internal planner error.
     DefinitionMismatch(AtomKey),
+    /// A proof step settled a precedence fact, or a value that only
+    /// computation after a wait may give: an internal planner error.
+    WaitSkipped(AtomKey),
 }
 #[derive(Debug)]
 pub struct Execution {

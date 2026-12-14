@@ -183,6 +183,39 @@ empty. Candidate checks do not search input worlds; their enumeration is still
 bounded work. A missing candidate is a structural finding, not an empty input
 universe caused by the input declaration.
 
+## Precedence relations
+
+A derived relation may be declared `precedence`, after its parameters and any
+`within`, before `loc(...)`:
+
+```den
+relation inputs_ready(t: Task) precedence;
+```
+
+Its facts are used only to order the plan's steps. Each ground fact must have
+one value on every permitted input, in every interpretation of its own
+dependency cone. The planner certifies this in one checker question before it
+relies on it; a fact that varies, has no interpretation, or is left undecided by
+a limit blocks the plan in either lowering mode. Value questions then treat the
+facts as constants, so they stay out of cycles, proofs and splits. A precedence
+fact is settled only by computing it from its rules, and a value that follows
+from it on the way to a guarded input read is settled only by computation too.
+A path whose remaining facts wait on each other is reported as one that cannot
+be sequenced. Inputs may not be declared `precedence`.
+
+An input may be declared `result` in the same place: it exists only once a call
+has run.
+
+```den
+input amount_usd(v: Amount) exactly_one(group_by: ()) result;
+```
+
+A read of a result is a guarded read, and the values after it keep their
+proofs. Other inputs are available at entry, so a guard may read them before
+its wait. With no input declared `result`, any input may be one: every input
+read on the way from a precedence fact keeps the wait, including reads that
+follow a result.
+
 ## Coverage obligations
 
 `at_least_one` requires a tuple for every grouping tuple in every permitted input

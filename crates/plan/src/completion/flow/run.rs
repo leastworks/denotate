@@ -41,6 +41,8 @@ pub struct Proof {
 }
 struct Runner<'p> {
     order: Order,
+    precedence: &'p BTreeSet<AtomKey>,
+    waits: &'p BTreeSet<(AtomKey, bool)>,
     inputs: &'p BTreeSet<AtomKey>,
     work: crate::run::Work,
     values: BTreeMap<AtomKey, bool>,
@@ -65,6 +67,8 @@ impl Plan {
     ) -> std::result::Result<Execution, ExecutionError> {
         let mut r = Runner {
             order,
+            precedence: &self.precedence,
+            waits: &self.waits,
             inputs: &self.inputs,
             work: crate::run::Work { left: max_work },
             values: BTreeMap::new(),
@@ -186,6 +190,10 @@ impl<'p> Runner<'p> {
             } => {
                 if partial(definition, &self.values, &mut self.work)?.is_some_and(|v| v != *value) {
                     return Err(ExecutionError::DefinitionMismatch(fact.clone()));
+                }
+                // Only computation, after the wait, gives these values.
+                if self.precedence.contains(fact) || self.waits.contains(&(fact.clone(), *value)) {
+                    return Err(ExecutionError::WaitSkipped(fact.clone()));
                 }
                 let context = self
                     .visible(prerequisites)?

@@ -63,6 +63,34 @@ pub struct PathConstants {
     /// The limit that stopped the question; nothing is concluded then.
     pub cutoff: Option<Inconclusive>,
 }
+/// Whether each declared precedence fact has one value on every permitted
+/// input, in every interpretation of its own dependency cone (see
+/// `plan_constancy`). Conclusions so far are kept when the question stops.
+#[derive(Debug, Clone, Default)]
+pub struct Constancy {
+    /// Facts with one value, each witnessed by an interpretation.
+    pub constant: Vec<(GroundAtom, bool)>,
+    /// Facts that take both values: an input with an interpretation giving
+    /// true, then one giving false (possibly the same input).
+    pub varies: Vec<(GroundAtom, Observation, Observation)>,
+    /// Facts whose cone has no interpretation on any permitted input: no
+    /// constant is supplied.
+    pub empty: Vec<GroundAtom>,
+    /// Facts not decided when the question stopped.
+    pub unresolved: Vec<GroundAtom>,
+    /// The limit that stopped the question.
+    pub cutoff: Option<Inconclusive>,
+    pub solves: usize,
+}
+impl Constancy {
+    /// Every fact has a witnessed single value.
+    pub fn certified(&self) -> bool {
+        self.varies.is_empty()
+            && self.empty.is_empty()
+            && self.unresolved.is_empty()
+            && self.cutoff.is_none()
+    }
+}
 /// What a chunked discovery learned about its targets. Each conclusion is
 /// kept when the question is cut off.
 #[derive(Debug, Clone, Default)]
@@ -159,6 +187,14 @@ impl Engine {
     /// An assignment of W(P) with an interpretation of E(R) in which the
     /// outcomes and literals hold. R is `scope` and the atoms of the outcomes
     /// and literals, with H as `hypothesis` says. A literal may name an input.
+    /// For each fact, one value witnessed in its own dependency cone on a
+    /// permitted input and the other value impossible there: the original
+    /// equations, no path, no H. One encoding serves every fact, each
+    /// question activating exactly its fact's cone, so a fact is never
+    /// judged on the inputs where another fact's equations have no solution.
+    pub fn plan_constancy(&self, facts: &[GroundAtom]) -> Result<Constancy> {
+        self.plan_constancy_in(facts)
+    }
     pub fn plan_exists(
         &self,
         path: &PlanPath,
@@ -714,6 +750,126 @@ impl Engine {
             Search::NotAnalysed => unreachable!(),
         })
     }
+    fn plan_constancy_in(&self, facts: &[GroundAtom]) -> Result<Constancy> {
+        let phase = "completion precedence constancy";
+        let mut out = Constancy::default();
+        if facts.is_empty() {
+            return Ok(out);
+        }
+        for a in facts {
+            if self.input_relations.contains(&a.relation) {
+                return Err(CheckError::InvalidRequest("a precedence fact is an input"));
+            }
+        }
+        let path = PlanPath::default();
+        let prepared = prepared(
+            self.plan_question(&path, facts, &[], PlanHypothesis::Omitted)
+                .map(Some),
+            |cut| {
+                out.cutoff = Some(cut);
+                None
+            },
+        )?;
+        let Some((cone, _)) = prepared else {
+            out.unresolved = facts.to_vec();
+            return Ok(out);
+        };
+        let at: Vec<Option<usize>> = facts
+            .iter()
+            .map(|a| self.program.atom_index.get(a).copied())
+            .collect();
+        // Per fact: a witness input for each value seen, and whether it is
+        // decided (constant, varies or empty).
+        let mut seen: Vec<[Option<Observation>; 2]> = vec![[None, None]; facts.len()];
+        let mut decided = vec![false; facts.len()];
+        let mut ledger = None;
+        let search = self.symbolic_search_in(&BTreeMap::new(), phase, 1, |s| {
+            ledger = Some(s.run.ledger.clone());
+            let world = s.run.world.vars.clone();
+            let (vars, active) = encoding::encode_activated(
+                &cone,
+                &mut s.run.cnf,
+                s.run.truth,
+                &world,
+                s.run.budget,
+            )?;
+            let value = |s: &Solver<'_, '_, '_>, l: Lit| {
+                s.run.cnf.solver.value_lit(l) == batsat::lbool::TRUE
+            };
+            // A model witnesses every fact whose cone it holds active.
+            let record = |s: &mut Solver<'_, '_, '_>,
+                          seen: &mut [[Option<Observation>; 2]],
+                          decided: &[bool]|
+             -> Result<()> {
+                let mut world = None;
+                for (k, i) in at.iter().enumerate() {
+                    s.run.budget.tick(phase)?;
+                    let Some(i) = i else { continue };
+                    if decided[k] || active[*i].is_some_and(|l| !value(s, l)) {
+                        continue;
+                    }
+                    let v = value(s, vars[*i]);
+                    if seen[k][v as usize].is_none() {
+                        if world.is_none() {
+                            world = Some(s.world()?);
+                        }
+                        seen[k][v as usize] = world.clone();
+                    }
+                }
+                Ok(())
+            };
+            for k in 0..facts.len() {
+                if decided[k] {
+                    continue;
+                }
+                let gate: Vec<Lit> = at[k].and_then(|i| active[i]).into_iter().collect();
+                let Some(i) = at[k] else {
+                    // No rule derives it: false wherever an input is permitted.
+                    decided[k] = true;
+                    if s.solve(&[], &[])? {
+                        out.constant.push((facts[k].clone(), false));
+                    } else {
+                        out.empty.push(facts[k].clone());
+                    }
+                    continue;
+                };
+                if seen[k].iter().all(Option::is_none) {
+                    if !s.solve(&[], &gate)? {
+                        decided[k] = true;
+                        out.empty.push(facts[k].clone());
+                        continue;
+                    }
+                    record(s, &mut seen, &decided)?;
+                }
+                if seen[k].iter().all(Option::is_some) {
+                    continue;
+                }
+                let v = seen[k][1].is_some();
+                let mut pins = gate.clone();
+                pins.push(if v { !vars[i] } else { vars[i] });
+                if s.solve(&[], &pins)? {
+                    record(s, &mut seen, &decided)?;
+                } else {
+                    decided[k] = true;
+                    out.constant.push((facts[k].clone(), v));
+                }
+            }
+            Ok(Some(()))
+        });
+        let search = search?;
+        out.solves = ledger.map_or(0, |l| l.used().max_solves);
+        for (k, [f, t]) in seen.into_iter().enumerate() {
+            match (t, f) {
+                (Some(t), Some(f)) => out.varies.push((facts[k].clone(), t, f)),
+                _ if decided[k] => {}
+                _ => out.unresolved.push(facts[k].clone()),
+            }
+        }
+        if let Search::Inconclusive(c) = search {
+            out.cutoff = Some(c);
+        }
+        Ok(out)
+    }
     fn plan_exists_in(
         &self,
         path: &PlanPath,
@@ -1092,15 +1248,30 @@ impl Engine {
             }
         }
         let index = self.producer_index()?;
+        let constant = |a: &GroundAtom| {
+            self.program
+                .atom_index
+                .get(a)
+                .is_some_and(|i| self.constants.contains_key(i))
+        };
         let members = crate::contracts::ConeIndex::shared(&self.program, &index)
-            .build(roots, &mut budget)?
+            .build_stopping(roots, constant, &mut budget)?
             .facts;
         budget.charge(
             self.cone.atoms.len() + self.cone.rules.len(),
             "completion plan scope",
         )?;
         let mut cone = self.cone.as_ref().clone();
-        cone.rules.retain(|r| members.contains(&cone.atoms[r.head]));
+        cone.rules.retain(|r| {
+            members.contains(&cone.atoms[r.head]) && !self.constants.contains_key(&r.head)
+        });
+        if !self.constants.is_empty() {
+            cone.retained
+                .retain(|eq| !self.constants.contains_key(&eq.head));
+            for (i, v) in self.constants.iter() {
+                cone.fixed[*i] = Some(*v);
+            }
+        }
         let assumed = assumed
             .into_iter()
             .map(|(a, v)| (self.program.atom_index.get(a).copied(), v))

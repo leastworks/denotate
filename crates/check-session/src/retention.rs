@@ -495,7 +495,9 @@ fields!(RelationSchema {
     input,
     parameters,
     input_domain,
-    input_cardinality
+    input_cardinality,
+    precedence,
+    result
 });
 impl Retained for denotate_ir::InputCardinality {
     fn heap(&self, p: &mut Payload) {

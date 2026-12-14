@@ -513,6 +513,12 @@ pub fn write_committed(
             }
             write!(out, "))")?;
         }
+        if r.precedence {
+            write!(out, " precedence")?;
+        }
+        if r.result {
+            write!(out, " result")?;
+        }
         write!(out, ";")?;
         close(&mut out, block)?;
     }
