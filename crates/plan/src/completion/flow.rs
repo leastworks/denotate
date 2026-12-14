@@ -516,6 +516,10 @@ struct State {
     /// a cutoff, or `None` when it found no run. Asked once per path and
     /// choices.
     ordinary_discovery: Option<((usize, usize), bool, Option<Discovered>)>,
+    /// The models the branch's last discovery kept. A later discovery on
+    /// this path or below offers them back; the checker replays each against
+    /// its own question, so a stale model only costs its replay.
+    discovery_models: Rc<[q::DiscoveryModel]>,
     /// Deferred downstream components get their turn: proofs over every
     /// open component, not only the knot's.
     downstream: bool,
@@ -1040,6 +1044,7 @@ impl Flow<'_> {
             attempted: BTreeMap::new(),
             refusals: vec![],
             ordinary_discovery: None,
+            discovery_models: Rc::new([]),
             downstream: false,
             downstream_tried: None,
             fallback_tried: None,
@@ -2962,7 +2967,7 @@ impl Flow<'_> {
                 let all = self.grounds(&groups.concat());
                 self.ask("plan_forced (discovery)", s)?;
                 let started = Instant::now();
-                let found = self.value_questions().plan_discovery_with_patience(
+                let found = self.value_questions().plan_discovery_reusing(
                     &path,
                     &all,
                     &assumed,
@@ -2970,7 +2975,11 @@ impl Flow<'_> {
                     &all,
                     self.options.discovery_width,
                     self.options.discovery_patience,
+                    &s.discovery_models,
                 )?;
+                if !found.models.is_empty() {
+                    s.discovery_models = found.models.into();
+                }
                 let cause = match &found.cutoff {
                     Some(c) => {
                         self.soft(c.clone())?;
@@ -2983,7 +2992,7 @@ impl Flow<'_> {
                     None => String::new(),
                 };
                 self.event(format!(
-                    "discovery at {} over {}: {} open facts: {} vary, {} agreed, {} unanswered{} in {:.2}s ({} rounds, widest {}, longest gap {}{cause})",
+                    "discovery at {} over {}: {} open facts: {} vary, {} agreed, {} unanswered{} in {:.2}s ({} rounds, widest {}, longest gap {}, reused {} of {} replayed models{cause})",
                     self.path_label(s),
                     if focus { "the frontier" } else { "every open fact" },
                     all.len(),
@@ -2994,7 +3003,9 @@ impl Flow<'_> {
                     started.elapsed().as_secs_f64(),
                     found.rounds,
                     found.widest,
-                    found.longest_gap
+                    found.longest_gap,
+                    found.reused,
+                    found.replayed
                 ));
                 // An empty family shows nothing.
                 let discovered = if found.empty {

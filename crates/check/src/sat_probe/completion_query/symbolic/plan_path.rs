@@ -116,6 +116,44 @@ pub struct Discovery {
     /// The longest run of rounds without a confirmed chunk, the initial and
     /// trailing runs included.
     pub longest_gap: usize,
+    /// The reference and every model that showed a target to vary, for a
+    /// later discovery on the same branch to offer back.
+    pub models: Vec<DiscoveryModel>,
+    /// Offered models replayed, and those that were models of this question.
+    pub replayed: usize,
+    pub reused: usize,
+}
+/// Stored values for the atoms a discovery read. A later question can use
+/// them as assumptions and take its witness from its own successful solve.
+#[derive(Clone)]
+pub struct DiscoveryModel {
+    atoms: std::sync::Arc<[usize]>,
+    values: Vec<u64>,
+}
+impl DiscoveryModel {
+    fn new(atoms: &std::sync::Arc<[usize]>, values: &[bool]) -> Self {
+        let mut bits = vec![0u64; atoms.len().div_ceil(64)];
+        for (k, a) in atoms.iter().enumerate() {
+            if values[*a] {
+                bits[k / 64] |= 1 << (k % 64);
+            }
+        }
+        DiscoveryModel {
+            atoms: atoms.clone(),
+            values: bits,
+        }
+    }
+    fn at(&self, position: usize) -> bool {
+        self.values[position / 64] >> (position % 64) & 1 == 1
+    }
+    fn value(&self, atom: usize) -> Option<bool> {
+        self.atoms.binary_search(&atom).ok().map(|k| self.at(k))
+    }
+}
+impl std::fmt::Debug for DiscoveryModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DiscoveryModel({} atoms)", self.atoms.len())
+    }
 }
 /// How a plan question treats the hypothesis H. An ordinary proof settles a
 /// step without H's cone; a choice under H keeps it for both of its checks.
@@ -278,6 +316,34 @@ impl Engine {
         width: usize,
         patience: Option<usize>,
     ) -> Result<Discovery> {
+        self.plan_discovery_reusing(
+            path,
+            scope,
+            literals,
+            hypothesis,
+            targets,
+            width,
+            patience,
+            &[],
+        )
+    }
+
+    /// With models of earlier discoveries offered. Each offer that could show
+    /// a standing target to vary is replayed with every atom the question
+    /// reads assumed at its value; only a model of this question counts.
+    /// Solves start where the offers leave off.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_discovery_reusing(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: PlanHypothesis,
+        targets: &[GroundAtom],
+        width: usize,
+        patience: Option<usize>,
+        offered: &[DiscoveryModel],
+    ) -> Result<Discovery> {
         prepared(
             self.scoped().plan_discovery_in(
                 path,
@@ -287,17 +353,12 @@ impl Engine {
                 targets,
                 width.max(1),
                 patience,
+                offered,
             ),
             |cutoff| Discovery {
-                varies: vec![],
-                agreed: vec![],
                 unanswered: targets.to_vec(),
-                empty: false,
                 cutoff: Some(cutoff),
-                rounds: 0,
-                widest: 0,
-                yielded: false,
-                longest_gap: 0,
+                ..Default::default()
             },
         )
     }
@@ -994,6 +1055,7 @@ impl Engine {
         targets: &[GroundAtom],
         width: usize,
         patience: Option<usize>,
+        offered: &[DiscoveryModel],
     ) -> Result<Discovery> {
         let phase = "completion plan discovery";
         let roots: Vec<GroundAtom> = scope.iter().chain(targets).cloned().collect();
@@ -1010,18 +1072,91 @@ impl Engine {
         let (mut rounds, mut widest) = (0, 0);
         // Rounds since the last confirmed chunk, and the longest such run.
         let (mut since, mut longest_gap, mut yielded) = (0, 0, false);
+        // The atoms this question reads, and the models kept for later.
+        let mut kept: Vec<DiscoveryModel> = vec![];
+        let (mut replayed, mut reused) = (0, 0);
         let search = self.symbolic_search_in(&path.inputs, phase, 1, |s| {
             let (cone, assumed) = self.plan_question(path, &roots, literals, hypothesis)?;
             let mut pins = path_pins(s, path)?;
             let encoded = s.encode(&cone, hypothesis.holds())?;
             pins.extend(interpretation_pins(s, &encoded, &assumed));
             pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
-            if !s.solve(&[encoded.gate], &pins)? {
-                return Ok(None);
+            let read: std::sync::Arc<[usize]> = match &encoded.encoding.validation {
+                Some(v) => {
+                    let mut atoms = v.read.clone();
+                    atoms.sort_unstable();
+                    atoms.into()
+                }
+                None => (0..encoded.encoding.vars.len()).collect(),
+            };
+            // Offered models first: one is replayed only when it could show a
+            // standing target to vary, with every read atom assumed.
+            for model in offered {
+                if started && standing.is_empty() {
+                    break;
+                }
+                s.run.budget.tick(phase)?;
+                if model.atoms.len() < read.len() {
+                    continue;
+                }
+                if started {
+                    let difference = standing
+                        .iter()
+                        .position(|(i, v)| model.value(*i).is_some_and(|m| m != *v));
+                    s.run
+                        .budget
+                        .charge(difference.map_or(standing.len(), |i| i + 1), phase)?;
+                    if difference.is_none() {
+                        continue;
+                    }
+                }
+                let mut assumed = pins.clone();
+                assumed.extend(read.iter().map_while(|a| {
+                    let literal = encoded.encoding.vars[*a];
+                    model.value(*a).map(|v| if v { literal } else { !literal })
+                }));
+                let matched = assumed.len() - pins.len();
+                let complete = matched == read.len();
+                s.run
+                    .budget
+                    .charge(matched + usize::from(!complete), phase)?;
+                if !complete {
+                    continue;
+                }
+                replayed += 1;
+                if !s.solve(&[encoded.gate], &assumed)? {
+                    continue;
+                }
+                reused += 1;
+                let values = s.values(&cone, &encoded)?;
+                if !started {
+                    standing = candidates.iter().map(|i| (*i, values[*i])).collect();
+                    started = true;
+                    kept.push(DiscoveryModel::new(&read, &values));
+                    continue;
+                }
+                let before = varies.len();
+                s.run.budget.charge(standing.len(), phase)?;
+                standing.retain(|(i, v)| {
+                    let same = values[*i] == *v;
+                    if !same {
+                        varies.push(*i);
+                    }
+                    same
+                });
+                if varies.len() > before {
+                    kept.push(DiscoveryModel::new(&read, &values));
+                }
             }
-            let values = s.values(&cone, &encoded)?;
-            standing = candidates.iter().map(|i| (*i, values[*i])).collect();
-            started = true;
+            if !started {
+                if !s.solve(&[encoded.gate], &pins)? {
+                    return Ok(None);
+                }
+                let values = s.values(&cone, &encoded)?;
+                standing = candidates.iter().map(|i| (*i, values[*i])).collect();
+                started = true;
+                kept.push(DiscoveryModel::new(&read, &values));
+            }
             while !standing.is_empty() {
                 if patience.is_some_and(|p| since >= p) && standing.len() >= width {
                     yielded = true;
@@ -1063,6 +1198,7 @@ impl Engine {
                         }
                         same
                     });
+                    kept.push(DiscoveryModel::new(&read, &values));
                 } else {
                     // No interpretation differs on this chunk: agreed here.
                     agreed.extend(standing.drain(..count));
@@ -1085,6 +1221,9 @@ impl Engine {
             widest,
             yielded,
             longest_gap,
+            models: kept,
+            replayed,
+            reused,
             ..Default::default()
         };
         match search {

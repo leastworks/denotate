@@ -1787,6 +1787,124 @@ fn a_fixed_outcome_can_change_discovery_on_the_same_permitted_inputs() {
 }
 
 #[test]
+fn offered_discovery_models_count_only_as_models_of_the_question() {
+    // t = x and y. At the root t varies; with x false it is agreed false,
+    // though a root model with x and y true shows t true.
+    let p = loaded(
+        "input x(); input y(); input z();
+         relation t(); t() :- x(), y(); relation u(); u() :- z(); relation g(); g() :- x();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let engine = prepared(&p);
+    let targets: Vec<GroundAtom> = ["t", "u"].iter().map(|n| ground(&p, n, &[])).collect();
+    let discover = |path: &PlanPath, offered: &[DiscoveryModel]| {
+        let d = engine
+            .plan_discovery_reusing(
+                path,
+                &targets,
+                &[],
+                PlanHypothesis::Omitted,
+                &targets,
+                1,
+                None,
+                offered,
+            )
+            .unwrap();
+        assert!(d.cutoff.is_none() && d.unanswered.is_empty(), "{d:?}");
+        d
+    };
+    let answer = |d: &Discovery| {
+        (
+            d.varies.iter().cloned().collect::<BTreeSet<_>>(),
+            d.agreed.iter().cloned().collect::<BTreeSet<_>>(),
+        )
+    };
+    let root = PlanPath::default();
+    let first = discover(&root, &[]);
+    assert_eq!(first.varies.len(), 2);
+    // The same question again: the offers answer it with no new round.
+    let again = discover(&root, &first.models);
+    assert_eq!(answer(&again), answer(&first));
+    assert_eq!(again.rounds, 0, "{again:?}");
+    assert!(again.reused > 0);
+    // With x false, root models where t holds are not models: replayed,
+    // refused, and t stays agreed.
+    let off = PlanPath {
+        inputs: BTreeMap::from([(ground(&p, "x", &[]), false)]),
+        ..Default::default()
+    };
+    let fresh = discover(&off, &[]);
+    let offered = discover(&off, &first.models);
+    assert_eq!(answer(&offered), answer(&fresh));
+    assert_eq!(
+        offered.agreed,
+        vec![(targets[0].clone(), false)],
+        "{offered:?}"
+    );
+    assert!(offered.replayed > offered.reused, "{offered:?}");
+
+    // A joined choice uses a computed guard rather than an input pin.
+    // When x holds the interpretation must make t false. When x is false
+    // t's own definition already makes it false.
+    let guard = ground(&p, "g", &[]);
+    let joined = PlanPath {
+        computed: vec![(
+            guard.clone(),
+            PathFormula {
+                nodes: vec![PathTerm::Read(ground(&p, "x", &[]))],
+                root: 0,
+            },
+        )],
+        guarded: vec![(targets[0].clone(), false, guard, true)],
+        ..Default::default()
+    };
+    let joined_answer = discover(&joined, &first.models);
+    assert_eq!(answer(&joined_answer), answer(&discover(&joined, &[])));
+    assert_eq!(joined_answer.agreed, vec![(targets[0].clone(), false)]);
+
+    // The smaller question dropped t's equation. Its projections cannot
+    // supply the read atoms of the larger question.
+    let smaller = engine
+        .plan_discovery(
+            &root,
+            &targets[1..],
+            &[],
+            PlanHypothesis::Omitted,
+            &targets[1..],
+            1,
+        )
+        .unwrap();
+    let wider = discover(&root, &smaller.models);
+    assert_eq!(wider.replayed, 0);
+    assert_eq!(answer(&wider), answer(&first));
+
+    // Repeated copies of the reference cannot witness variation. Screening
+    // them still consumes the question's work allowance.
+    let limited = engine.with_work_pool(3000);
+    let repeated = vec![first.models[0].clone(); 4096];
+    let limited_discovery = |offers: &[DiscoveryModel]| {
+        limited
+            .with_fresh_work_pool()
+            .plan_discovery_reusing(
+                &root,
+                &targets,
+                &[],
+                PlanHypothesis::Omitted,
+                &targets,
+                1,
+                None,
+                offers,
+            )
+            .unwrap()
+    };
+    assert_eq!(answer(&limited_discovery(&repeated[..1])), answer(&first));
+    let cut = limited_discovery(&repeated);
+    assert!(cut.cutoff.is_some() && !cut.empty, "{cut:?}");
+    assert!(cut.varies.is_empty() && cut.agreed.is_empty());
+    assert_eq!(cut.unanswered, targets);
+}
+
+#[test]
 fn chunked_discovery_keeps_what_it_concluded() {
     // f is forced true (f = f ∨ ¬f), v and w follow free inputs.
     let p = loaded(

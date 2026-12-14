@@ -268,7 +268,13 @@ Proofs start from one discovery over every component of the turn. A fact shown
 to vary there varies in its own component, so each component's forcing question
 targets only the remaining facts. If discovery covered exactly the component's
 scope, its proved agreements can be installed directly. In validation mode
-installation still requires a successful ordinary totality check.
+installation still requires a successful ordinary totality check. A discovery
+keeps its reference model and each model that showed a fact to vary. The
+path's next discovery, after a fix or in an arm below, offers them back. Each
+useful offer covering the current read atoms is tried as a SAT assumption on
+each of those atoms. A successful replay supplies a witness from the current
+question. Agreement still requires an UNSAT difference query. Replays consume
+the solve allowance and can change how many targets are answered before a cutoff.
 
 **Precedence relations.** Facts of relations declared `precedence` order steps
 only. Before scheduling, one checker question certifies that each has one value
