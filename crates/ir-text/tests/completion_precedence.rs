@@ -69,6 +69,93 @@ fn each_fact_is_judged_on_its_own_cone() {
 }
 
 #[test]
+fn readiness_by_either_value_is_certified_by_its_rules_and_one_witness() {
+    // q sits in a cycle over an input. decided holds either way, so pending
+    // is false and ready true by rules alone: one solve witnesses them all.
+    let p = loaded(
+        "input i(); relation q(); q() :- i(), !r(); relation r(); r() :- !q();
+        relation z(); relation b(); b() :- !z();
+        relation decided() precedence; decided() :- b(), q(); decided() :- b(), !q();
+        relation pending() precedence; pending() :- b(), !decided();
+        relation ready() precedence; ready() :- b(), !pending();
+        relation inputs_ready() precedence; inputs_ready() :- ready(), decided();
+        verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let names = ["decided", "pending", "ready", "inputs_ready"];
+    let facts: Vec<GroundAtom> = names.iter().map(|n| ground(&p, n, &[])).collect();
+    let c = constancy(&p, &facts);
+    assert!(c.certified(), "{c:?}");
+    assert_eq!(
+        c.constant,
+        facts
+            .iter()
+            .cloned()
+            .zip([true, false, true, true])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(c.solves, 1, "{c:?}");
+}
+
+#[test]
+fn bodies_that_differ_in_more_than_one_literal_do_not_cover_each_other() {
+    // w = (j and q) or not q varies: j false with q true gives false.
+    let p = loaded(
+        "input i(); input j(); relation q(); q() :- i(), !r(); relation r(); r() :- !q();
+        relation w() precedence; w() :- j(), q(); w() :- !q();
+        verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let w = ground(&p, "w", &[]);
+    let c = constancy(&p, &[w.clone()]);
+    assert_eq!(
+        c.varies.iter().map(|(a, ..)| a).collect::<Vec<_>>(),
+        vec![&w],
+        "{c:?}"
+    );
+}
+
+#[test]
+fn structural_constants_in_incompatible_cones_keep_their_own_witnesses() {
+    // The left cone has a model only with i false; the right only with i true.
+    let p = loaded(
+        "input i(); relation x(); x() :- i(), !x(); relation y(); y() :- !i(), !y();
+         relation left() precedence; left() :- x(); left() :- !x();
+         relation right() precedence; right() :- y(); right() :- !y();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let facts = [ground(&p, "right", &[]), ground(&p, "left", &[])];
+    let e = prepared(&p);
+    let c = e.plan_constancy(&facts).unwrap();
+    assert!(c.certified(), "{c:?}");
+    assert_eq!(c.constant, facts.clone().map(|a| (a, true)));
+    let limited = e.planning_probe(
+        1,
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    );
+    let cut = limited.plan_constancy(&facts).unwrap();
+    assert!(
+        cut.cutoff.is_some() && cut.constant.is_empty() && cut.empty.is_empty(),
+        "{cut:?}"
+    );
+    assert_eq!(cut.unresolved, facts);
+}
+
+#[test]
+fn an_either_way_fact_over_an_empty_cone_is_still_empty() {
+    // x = not x has no interpretation: p is true by its rules wherever an
+    // interpretation exists, and there is none.
+    let p = loaded(
+        "relation x(); x() :- !x();
+        relation p() precedence; p() :- x(); p() :- !x();
+        verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let pf = ground(&p, "p", &[]);
+    let c = constancy(&p, &[pf.clone()]);
+    assert!(!c.certified());
+    assert_eq!(c.empty, vec![pf], "{c:?}");
+    assert!(c.constant.is_empty(), "{c:?}");
+}
+
+#[test]
 fn an_empty_model_family_supplies_no_constant() {
     let p = loaded(
         "input i(); relation e() precedence; e() :- i(), !e(); e() :- !i(), !e();

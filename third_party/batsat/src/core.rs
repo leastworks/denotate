@@ -412,6 +412,13 @@ impl<Cb: Callbacks> Solver<Cb> {
         self.v.conflict_budget = budget(conflicts);
         self.v.propagation_budget = budget(propagations);
     }
+
+    /// Denotate patch: set the saved phase of `lit`'s variable so that the
+    /// next decision on it, absent a user polarity, tries `lit`. Phase saving
+    /// overwrites it once the variable is assigned again.
+    pub fn set_phase(&mut self, lit: Lit) {
+        self.v.polarity[lit.var()] = lit.sign();
+    }
 }
 
 // partial check, or final check?

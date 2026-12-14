@@ -6,6 +6,7 @@
 //! Interpretations are of the dependency cone of the question's atoms, with the
 //! outcomes and the caller's literals holding.
 use super::*;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathTerm {
@@ -344,6 +345,26 @@ impl Engine {
         patience: Option<usize>,
         offered: &[DiscoveryModel],
     ) -> Result<Discovery> {
+        self.plan_discovery_reusing_with_phase(
+            path, scope, literals, hypothesis, targets, width, patience, offered, false,
+        )
+    }
+
+    /// Directed discovery prefers the opposite of each chunk target's
+    /// reference value. This can change the partial answer at a cutoff.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_discovery_reusing_with_phase(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        literals: &[(GroundAtom, bool)],
+        hypothesis: PlanHypothesis,
+        targets: &[GroundAtom],
+        width: usize,
+        patience: Option<usize>,
+        offered: &[DiscoveryModel],
+        directed: bool,
+    ) -> Result<Discovery> {
         prepared(
             self.scoped().plan_discovery_in(
                 path,
@@ -354,6 +375,7 @@ impl Engine {
                 width.max(1),
                 patience,
                 offered,
+                directed,
             ),
             |cutoff| Discovery {
                 unanswered: targets.to_vec(),
@@ -841,8 +863,10 @@ impl Engine {
             .collect();
         // Per fact: a witness input for each value seen, and whether it is
         // decided (constant, varies or empty).
-        let mut seen: Vec<[Option<Observation>; 2]> = vec![[None, None]; facts.len()];
+        // Several facts can share the same input witness from a single solve.
+        let mut seen: Vec<[Option<Rc<Observation>>; 2]> = vec![[None, None]; facts.len()];
         let mut decided = vec![false; facts.len()];
+        let mut constants = vec![None; facts.len()];
         let mut ledger = None;
         let search = self.symbolic_search_in(&BTreeMap::new(), phase, 1, |s| {
             ledger = Some(s.run.ledger.clone());
@@ -859,7 +883,7 @@ impl Engine {
             };
             // A model witnesses every fact whose cone it holds active.
             let record = |s: &mut Solver<'_, '_, '_>,
-                          seen: &mut [[Option<Observation>; 2]],
+                          seen: &mut [[Option<Rc<Observation>>; 2]],
                           decided: &[bool]|
              -> Result<()> {
                 let mut world = None;
@@ -872,13 +896,38 @@ impl Engine {
                     let v = value(s, vars[*i]);
                     if seen[k][v as usize].is_none() {
                         if world.is_none() {
-                            world = Some(s.world()?);
+                            world = Some(Rc::new(s.world()?));
                         }
                         seen[k][v as usize] = world.clone();
                     }
                 }
                 Ok(())
             };
+            // Facts constant by their rules alone need only a witness: one
+            // model with all their cones active, which also shows each cone
+            // has an interpretation. Without one, each goes to its own
+            // questions below, where an empty cone is found as such.
+            let known = encoding::structural(&cone, s.run.budget)?;
+            let settled: Vec<_> = at
+                .iter()
+                .enumerate()
+                .filter_map(|(k, i)| i.and_then(|i| known[i].map(|v| (k, i, v))))
+                .collect();
+            if !settled.is_empty() {
+                let gates: Vec<Lit> = settled.iter().filter_map(|&(_, i, _)| active[i]).collect();
+                if s.solve(&[], &gates)? {
+                    for (k, i, v) in settled {
+                        s.run.budget.tick(phase)?;
+                        if value(s, vars[i]) == v {
+                            decided[k] = true;
+                            constants[k] = Some(v);
+                        }
+                    }
+                    if decided.contains(&false) {
+                        record(s, &mut seen, &decided)?;
+                    }
+                }
+            }
             for k in 0..facts.len() {
                 if decided[k] {
                     continue;
@@ -886,12 +935,12 @@ impl Engine {
                 let gate: Vec<Lit> = at[k].and_then(|i| active[i]).into_iter().collect();
                 let Some(i) = at[k] else {
                     // No rule derives it: false wherever an input is permitted.
-                    decided[k] = true;
                     if s.solve(&[], &[])? {
-                        out.constant.push((facts[k].clone(), false));
+                        constants[k] = Some(false);
                     } else {
                         out.empty.push(facts[k].clone());
                     }
+                    decided[k] = true;
                     continue;
                 };
                 if seen[k].iter().all(Option::is_none) {
@@ -912,7 +961,7 @@ impl Engine {
                     record(s, &mut seen, &decided)?;
                 } else {
                     decided[k] = true;
-                    out.constant.push((facts[k].clone(), v));
+                    constants[k] = Some(v);
                 }
             }
             Ok(Some(()))
@@ -920,8 +969,16 @@ impl Engine {
         let search = search?;
         out.solves = ledger.map_or(0, |l| l.used().max_solves);
         for (k, [f, t]) in seen.into_iter().enumerate() {
+            if let Some(v) = constants[k] {
+                out.constant.push((facts[k].clone(), v));
+                continue;
+            }
             match (t, f) {
-                (Some(t), Some(f)) => out.varies.push((facts[k].clone(), t, f)),
+                (Some(t), Some(f)) => out.varies.push((
+                    facts[k].clone(),
+                    Rc::unwrap_or_clone(t),
+                    Rc::unwrap_or_clone(f),
+                )),
                 _ if decided[k] => {}
                 _ => out.unresolved.push(facts[k].clone()),
             }
@@ -1056,6 +1113,7 @@ impl Engine {
         width: usize,
         patience: Option<usize>,
         offered: &[DiscoveryModel],
+        directed: bool,
     ) -> Result<Discovery> {
         let phase = "completion plan discovery";
         let roots: Vec<GroundAtom> = scope.iter().chain(targets).cloned().collect();
@@ -1175,13 +1233,18 @@ impl Engine {
                 s.run.budget.charge(count, phase)?;
                 let differs = s.gate()?;
                 s.run.cnf.gate = Some(differs);
-                let clause = standing[..count]
+                let clause: Vec<Lit> = standing[..count]
                     .iter()
                     .map(|(i, v)| {
                         let l = encoded.encoding.vars[*i];
                         if *v { !l } else { l }
                     })
                     .collect();
+                if directed {
+                    for l in &clause {
+                        s.run.cnf.solver.set_phase(*l);
+                    }
+                }
                 s.run.cnf.clause(clause, s.run.budget)?;
                 s.run.cnf.gate = None;
                 rounds += 1;

@@ -2967,7 +2967,7 @@ impl Flow<'_> {
                 let all = self.grounds(&groups.concat());
                 self.ask("plan_forced (discovery)", s)?;
                 let started = Instant::now();
-                let found = self.value_questions().plan_discovery_reusing(
+                let found = self.value_questions().plan_discovery_reusing_with_phase(
                     &path,
                     &all,
                     &assumed,
@@ -2976,6 +2976,7 @@ impl Flow<'_> {
                     self.options.discovery_width,
                     self.options.discovery_patience,
                     &s.discovery_models,
+                    self.options.discovery_directed_phase,
                 )?;
                 if !found.models.is_empty() {
                     s.discovery_models = found.models.into();

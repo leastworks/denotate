@@ -16,6 +16,123 @@ pub(super) struct Validation {
     pub heads: Vec<usize>,
 }
 
+/// Values that hold in every interpretation of `c` on every input, by rules
+/// alone: the Kleene fixpoint (`fitting`), plus excluded middle over a head's
+/// bodies. Two live bodies that differ only in the sign of one literal cover
+/// their shared rest (`b, q` and `b, !q` give `b`), so a head whose bodies
+/// cover an empty rest is true. Heads with a retained equation are left open.
+/// Nothing here shows that an interpretation exists.
+pub(super) fn structural(c: &Cone, b: &mut Budget<'_>) -> Result<Vec<Option<bool>>> {
+    b.charge(
+        c.fixed.len() + c.rules.len() + c.retained.len(),
+        "completion structural index",
+    )?;
+    let mut cone = c.clone();
+    let mut by_head = vec![Vec::new(); c.fixed.len()];
+    for (j, r) in c.rules.iter().enumerate() {
+        by_head[r.head].push(j);
+    }
+    let retained: BTreeSet<usize> = c.retained.iter().map(|eq| eq.head).collect();
+    loop {
+        let values = fitting(&cone, b)?;
+        let mut changed = false;
+        'heads: for (head, rules) in by_head.iter().enumerate() {
+            if c.input[head] || values[head].is_some() || retained.contains(&head) {
+                continue;
+            }
+            b.charge(rules.len() + 1, "completion structural constants")?;
+            let mut bodies = BTreeSet::new();
+            for j in rules {
+                b.charge(c.rules[*j].body.len(), "completion structural constants")?;
+                let mut body: Vec<(usize, bool)> = vec![];
+                let mut live = true;
+                for (a, positive) in &c.rules[*j].body {
+                    match values[*a] {
+                        Some(v) if v != *positive => {
+                            live = false;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => body.push((*a, *positive)),
+                    }
+                }
+                if !live {
+                    continue;
+                }
+                body.sort_unstable();
+                body.dedup();
+                // A body reading both signs of one atom never holds.
+                if !body.windows(2).any(|w| w[0].0 == w[1].0) {
+                    bodies.insert(body);
+                    if bodies.len() > MAX_STRUCTURAL_BODIES {
+                        continue 'heads;
+                    }
+                }
+            }
+            let value = if bodies.is_empty() {
+                Some(false)
+            } else if covers_everything(bodies, b)? {
+                Some(true)
+            } else {
+                None
+            };
+            if value.is_some() {
+                cone.fixed[head] = value;
+                changed = true;
+            }
+        }
+        if !changed {
+            let mut known = values;
+            for &head in &retained {
+                known[head] = None;
+            }
+            return Ok(known);
+        }
+        for (i, v) in values.into_iter().enumerate() {
+            if cone.fixed[i].is_none() {
+                cone.fixed[i] = v;
+            }
+        }
+    }
+}
+const MAX_STRUCTURAL_BODIES: usize = 256;
+
+/// Whether merging bodies that differ in the sign of one literal reaches the
+/// empty body. Bounded: a large closure gives up, leaving the head open.
+fn covers_everything(mut bodies: BTreeSet<Vec<(usize, bool)>>, b: &mut Budget<'_>) -> Result<bool> {
+    if bodies.contains(&vec![]) {
+        return Ok(true);
+    }
+    if bodies.len() < 2 {
+        return Ok(false);
+    }
+    let mut pending: Vec<Vec<(usize, bool)>> = bodies.iter().cloned().collect();
+    while let Some(mut body) = pending.pop() {
+        for k in 0..body.len() {
+            b.charge(body.len() + 1, "completion structural constants")?;
+            body[k].1 = !body[k].1;
+            let complementary = bodies.contains(&body);
+            body[k].1 = !body[k].1;
+            if !complementary {
+                continue;
+            }
+            let mut rest = body.clone();
+            rest.remove(k);
+            if rest.is_empty() {
+                return Ok(true);
+            }
+            if bodies.contains(&rest) {
+                continue;
+            }
+            if bodies.len() >= MAX_STRUCTURAL_BODIES {
+                return Ok(false);
+            }
+            bodies.insert(rest.clone());
+            pending.push(rest);
+        }
+    }
+    Ok(false)
+}
 pub(super) fn fitting(c: &Cone, b: &mut Budget<'_>) -> Result<Vec<Option<bool>>> {
     b.charge(c.fixed.len() + c.rules.len(), "completion folding")?;
     let mut values = c.fixed.clone();
@@ -489,8 +606,8 @@ mod tests {
     fn folded_and_unfolded_equations_have_identical_models() {
         // Empty definitions, facts, both polarities, self-support, contradictions,
         // duplicate premises and multiple producers; all inputs stay free.
-        for left in 0..10 {
-            for right in 0..10 {
+        for left in 0..11 {
+            for right in 0..11 {
                 let mut c = Corpus::new();
                 let input = rel(&mut c, "input", true);
                 let p = rel(&mut c, "p", false);
@@ -526,21 +643,56 @@ mod tests {
                                 &[(input, false), (input, false), (other, true)],
                             );
                         }
-                        _ => {
+                        9 => {
                             rule(&mut c, head, &[(input, false)]);
                             rule(&mut c, head, &[(other, true)]);
+                        }
+                        _ => {
+                            rule(&mut c, head, &[(other, true)]);
+                            rule(&mut c, head, &[(other, false)]);
                         }
                     }
                 }
                 let v = verification(&mut c, None, &[]);
                 let engine = prepare(&c, v, &Domains::new());
-                assert_eq!(
-                    assignments(&engine, true),
-                    assignments(&engine, false),
-                    "{left}, {right}"
-                );
+                let original = assignments(&engine, false);
+                assert_eq!(assignments(&engine, true), original, "{left}, {right}");
+                let known = structural(&engine.cone, &mut Budget::new(&engine.limits)).unwrap();
+                for model in original {
+                    for (i, v) in model.into_iter().enumerate() {
+                        assert!(known[i].is_none_or(|k| k == v), "{left}, {right}, atom {i}");
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn structural_proofs_defer_oversized_heads_and_retained_definitions() {
+        let mut c = Corpus::new();
+        let p = rel(&mut c, "p", false);
+        let q = rel(&mut c, "q", false);
+        rule(&mut c, q, &[]);
+        for n in 0..MAX_STRUCTURAL_BODIES {
+            let input = rel(&mut c, &format!("i{n}"), true);
+            rule(&mut c, p, &[(input, true)]);
+            if n == MAX_STRUCTURAL_BODIES - 1 {
+                rule(&mut c, p, &[(input, false)]);
+            }
+        }
+        let v = verification(&mut c, None, &[]);
+        let e = prepare(&c, v, &Domains::new());
+        let mut cone = (*e.cone).clone();
+        let index = |r| e.program.atom_index[&GroundAtom::new(r, [])];
+        cone.fixed[index(q)] = Some(true);
+        cone.retained = vec![RetainedEquation {
+            head: index(q),
+            bodies: vec![vec![]],
+        }]
+        .into();
+        let known = structural(&cone, &mut Budget::new(&e.limits)).unwrap();
+        assert_eq!(known[index(p)], None);
+        assert_eq!(known[index(q)], None);
     }
 
     #[test]

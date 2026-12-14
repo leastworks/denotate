@@ -275,11 +275,18 @@ useful offer covering the current read atoms is tried as a SAT assumption on
 each of those atoms. A successful replay supplies a witness from the current
 question. Agreement still requires an UNSAT difference query. Replays consume
 the solve allowance and can change how many targets are answered before a cutoff.
+As an experiment, `discovery_directed_phase` sets the solver's saved phases
+before each difference round to the values that differ from the reference, so
+the solver tries to flip several targets in one model. It is off by default.
+Completed discoveries agree. A cutoff can leave different targets unanswered.
 
 **Precedence relations.** Facts of relations declared `precedence` order steps
 only. Before scheduling, one checker question certifies that each has one value
-in every interpretation of its own cone on every permitted input. Anything less
-blocks the plan in both modes. Forcing, discovery, check 1 and ranking probes
+in every interpretation of its own cone on every permitted input. Facts constant
+by their rules alone are settled first: a fold of known values, where two
+bodies differing only in one literal's sign cover their shared rest. One model
+with all their cones active witnesses them; the others get their own solves.
+Anything less blocks the plan in both modes. Forcing, discovery, check 1 and ranking probes
 then substitute these constants; totality, existence, check 2, classification
 and trace checks keep the original equations. A proof found on the substituted
 equations is installed only once the original scope has an interpretation on a

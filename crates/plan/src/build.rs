@@ -67,6 +67,9 @@ pub struct Options {
     /// chunk after which the shared ordinary discovery yields, while a full
     /// chunk still stands; `None` never yields.
     pub discovery_patience: Option<usize>,
+    /// Completion plans, experiment: each discovery round aims the solver's
+    /// saved phases at flipping its whole chunk. A cutoff can leave different targets unanswered.
+    pub discovery_directed_phase: bool,
     /// Completion plans: the shortlisted split candidates whose arms are
     /// probed with one forcing question each over the heaviest frontier
     /// facts (B1); 0 ranks by rules alone.
@@ -118,6 +121,7 @@ impl Default for Options {
             validate_lowering: false,
             discovery_width: 256,
             discovery_patience: None,
+            discovery_directed_phase: false,
             ranking_probes: 8,
             question_work: Some(1_000_000_000),
             classification_probe_work: 100_000_000,

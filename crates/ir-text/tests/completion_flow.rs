@@ -1797,9 +1797,9 @@ fn offered_discovery_models_count_only_as_models_of_the_question() {
     );
     let engine = prepared(&p);
     let targets: Vec<GroundAtom> = ["t", "u"].iter().map(|n| ground(&p, n, &[])).collect();
-    let discover = |path: &PlanPath, offered: &[DiscoveryModel]| {
+    let discover_with = |path: &PlanPath, offered: &[DiscoveryModel], directed| {
         let d = engine
-            .plan_discovery_reusing(
+            .plan_discovery_reusing_with_phase(
                 path,
                 &targets,
                 &[],
@@ -1808,11 +1808,14 @@ fn offered_discovery_models_count_only_as_models_of_the_question() {
                 1,
                 None,
                 offered,
+                directed,
             )
             .unwrap();
         assert!(d.cutoff.is_none() && d.unanswered.is_empty(), "{d:?}");
         d
     };
+    let discover =
+        |path: &PlanPath, offered: &[DiscoveryModel]| discover_with(path, offered, false);
     let answer = |d: &Discovery| {
         (
             d.varies.iter().cloned().collect::<BTreeSet<_>>(),
@@ -1902,6 +1905,14 @@ fn offered_discovery_models_count_only_as_models_of_the_question() {
     assert!(cut.cutoff.is_some() && !cut.empty, "{cut:?}");
     assert!(cut.varies.is_empty() && cut.agreed.is_empty());
     assert_eq!(cut.unanswered, targets);
+
+    // Directed phases change which models are found, never the answer.
+    for path in [&root, &off, &joined] {
+        assert_eq!(
+            answer(&discover_with(path, &[], true)),
+            answer(&discover(path, &[]))
+        );
+    }
 }
 
 #[test]

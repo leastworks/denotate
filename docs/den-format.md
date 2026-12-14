@@ -195,7 +195,10 @@ relation inputs_ready(t: Task) precedence;
 Its facts are used only to order the plan's steps. Each ground fact must have
 one value on every permitted input, in every interpretation of its own
 dependency cone. The planner certifies this in one checker question before it
-relies on it; a fact that varies, has no interpretation, or is left undecided by
+relies on it. For example, `b, q` and `b, !q` together cover `b`. If `b`
+always holds, the head is always true wherever its equations have a model.
+One model with the relevant cones active can witness many such constants.
+A fact that varies, has no interpretation, or is left undecided by
 a limit blocks the plan in either lowering mode. Value questions then treat the
 facts as constants, so they stay out of cycles, proofs and splits. A precedence
 fact is settled only by computing it from its rules, and a value that follows
