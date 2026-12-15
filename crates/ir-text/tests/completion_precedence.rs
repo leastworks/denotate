@@ -5,7 +5,7 @@
 mod layer_one;
 use denotate_check::{AtomKey, GroundAtom, completion_query::*};
 use denotate_plan::{
-    Options, Order,
+    Options, Order, Term,
     completion::{Build, End, Plan, Planner, Problem, Step, Warning},
 };
 use layer_one::*;
@@ -1247,4 +1247,352 @@ fn of_two_conditional_writers_each_event_is_computed_and_their_summary_proved() 
         assert!(proved(&plan, &key(&p, event, &[])).is_empty());
     }
     assert_eq!(validate_all(&p, &plan), 2);
+}
+
+fn build_with_events(
+    p: &denotate_ir_text::LoadedProgram,
+    options: &Options,
+) -> (Build, Vec<String>) {
+    let (build, events) = Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Default::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .build_with_events(options)
+    .unwrap();
+    (build, events.into_iter().map(|e| e.what).collect())
+}
+
+/// Two tasks that read each other's output: parse only on a response, build
+/// only otherwise. `guards` defines `resp`, `pre` and `preb`, computed at the
+/// root; `pre` and `preb` guard the tasks.
+const GUARDS: &str = "resp() :- !i(); pre() :- resp(); preb() :- !resp();";
+fn request_response(guards: &str) -> denotate_ir_text::LoadedProgram {
+    loaded(&format!(
+        "sort V; const v1: V; input i(); input z();
+         input ra(v: V) at_most_one(group_by: ()) result;
+         input rb(v: V) at_most_one(group_by: ()) result;
+         relation resp(); relation pre(); relation preb(); {guards}
+         relation parse() event; parse() :- pre(), ready_p();
+         relation build() event; build() :- preb(), ready_b();
+         relation x(); x() :- parse(), ra(v1); x() :- resp(), z();
+         relation y(); y() :- build(), rb(v1); y() :- !resp(), z();
+         relation ready_p() precedence; ready_p() :- y(); ready_p() :- !y();
+         relation ready_b() precedence; ready_b() :- x(); ready_b() :- !x();
+         verification v {{ semantics: completion; assumptions: []; obligations: []; }}"
+    ))
+}
+
+#[test]
+fn a_split_constant_reaches_the_guards_computed_before_it() {
+    // On each arm of resp, a guard computed at the root folds to a constant
+    // and kills its task: one split, no fix, and the waits resolve.
+    let p = request_response(GUARDS);
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    let splits: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("split on "))
+        .collect();
+    assert_eq!(splits.len(), 1, "{events:#?}");
+    assert!(splits[0].starts_with("split on resp at []"), "{splits:?}");
+    assert!(splits[0].ends_with("; refined 2 / 2"), "{splits:?}");
+    assert!(
+        !events.iter().any(|e| e.starts_with("fixed ")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+    // Each guard's root computation gives its arm's constant, and each task
+    // reads its result only after it was computed true.
+    let e = prepared(&p);
+    let program = Program::new(&p, &e);
+    for w in permitted(&e) {
+        let (_, run) = validate(&e, &program, &plan, &w).unwrap();
+        let resp = run.values[&key(&p, "resp", &[])];
+        assert_eq!(run.values[&key(&p, "pre", &[])], resp);
+        assert_eq!(run.values[&key(&p, "preb", &[])], !resp);
+        assert_eq!(run.values[&key(&p, "parse", &[])], resp);
+        assert_eq!(run.values[&key(&p, "build", &[])], !resp);
+    }
+    assert_eq!(early_reads(&p, &plan, "parse", &key(&p, "ra", &["v1"])), 0);
+    assert_eq!(early_reads(&p, &plan, "build", &key(&p, "rb", &["v1"])), 0);
+}
+
+#[test]
+fn a_fixed_constant_reaches_the_guards_computed_before_it() {
+    // pre is true on every permitted input and preb reads it. A sweep of
+    // one question leaves the knot to fixes, and a fix of pre alone, the
+    // one candidate the cap admits, also settles preb and kills build:
+    // no second fix and no split.
+    let p = request_response(
+        "sort M; const m1: M; input kind(m: M) exactly_one(group_by: ());
+         resp() :- kind(m1); pre() :- resp(); preb() :- !pre();",
+    );
+    let options = Options {
+        max_split_candidates: 1,
+        sweep_questions: Some(1),
+        ..Default::default()
+    };
+    let (build, events) = build_with_events(&p, &options);
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    let fixes: Vec<&String> = events.iter().filter(|e| e.starts_with("fixed ")).collect();
+    assert_eq!(fixes.len(), 1, "{events:#?}");
+    assert!(fixes[0].ends_with(": pre = true"), "{fixes:?}");
+    assert!(
+        !events.iter().any(|e| e.starts_with("split on ")),
+        "{events:#?}"
+    );
+    let runs = validate_all(&p, &plan);
+    let e = prepared(&p);
+    let program = Program::new(&p, &e);
+    for w in permitted(&e) {
+        let (_, run) = validate(&e, &program, &plan, &w).unwrap();
+        assert!(!run.values[&key(&p, "preb", &[])]);
+        assert!(!run.values[&key(&p, "build", &[])]);
+        assert!(run.values[&key(&p, "parse", &[])]);
+    }
+    assert!(runs > 0);
+    assert_eq!(early_reads(&p, &plan, "parse", &key(&p, "ra", &["v1"])), 0);
+}
+
+/// A knot p/q/r joined on g, whose computation `g = x ∧ k` a later split
+/// on k folds. The knot u/v after it reads r, which no authored rule ties
+/// to g, and z reads r again after the second join.
+#[test]
+fn a_split_after_a_join_folds_the_joined_values_through_their_selector() {
+    let p = loaded(
+        "input x(); input y(); input w();
+         relation k(); k() :- y();
+         relation g(); g() :- x(), k();
+         relation witness(); witness() :- witness(), x(), y(); witness() :- !witness(), x(), y();
+         relation p(); relation q(); relation r();
+         p() :- g(), !q(); q() :- !g(), !p(), !r(); r() :- p(), !q();
+         relation u(); relation v(); relation ww(); ww() :- w();
+         u() :- k(), !v(), !ww(); v() :- k(), r(), !u(), w();
+         relation z(); z() :- witness(), !u(), w();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    // k, read twice by the second knot, is its only candidate.
+    let options = Options {
+        max_split_candidates: 1,
+        ..Default::default()
+    };
+    let (build, events) = build_with_events(&p, &options);
+    let Build::Ready(plan) = build else {
+        panic!("{events:#?}")
+    };
+    let splits: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("split on "))
+        .collect();
+    assert!(splits[0].starts_with("split on g at []"), "{splits:?}");
+    // On k = false, g folds to false. Only the join connects g to witness.
+    assert!(splits[1].starts_with("split on k at []"), "{splits:?}");
+    let witness = key(&p, "witness", &[]);
+    let (yes, no) = plan
+        .root()
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            Step::Join {
+                on,
+                when_true: Some(yes),
+                when_false: Some(no),
+                supplies,
+                ..
+            } if *on == key(&p, "g", &[]) && supplies.contains(&witness) => Some((yes, no)),
+            _ => None,
+        })
+        .expect("witness is supplied by the join on g");
+    for (steps, expected) in [(yes, true), (no, false)] {
+        assert!(steps.iter().any(|s| matches!(s,
+            Step::Settle { fact, value, .. } if *fact == witness && *value == expected
+        )));
+    }
+    let End::Branch {
+        on,
+        when_false: Some(arm),
+        ..
+    } = &plan.root().end
+    else {
+        panic!("expected a branch after the join")
+    };
+    assert_eq!(*on, key(&p, "k", &[]));
+    // With the joined proof now known false, z's rule is dead. Its
+    // computation must still wait for the join to publish witness.
+    let z = key(&p, "z", &[]);
+    assert!(arm.steps.iter().any(|s| matches!(s,
+        Step::Compute { fact, expression, prerequisites, .. } if *fact == z &&
+          expression.nodes.as_slice() == [denotate_plan::Term::Constant(false)] && prerequisites.contains(&witness)
+    )), "z still reads witness at runtime: {}", outline(arm));
+    assert_eq!(validate_all(&p, &plan), 8);
+}
+
+#[test]
+fn a_value_every_arm_refines_alike_stays_constant_after_the_join() {
+    // c is computed at the root and false on both arms of g. After the
+    // join on g, t's first rule is dead and t computes its second alone.
+    // The joined p and q differ between the arms and stay conditional.
+    let p = loaded(
+        "input x(); input y(); input w();
+         relation g(); g() :- x();
+         relation g2(); g2() :- g();
+         relation c(); c() :- g(), !g2();
+         relation p(); relation q(); p() :- g(), !q(); q() :- !g(), !p();
+         relation t(); t() :- c(), p(), w(); t() :- w(), y();
+         verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{events:#?}")
+    };
+    let steps = &plan.root().steps;
+    let join = steps
+        .iter()
+        .position(|s| matches!(s, Step::Join { on, .. } if *on == key(&p, "g", &[])))
+        .unwrap_or_else(|| panic!("{}", outline(plan.root())));
+    let Some(Step::Compute {
+        expression,
+        prerequisites,
+        ..
+    }) = steps[join + 1..]
+        .iter()
+        .find(|s| matches!(s, Step::Compute { fact, .. } if *fact == key(&p, "t", &[])))
+    else {
+        panic!("{}", outline(plan.root()))
+    };
+    let reads: BTreeSet<&AtomKey> = expression
+        .nodes
+        .iter()
+        .filter_map(|t| match t {
+            Term::Read(k) => Some(k),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reads,
+        BTreeSet::from([&key(&p, "w", &[]), &key(&p, "y", &[])]),
+        "{}",
+        outline(plan.root())
+    );
+    assert!(prerequisites.contains(&key(&p, "c", &[])));
+    assert_eq!(validate_all(&p, &plan), 8);
+}
+
+/// H's computation `h = hc = g2 = g` is folded on both arms of g: true,
+/// with every fact settled, and false, with m and n left open.
+fn folded_hypothesis(extra: &str) -> denotate_ir_text::LoadedProgram {
+    loaded(&format!(
+        "input x(); input y();
+         relation g(); g() :- x();
+         relation g2(); g2() :- g();
+         relation hc(); hc() :- g2();
+         relation h(); h() :- hc();
+         relation p(); relation q(); p() :- g(), !q(); q() :- !g(), !p(), y();
+         relation m(); relation n(); m() :- !g(), !n(), y(); n() :- !g(), !m(), y();
+         {extra}
+         verification v {{ semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }}"
+    ))
+}
+
+#[test]
+fn a_folded_hypothesis_keeps_its_rejection_and_certification_obligations() {
+    // No root probe: classification is answered on the paths. H folded
+    // false ends its arm only through the rejection question, and that
+    // arm still owes classification existence; H folded true owes its
+    // trace check and ambiguity.
+    let p = folded_hypothesis("");
+    let options = Options {
+        classification_probe: Some(0),
+        ..Default::default()
+    };
+    let (build, events) = build_with_events(&p, &options);
+    let Build::Ready(plan) = build else {
+        panic!("{events:#?}")
+    };
+    let split = events
+        .iter()
+        .find(|e| e.starts_with("split on g at []"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(split.ends_with("; refined 3 / 3"), "{split}");
+    let End::Branch {
+        when_true: Some(t),
+        when_false: Some(f),
+        ..
+    } = &plan.root().end
+    else {
+        panic!("{}", outline(plan.root()))
+    };
+    assert!(matches!(t.end, End::Complete), "{}", outline(plan.root()));
+    assert!(matches!(f.end, End::Rejected), "{}", outline(plan.root()));
+    let rejected = events
+        .iter()
+        .position(|e| e.starts_with("rejected [g = false]"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(
+        events[..rejected]
+            .iter()
+            .any(|e| e.starts_with("trace check at [g = true]")),
+        "{events:#?}"
+    );
+    assert!(
+        events.iter().any(|e| e
+            .starts_with("scheduling finished; certifying 1 existence and 1 ambiguity regions")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 4);
+
+    // A broken totality promise: a proof of a = false that no
+    // interpretation supports where enabled holds. The folded accepted
+    // arm's trace check still finds it.
+    let p = folded_hypothesis("input enabled(); relation a(); a() :- !a(), enabled();");
+    let (build, events) = build_with_events(&p, &options);
+    let Build::Problems(problems) = build else {
+        panic!("{build:?}\n{events:#?}")
+    };
+    assert!(
+        problems
+            .iter()
+            .any(|q| matches!(q, Problem::ProcessingNoMeaning { path, .. }
+            if *path == vec![(key(&p, "g", &[]), true)])),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_wait_cycle_live_after_folding_still_cannot_be_sequenced() {
+    // Both guards fold to resp: on resp = false both tasks are dead, and on
+    // resp = true both apply and wait on each other.
+    let p = request_response("resp() :- !i(); pre() :- resp(); preb() :- resp();");
+    for validate_lowering in [false, true] {
+        let options = Options {
+            validate_lowering,
+            ..Default::default()
+        };
+        let (build, events) = build_with_events(&p, &options);
+        let Build::Problems(problems) = build else {
+            panic!("{build:?}\n{events:#?}")
+        };
+        let [Problem::CannotSequence { path, facts, .. }] = problems.as_slice() else {
+            panic!("{problems:#?}\n{events:#?}")
+        };
+        // The Response path, reached by a split and a fix.
+        assert_eq!(
+            path.first(),
+            Some(&(key(&p, "pre", &[]), true)),
+            "{events:#?}"
+        );
+        assert!(path.iter().all(|(_, v)| *v), "{path:?}");
+        for fact in ["parse", "build", "ready_p", "ready_b"] {
+            assert!(facts.contains(&key(&p, fact, &[])), "{fact}: {facts:?}");
+        }
+    }
 }

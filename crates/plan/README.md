@@ -280,6 +280,19 @@ before each difference round to the values that differ from the reference, so
 the solver tries to flip several targets in one model. It is off by default.
 Completed discoveries agree. A cutoff can leave different targets unanswered.
 
+**Constants reach computed facts.** A split outcome or a fix can make a fact
+that was already computed constant on its path. Its computed readers are then
+rechecked through their saved computations, to a fixed point. A reader whose
+computation folds to one value is constant there, in three values: one false
+conjunct decides an AND, and a join's conditional decides when both arms agree.
+It keeps its step and formula and adds no step: that computation already gives
+the value on every run of the path. Rules then see the constant, so a rule it
+eliminates no longer holds its head back or keeps a wait cycle live. A join's
+computation also depends on its selector, so a later constant there reaches it.
+After a join, a value every feasible arm made the same constant stays constant.
+Split trials propagate in the same way, are credited for the open facts it
+settles and restore what they refined.
+
 **Precedence relations.** Facts of relations declared `precedence` order steps
 only. Before scheduling, one checker question certifies that each has one value
 in every interpretation of its own cone on every permitted input. Facts constant

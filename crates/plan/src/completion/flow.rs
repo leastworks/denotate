@@ -465,6 +465,12 @@ enum F {
     If(A, Rc<F>, Rc<F>),
 }
 impl State {
+    /// A split outcome or fix makes computed `a` constant on this path. Its
+    /// computed readers are rechecked at the next evaluation.
+    fn make_constant(&mut self, a: A, value: bool) {
+        self.known[a] = Some(Known::Constant(value));
+        self.unrefined.push(a);
+    }
     /// The path and choices a shared discovery answer depends on, by count.
     fn context(&self) -> (usize, usize) {
         (self.outcomes.len(), self.assumed.len() + self.guarded.len())
@@ -485,6 +491,17 @@ struct State {
     formula: Vec<Option<Rc<F>>>,
     /// Settled derived facts in the order they were settled.
     order: Vec<A>,
+    /// Computed facts made constant on this path (a split outcome, a fix or
+    /// a refinement) whose computed readers are not yet rechecked.
+    unrefined: Vec<A>,
+    /// Computed facts whose saved computation folds to a constant on this
+    /// path, in order. They keep their step and formula; a trial restores
+    /// them on undo.
+    refined: Vec<A>,
+    /// Readers that a join's computation adds beyond the authored rules:
+    /// each joined fact under every fact its formula reads, its selector
+    /// included.
+    dependents: Rc<BTreeMap<A, Vec<A>>>,
     outcomes: Vec<(A, bool)>,
     /// Literals settled directly under H on this path.
     assumed: Vec<(A, bool)>,
@@ -1043,6 +1060,9 @@ impl Flow<'_> {
             known: vec![None; n],
             formula: vec![None; n],
             order: vec![],
+            unrefined: vec![],
+            refined: vec![],
+            dependents: Rc::default(),
             outcomes: vec![],
             assumed: vec![],
             guarded: vec![],
@@ -1379,8 +1399,13 @@ impl Flow<'_> {
                 a.settled.iter().filter(|f| frontier.contains(f)).count()
             })
         };
+        // Computed facts each arm refined to a constant.
+        let refined = |a: &Option<Arm>| {
+            a.as_ref()
+                .map_or(0, |a| a.state.refined.len() - s.refined.len())
+        };
         let label = format!(
-            "split on {} at {}: open {} -> arms {} / {}; frontier gain {} / {} of {}; shortlist {} frontier premises of {} eligible; {} candidates before cap {}",
+            "split on {} at {}: open {} -> arms {} / {}; frontier gain {} / {} of {}; shortlist {} frontier premises of {} eligible; {} candidates before cap {}; refined {} / {}",
             self.label(&self.facts[on].key),
             self.path_label(&s),
             s.open,
@@ -1392,7 +1417,9 @@ impl Flow<'_> {
             self.shortlist.0.min(self.options.max_split_candidates),
             self.shortlist.0,
             self.shortlist.1,
-            self.options.max_split_candidates
+            self.options.max_split_candidates,
+            refined(&arms[0]),
+            refined(&arms[1])
         );
         self.event(label);
         let feasible: Vec<&Arm> = arms.iter().flatten().collect();
@@ -1489,7 +1516,7 @@ impl Flow<'_> {
                 continue;
             }
             if let Some(f) = &s.formula[a] {
-                reads_of(f, &mut pending);
+                reads_of(f, &mut pending, &mut self.work)?;
             }
         }
         let mut computed = vec![];
@@ -2413,7 +2440,17 @@ impl Flow<'_> {
     }
     /// Settle every open fact whose rules can be evaluated on this path.
     fn evaluate(&mut self, s: &mut State, steps: &mut Vec<Step>) -> Result<()> {
-        self.evaluate_from(s, self.open_facts(s), steps, |work, n| work.tick(n))
+        self.evaluate_from(s, self.open_facts(s), steps, |work, n| work.tick(n))?;
+        #[cfg(debug_assertions)]
+        {
+            let mut full = s.clone();
+            self.refine_all(&mut full)?;
+            assert!(
+                full.known == s.known,
+                "seeded refinement missed a computed fact a full fixed point folds"
+            );
+        }
+        Ok(())
     }
     fn open_facts(&self, s: &State) -> Vec<A> {
         (0..self.facts.len())
@@ -2431,6 +2468,10 @@ impl Flow<'_> {
         steps: &mut Vec<Step>,
         mut charge: impl FnMut(&mut Work<'_>, usize) -> Result<()>,
     ) -> Result<()> {
+        // New constants reach computed facts first. Evaluation settles only
+        // open facts, from premises it leaves out of their formulas once
+        // constant, so it makes no further refinement.
+        self.refine(s, &mut pending, &mut charge)?;
         while let Some(a) = pending.pop() {
             charge(&mut self.work, 1)?;
             if s.known[a].is_some() {
@@ -2452,6 +2493,70 @@ impl Flow<'_> {
             );
         }
         Ok(())
+    }
+    /// Propagate the constants computed facts acquired on this path through
+    /// the saved computations of their computed readers, to a fixed point.
+    /// A reader whose formula folds to one value becomes that constant with
+    /// no step: its computation already yields the value on every run
+    /// reaching the path. Open readers join `pending` for the evaluator.
+    fn refine(
+        &mut self,
+        s: &mut State,
+        pending: &mut Vec<A>,
+        charge: &mut impl FnMut(&mut Work<'_>, usize) -> Result<()>,
+    ) -> Result<()> {
+        while let Some(c) = s.unrefined.pop() {
+            let joined = s.dependents.get(&c).map(Vec::as_slice).unwrap_or_default();
+            charge(
+                &mut self.work,
+                self.facts[c].readers.len() + joined.len() + 1,
+            )?;
+            for &r in self.facts[c].readers.iter().chain(joined) {
+                match s.known[r] {
+                    None => pending.push(r),
+                    Some(Known::Computed) => {
+                        let f = s.formula[r].clone().expect("a computed fact has a formula");
+                        let value = fold(&f, &s.known, &mut BTreeMap::new(), &mut || {
+                            charge(&mut self.work, 1)
+                        })?;
+                        if let Some(v) = value {
+                            s.known[r] = Some(Known::Constant(v));
+                            s.refined.push(r);
+                            s.unrefined.push(r);
+                        }
+                    }
+                    Some(Known::Constant(_)) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The refinements an independent pass over every computed fact finds,
+    /// for comparison with the seeded propagation.
+    #[cfg(debug_assertions)]
+    fn refine_all(&self, s: &mut State) -> Result<()> {
+        s.unrefined.clear();
+        loop {
+            let mut changed = false;
+            let mut memo = BTreeMap::new();
+            for a in 0..s.known.len() {
+                if s.known[a] != Some(Known::Computed) {
+                    continue;
+                }
+                let f = s.formula[a].clone().expect("a computed fact has a formula");
+                if let Some(v) = fold(&f, &s.known, &mut memo, &mut || {
+                    self.work.limits.cancellation.check()
+                })? {
+                    s.known[a] = Some(Known::Constant(v));
+                    changed = true;
+                    // Folds memoised under the old value are stale.
+                    memo.clear();
+                }
+            }
+            if !changed {
+                return Ok(());
+            }
+        }
     }
     fn evaluate_one(&self, s: &mut State, a: A, steps: &mut Vec<Step>) -> bool {
         let mut live = vec![];
@@ -3574,7 +3679,8 @@ impl Flow<'_> {
             reads_of(
                 s.formula[a].as_ref().expect("an outcome is settled"),
                 &mut reads,
-            );
+                &mut self.work,
+            )?;
             pending.extend(reads);
         }
         let mut computed = vec![];
@@ -3720,7 +3826,7 @@ impl Flow<'_> {
         // The fixed outcomes extend every later question's scope: proof
         // results found without them are asked again.
         for (c, v) in proposals {
-            s.known[c] = Some(Known::Constant(v));
+            s.make_constant(c, v);
             s.outcomes.push((c, v));
         }
         // Fixed outcomes keep the reachable inputs: the memo stays valid.
@@ -3766,7 +3872,7 @@ impl Flow<'_> {
             let mut forced = [0; 2];
             for (slot, value) in forced.iter_mut().zip([true, false]) {
                 let mut t = s.clone();
-                t.known[c] = Some(Known::Constant(value));
+                t.make_constant(c, value);
                 t.outcomes.push((c, value));
                 self.evaluate(&mut t, &mut vec![])?;
                 let path = self.path(&t)?;
@@ -4000,7 +4106,7 @@ impl Flow<'_> {
             let mut trials = vec![];
             for value in [true, false] {
                 let mut t = s.clone();
-                t.known[c] = Some(Known::Constant(value));
+                t.make_constant(c, value);
                 t.outcomes.push((c, value));
                 t.failed.clear();
                 t.attempted.clear();
@@ -4073,34 +4179,38 @@ impl Flow<'_> {
             let mut cycle = [0; 2];
             for ((gain, cycle), value) in gains.iter_mut().zip(cycle.iter_mut()).zip([true, false])
             {
-                t.known[c] = Some(Known::Constant(value));
-                let readers: Vec<A> = self.facts[c]
-                    .readers
-                    .iter()
-                    .rev()
-                    .copied()
-                    .filter(|r| t.known[*r].is_none())
-                    .collect();
+                t.make_constant(c, value);
+                // The candidate's readers, and those of the computed facts
+                // it refines, are evaluated from that change.
                 let evaluated =
-                    self.evaluate_from(&mut t, readers, &mut vec![], |work, n| work.tick(n));
+                    self.evaluate_from(&mut t, vec![], &mut vec![], |work, n| work.tick(n));
                 *gain = s.open - t.open;
                 // A computed wait is progress, like a frontier fact.
                 *cycle = t.order[s.order.len()..]
                     .iter()
                     .filter(|a| frontier.contains(a) || self.facts[**a].precedence)
                     .count();
-                // Undo: t is s again.
+                #[cfg(debug_assertions)]
+                let seeded = t.known.clone();
+                // Undo: t is s again, refinements of facts settled before
+                // the trial included.
                 for a in t.order.drain(s.order.len()..) {
-                    t.known[a] = s.known[a].clone();
+                    t.known[a] = s.known[a];
                     t.formula[a] = s.formula[a].clone();
                 }
+                for a in t.refined.drain(s.refined.len()..) {
+                    t.known[a] = s.known[a];
+                }
+                t.unrefined.clear();
                 (t.open, t.settled_by) = (s.open, s.settled_by);
-                t.known[c] = s.known[c].clone();
+                t.known[c] = s.known[c];
                 evaluated?;
                 #[cfg(debug_assertions)]
                 {
+                    debug_assert!(t.known == s.known, "a trial left a refinement behind");
                     let mut full = s.clone();
                     full.known[c] = Some(Known::Constant(value));
+                    self.refine_all(&mut full)?;
                     let pending = self.open_facts(&full);
                     // The reference calculation still polls caller cancellation.
                     // Its work belongs to the assertion, outside the planner allowance.
@@ -4115,6 +4225,10 @@ impl Flow<'_> {
                         (*gain, *cycle),
                         (s.open - full.open, full_cycle),
                         "a reader-seeded trial differs from full evaluation"
+                    );
+                    assert!(
+                        seeded == full.known,
+                        "a reader-seeded trial's refinements differ from a full fixed point"
                     );
                 }
             }
@@ -4238,7 +4352,7 @@ impl Flow<'_> {
             let mut resolved = [None, None];
             for (slot, value) in resolved.iter_mut().zip([true, false]) {
                 let mut t = s.clone();
-                t.known[c] = Some(Known::Constant(value));
+                t.make_constant(c, value);
                 t.outcomes.push((c, value));
                 self.evaluate(&mut t, &mut vec![])?;
                 let settled: usize = heavy
@@ -4314,7 +4428,7 @@ impl Flow<'_> {
         value: bool,
     ) -> Result<std::result::Result<Option<Arm>, Inconclusive>> {
         let mut state = s.clone();
-        state.known[c] = Some(Known::Constant(value));
+        state.make_constant(c, value);
         state.outcomes.push((c, value));
         state.failed.clear();
         state.attempted.clear();
@@ -4430,6 +4544,55 @@ impl Flow<'_> {
             s.settled_by[0] += 1;
             // An arm may hold a proof or a private value: keep the check.
             s.checked.insert(*a);
+        }
+        // A joined value, or one the continuation already had, is constant
+        // where every feasible arm has the same constant: each run takes one
+        // of them. Arm-private facts stay private.
+        let feasible: Vec<&State> = arms.iter().flatten().map(|a| &a.state).collect();
+        let agreed = |a: A| match feasible[0].known[a] {
+            Some(Known::Constant(v))
+                if feasible
+                    .iter()
+                    .all(|t| t.known[a] == Some(Known::Constant(v))) =>
+            {
+                Some(v)
+            }
+            _ => None,
+        };
+        let parent = feasible[0].refined[s.refined.len()..]
+            .iter()
+            .copied()
+            .filter(|a| s.known[*a] == Some(Known::Computed) && !joined.contains(a));
+        let mut constant: Vec<(A, bool)> = vec![];
+        for a in joined.iter().copied().chain(parent) {
+            self.work.tick(feasible.len())?;
+            if let Some(v) = agreed(a) {
+                constant.push((a, v));
+            }
+        }
+        for (a, v) in constant {
+            if !joined.contains(&a) {
+                s.refined.push(a);
+            }
+            s.known[a] = Some(Known::Constant(v));
+            s.unrefined.push(a);
+        }
+        // A computation that still varies reads the selector and the arms'
+        // values: a later constant among them reaches it.
+        for a in joined {
+            if s.known[*a] != Some(Known::Computed) {
+                continue;
+            }
+            let mut reads = vec![];
+            reads_of(s.formula[*a].as_ref().unwrap(), &mut reads, &mut self.work)?;
+            reads.sort_unstable();
+            reads.dedup();
+            self.work.tick(reads.len())?;
+            let dependents = Rc::make_mut(&mut s.dependents);
+            for r in reads {
+                // Each newly joined head is indexed once on this path.
+                dependents.entry(r).or_default().push(*a);
+            }
         }
         // A choice under H made on an arm and joined holds, with its value,
         // on the runs that took that arm: later questions and steps keep it.
@@ -4571,18 +4734,79 @@ fn cutoff(e: &CheckError) -> Option<Inconclusive> {
         _ => None,
     }
 }
-fn reads_of(f: &Rc<F>, out: &mut Vec<A>) {
-    match &**f {
-        F::Const(_) => {}
-        F::Read(a) => out.push(*a),
-        F::Not(x) => reads_of(x, out),
-        F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| reads_of(x, out)),
-        F::If(a, t, e) => {
-            out.push(*a);
-            reads_of(t, out);
-            reads_of(e, out);
+/// The value `f` takes on every run reaching the path, from the constants
+/// settled there, in three values: `None` when the fold is undecided. An unknown `If`
+/// selector still decides when both arms give the same value.
+fn fold(
+    f: &Rc<F>,
+    known: &[Option<Known>],
+    memo: &mut BTreeMap<*const F, Option<bool>>,
+    tick: &mut impl FnMut() -> Result<()>,
+) -> Result<Option<bool>> {
+    tick()?;
+    if let Some(v) = memo.get(&Rc::as_ptr(f)) {
+        return Ok(*v);
+    }
+    let v = match &**f {
+        F::Const(v) => Some(*v),
+        F::Read(a) => match known[*a] {
+            Some(Known::Constant(v)) => Some(v),
+            _ => None,
+        },
+        F::Not(x) => fold(x, known, memo, tick)?.map(|v| !v),
+        F::And(xs) | F::Or(xs) => {
+            // The deciding value: false for AND, true for OR.
+            let decides = matches!(&**f, F::Or(_));
+            let mut all = Some(!decides);
+            for x in xs {
+                match fold(x, known, memo, tick)? {
+                    Some(v) if v == decides => {
+                        all = Some(decides);
+                        break;
+                    }
+                    Some(_) => {}
+                    None => all = None,
+                }
+            }
+            all
+        }
+        F::If(a, t, e) => match known[*a] {
+            Some(Known::Constant(true)) => fold(t, known, memo, tick)?,
+            Some(Known::Constant(false)) => fold(e, known, memo, tick)?,
+            _ => match (fold(t, known, memo, tick)?, fold(e, known, memo, tick)?) {
+                (Some(t), Some(e)) if t == e => Some(t),
+                _ => None,
+            },
+        },
+    };
+    memo.insert(Rc::as_ptr(f), v);
+    Ok(v)
+}
+/// Collect reads from a saved formula. Inlining preserves shared subexpressions,
+/// so visit each distinct node once even when several arms reference it.
+fn reads_of(f: &Rc<F>, out: &mut Vec<A>, work: &mut Work<'_>) -> Result<()> {
+    let mut todo = vec![f];
+    let mut seen = BTreeSet::new();
+    while let Some(node) = todo.pop() {
+        work.tick(1)?;
+        if !seen.insert(Rc::as_ptr(node)) {
+            continue;
+        }
+        match &**node {
+            F::Const(_) => {}
+            F::Read(a) => out.push(*a),
+            F::Not(x) => todo.push(x),
+            F::And(xs) | F::Or(xs) => {
+                work.tick(xs.len())?;
+                todo.extend(xs.iter().rev());
+            }
+            F::If(a, yes, no) => {
+                out.push(*a);
+                todo.extend([no, yes]);
+            }
         }
     }
+    Ok(())
 }
 /// Strongly connected component per node (Kosaraju, iterative); a node's
 /// component number is lower than those of the components it reaches.
@@ -4634,4 +4858,58 @@ fn components(edges: &[Vec<usize>]) -> Vec<usize> {
         next += 1;
     }
     component
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependency_collection_visits_shared_join_formulas_within_its_work_limit() {
+        let mut f = Rc::new(F::Read(1));
+        for _ in 0..20 {
+            f = Rc::new(F::If(0, f.clone(), f));
+        }
+        let limits = Limits {
+            max_work: 200,
+            ..Limits::default()
+        };
+        let mut work = Work {
+            limits: &limits,
+            start: Instant::now(),
+            work: 0,
+        };
+        let mut reads = vec![];
+        reads_of(&f, &mut reads, &mut work).unwrap();
+        assert_eq!(reads.iter().filter(|&&r| r == 1).count(), 1);
+        assert!(reads.contains(&0));
+        work.work = limits.max_work;
+        reads.clear();
+        assert!(matches!(
+            reads_of(&f, &mut reads, &mut work),
+            Err(CheckError::LimitExceeded { .. })
+        ));
+        assert!(reads.is_empty());
+    }
+
+    #[test]
+    fn folding_decides_only_what_the_constants_decide() {
+        // 0 constant true, 1 constant false, 2 computed.
+        let known = [
+            Some(Known::Constant(true)),
+            Some(Known::Constant(false)),
+            Some(Known::Computed),
+        ];
+        let read = |a| Rc::new(F::Read(a));
+        let fold =
+            |f: F| super::fold(&Rc::new(f), &known, &mut BTreeMap::new(), &mut || Ok(())).unwrap();
+        assert_eq!(fold(F::And(vec![read(2), read(1)])), Some(false));
+        assert_eq!(fold(F::And(vec![read(2), read(0)])), None);
+        assert_eq!(fold(F::Or(vec![read(2), read(0)])), Some(true));
+        assert_eq!(fold(F::Or(vec![read(2), read(1)])), None);
+        assert_eq!(fold(F::Not(read(1))), Some(true));
+        // An unknown selector decides when both arms agree.
+        assert_eq!(fold(F::If(2, read(0), Rc::new(F::Const(true)))), Some(true));
+        assert_eq!(fold(F::If(2, read(0), read(1))), None);
+        assert_eq!(fold(F::If(1, read(2), read(0))), Some(true));
+    }
 }
