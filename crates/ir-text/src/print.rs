@@ -483,7 +483,7 @@ pub fn print(p: &ExportProgram<'_>, options: PrintOptions) -> Result<ExportBundl
         add(
             r.id.into(),
             format!(
-                "{} {}({params}){}{}{}{}",
+                "{} {}({params}){}{}{}{}{}",
                 if r.role == RelationRole::Input {
                     "input"
                 } else {
@@ -509,6 +509,7 @@ pub fn print(p: &ExportProgram<'_>, options: PrintOptions) -> Result<ExportBundl
                     ))
                     .unwrap_or_default(),
                 if r.precedence { " precedence" } else { "" },
+                if r.event { " event" } else { "" },
                 if r.result { " result" } else { "" }
             ),
             single(r.id.into()),

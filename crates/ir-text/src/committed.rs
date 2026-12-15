@@ -516,6 +516,9 @@ pub fn write_committed(
         if r.precedence {
             write!(out, " precedence")?;
         }
+        if r.event {
+            write!(out, " event")?;
+        }
         if r.result {
             write!(out, " result")?;
         }

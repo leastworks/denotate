@@ -19,10 +19,17 @@ pub struct Execution {
     pub values: BTreeMap<AtomKey, bool>,
     /// Facts in the order they were settled, arm values included.
     pub trace: Vec<AtomKey>,
+    /// Trace positions where a rule step computed true, including private join-arm steps.
+    pub computed_true: Vec<usize>,
     /// Branches and joins taken, in order: the fact tested and its value.
     pub branches: Vec<(AtomKey, bool)>,
     /// The proof steps run, in order, for a validator with a checker.
     pub proofs: Vec<Proof>,
+    /// The inputs rule steps consumed, in order. Each comes with the number
+    /// of facts settled before it, so it precedes `trace[i]`, including the
+    /// fact its own step settles. Proofs and the check of a step against its
+    /// definition consume nothing.
+    pub reads: Vec<(usize, AtomKey)>,
 }
 /// A proof step as it ran: its claim and the values of its prerequisites
 /// (the path's outcomes and earlier choices under H) before the step.
@@ -42,13 +49,15 @@ pub struct Proof {
 struct Runner<'p> {
     order: Order,
     precedence: &'p BTreeSet<AtomKey>,
-    waits: &'p BTreeSet<(AtomKey, bool)>,
+    events: &'p BTreeSet<AtomKey>,
     inputs: &'p BTreeSet<AtomKey>,
     work: crate::run::Work,
     values: BTreeMap<AtomKey, bool>,
     trace: Vec<AtomKey>,
+    computed_true: Vec<usize>,
     branches: Vec<(AtomKey, bool)>,
     proofs: Vec<Proof>,
+    reads: Vec<(usize, AtomKey)>,
     region: Vec<(usize, bool)>,
 }
 impl Plan {
@@ -68,13 +77,15 @@ impl Plan {
         let mut r = Runner {
             order,
             precedence: &self.precedence,
-            waits: &self.waits,
+            events: &self.events,
             inputs: &self.inputs,
             work: crate::run::Work { left: max_work },
             values: BTreeMap::new(),
             trace: vec![],
+            computed_true: vec![],
             branches: vec![],
             proofs: vec![],
+            reads: vec![],
             region: vec![],
         };
         for k in &self.inputs {
@@ -130,8 +141,10 @@ impl Plan {
             outcome,
             values: r.values,
             trace: r.trace,
+            computed_true: r.computed_true,
             branches: r.branches,
             proofs: r.proofs,
+            reads: r.reads,
         })
     }
 }
@@ -173,11 +186,25 @@ impl<'p> Runner<'p> {
                 ..
             } => {
                 let visible = self.visible(prerequisites)?;
-                let v = crate::run::evaluate(expression, &visible, None, &mut self.work)?;
+                let mut consumed = vec![];
+                let v = consume(
+                    expression,
+                    &visible,
+                    self.inputs,
+                    &mut self.work,
+                    &mut consumed,
+                )?;
+                let at = self.trace.len();
+                self.reads
+                    .extend(consumed.into_iter().map(|k| (at, k.clone())));
                 if partial(definition, &visible, &mut self.work)? != Some(v) {
                     return Err(ExecutionError::DefinitionMismatch(fact.clone()));
                 }
-                self.set(fact, v)
+                self.set(fact, v)?;
+                if v {
+                    self.computed_true.push(at);
+                }
+                Ok(())
             }
             Step::Settle {
                 fact,
@@ -192,7 +219,7 @@ impl<'p> Runner<'p> {
                     return Err(ExecutionError::DefinitionMismatch(fact.clone()));
                 }
                 // Only computation, after the wait, gives these values.
-                if self.precedence.contains(fact) || self.waits.contains(&(fact.clone(), *value)) {
+                if self.precedence.contains(fact) || *value && self.events.contains(fact) {
                     return Err(ExecutionError::WaitSkipped(fact.clone()));
                 }
                 let context = self
@@ -257,6 +284,98 @@ impl<'p> Runner<'p> {
         }
         Ok(out)
     }
+}
+/// A rule step's value as a run consumes it: `And` and `Or` stop at the
+/// first operand, in order, that decides them, and an `If` reads only its
+/// chosen branch. The inputs read are pushed to `consumed`, once each.
+fn consume<'e>(
+    e: &'e Expression,
+    values: &BTreeMap<AtomKey, bool>,
+    inputs: &BTreeSet<AtomKey>,
+    work: &mut crate::run::Work,
+    consumed: &mut Vec<&'e AtomKey>,
+) -> std::result::Result<bool, ExecutionError> {
+    struct Run<'a, 'e> {
+        e: &'e Expression,
+        values: &'a BTreeMap<AtomKey, bool>,
+        inputs: &'a BTreeSet<AtomKey>,
+        work: &'a mut crate::run::Work,
+        consumed: &'a mut Vec<&'e AtomKey>,
+        seen_inputs: BTreeSet<&'e AtomKey>,
+        known: Vec<Option<bool>>,
+    }
+    impl<'e> Run<'_, 'e> {
+        fn read(&mut self, k: &'e AtomKey) -> std::result::Result<bool, ExecutionError> {
+            let v = crate::run::read(self.values, None, k)?;
+            if self.inputs.contains(k) && self.seen_inputs.insert(k) {
+                self.consumed.push(k);
+            }
+            Ok(v)
+        }
+        fn node(&mut self, i: usize, parent: usize) -> std::result::Result<bool, ExecutionError> {
+            if i >= parent {
+                return Err(ExecutionError::InvalidPlan);
+            }
+            self.work.tick()?;
+            if let Some(v) = self.known[i] {
+                return Ok(v);
+            }
+            let e = self.e;
+            let v = match &e.nodes[i] {
+                Term::Constant(v) => *v,
+                Term::Read(k) => self.read(k)?,
+                Term::Not(c) => !self.node(*c, i)?,
+                Term::And(xs) => {
+                    let mut all = true;
+                    for c in xs {
+                        if !self.node(*c, i)? {
+                            all = false;
+                            break;
+                        }
+                    }
+                    all
+                }
+                Term::Or(xs) => {
+                    let mut any = false;
+                    for c in xs {
+                        if self.node(*c, i)? {
+                            any = true;
+                            break;
+                        }
+                    }
+                    any
+                }
+                Term::If {
+                    atom,
+                    when_true,
+                    when_false,
+                } => {
+                    let arm = if self.read(atom)? {
+                        when_true
+                    } else {
+                        when_false
+                    };
+                    self.node(*arm, i)?
+                }
+            };
+            self.known[i] = Some(v);
+            Ok(v)
+        }
+    }
+    let n = e.nodes.len();
+    if e.root >= n {
+        return Err(ExecutionError::InvalidPlan);
+    }
+    let mut run = Run {
+        e,
+        values,
+        inputs,
+        work,
+        consumed,
+        seen_inputs: BTreeSet::new(),
+        known: vec![None; n],
+    };
+    run.node(e.root, n)
 }
 /// Three-valued evaluation: `None` where an unset fact decides the value.
 fn partial(

@@ -980,6 +980,10 @@
         "required": false,
         "types": [
           {
+            "type": "event",
+            "named": false
+          },
+          {
             "type": "precedence",
             "named": false
           },
@@ -1487,6 +1491,10 @@
   },
   {
     "type": "empty",
+    "named": false
+  },
+  {
+    "type": "event",
     "named": false
   },
   {

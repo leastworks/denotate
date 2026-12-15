@@ -401,6 +401,48 @@ fn precedence_round_trips_and_belongs_on_a_derived_relation() {
 }
 
 #[test]
+fn event_round_trips_and_belongs_on_a_derived_relation() {
+    let p = single(
+        "input raw(); relation call() event; call() :- raw(); verification v {semantics:completion; assumptions:[]; obligations:[];}",
+    );
+    let call = p.corpus.relations().find(|r| r.name == "call").unwrap();
+    assert!(call.event && !call.precedence && !call.result);
+    roundtrip(&p);
+    let source = SourceFile::new("file:///program.den", 1, "input raw() event;");
+    let error = load(
+        &ProgramMembership::single("root", [source.uri.clone()]),
+        &[source],
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("event belongs on a derived relation"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn the_ir_rejects_combined_event_and_precedence_modifiers_in_either_order() {
+    for modifier in ["event", "precedence"] {
+        let mut p = single(&format!("relation call() {modifier};"));
+        let id = p.corpus.relations().find(|r| r.name == "call").unwrap().id;
+        let result = if modifier == "event" {
+            p.corpus.declare_precedence(id)
+        } else {
+            p.corpus.declare_event(id)
+        };
+        assert!(matches!(
+            result,
+            Err(ConstructionError::InvalidTiming { .. })
+        ));
+        let r = p.corpus.relation(id).unwrap();
+        assert_eq!(
+            (r.event, r.precedence),
+            (modifier == "event", modifier == "precedence")
+        );
+    }
+}
+
+#[test]
 fn result_round_trips_and_belongs_on_an_input() {
     let p = single(
         "input raw() result; relation r(); r() :- raw(); verification v {semantics:completion; assumptions:[]; obligations:[];}",

@@ -291,13 +291,16 @@ then substitute these constants; totality, existence, check 2, classification
 and trace checks keep the original equations. A proof found on the substituted
 equations is installed only once the original scope has an interpretation on a
 run of the path. The facts stay out of the value cycles, proof targets and
-splits, and are settled only by computation. Call literals are the values that
-follow from a precedence fact on the way to the guard of a guarded read: a body
-on that route that reads an input declared `result`, judged per body. Values
-after it keep their proofs. With no result declared, every body on the route
-that reads an input is a guarded read, and the route continues past it. Proofs and
-choices under H never settle a call literal, and the reference interpreter
-rejects a plan that does. A split that lets a precedence fact be computed counts
+splits, and are settled only by computation. Facts of relations declared
+`event` are settled true only by computation too, with or without precedence
+facts: proofs, fixes and choices under H, the hypothesis included, may settle
+them false only. Every other fact keeps its proofs. The reference interpreter
+rejects a plan that proves a precedence fact or a true event. With warnings
+requested, the build also reports an event rule that reads an undeclared alias
+of a wait it does not read itself (`HiddenWait`) and a rule that reads a
+`result` input without a positive event literal or a precedence literal in the
+same body (`UnguardedRead`).
+A split that lets a precedence fact be computed counts
 as progress. A path blocked with every split tried, whose open facts still wait
 on each other through a precedence fact, is reported as `CannotSequence`; at a
 split limit, or when the candidate cap dropped a candidate, the block stays a
@@ -409,5 +412,12 @@ order. Origins are attached to steps from their rules.
 **Interpreter.** `completion::Plan::execute` runs one permitted input assignment in
 `Semantic` or `ReverseSemantic` order. A rule step sees only its prerequisites and
 the inputs, and must agree with its definition. Proof steps are returned with their
-pre-step context for a validator with a checker (`Execution::proofs`). Task calls
-are layer 2: the embedding decides what happens when a fact is evaluated.
+pre-step context for a validator with a checker (`Execution::proofs`). A rule step
+consumes its expression in order: `And` and `Or` stop at the first operand that
+decides them, and the planner lists settled facts before inputs and declared
+results last, so a false guard leaves its result unread. `Execution::reads` lists
+the inputs consumed, each placed before the fact its own step settles; proofs and
+definition checks consume nothing. `Execution::computed_true` records the trace
+positions where a rule step published a true value, including inside a join
+arm whose private values go out of scope. Task calls are layer 2: the embedding decides
+what happens when a fact is evaluated, and which event produces which result.

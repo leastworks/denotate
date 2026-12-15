@@ -201,10 +201,24 @@ One model with the relevant cones active can witness many such constants.
 A fact that varies, has no interpretation, or is left undecided by
 a limit blocks the plan in either lowering mode. Value questions then treat the
 facts as constants, so they stay out of cycles, proofs and splits. A precedence
-fact is settled only by computing it from its rules, and a value that follows
-from it on the way to a guarded input read is settled only by computation too.
-A path whose remaining facts wait on each other is reported as one that cannot
-be sequenced. Inputs may not be declared `precedence`.
+fact is settled only by computing it from its rules. A path whose remaining
+facts wait on each other is reported as one that cannot be sequenced. Inputs
+may not be declared `precedence`.
+
+A derived relation may instead be declared `event`: its facts are the moments
+at which results appear, such as a call that runs.
+
+```den
+relation task_applies(t: Task) event;
+```
+
+An event is observed, not inferred: a true event fact is settled only by
+computing it from a rule whose premises are settled, never by a proof or a
+choice under the hypothesis, including when it is the hypothesis. It may be
+proved false. The waits an event owes are the precedence facts in the rule
+that supports it; a wait in an alternative rule that is dead on the path adds
+nothing. Every other derived fact keeps its proofs. Events may vary by input
+and need no certificate.
 
 An input may be declared `result` in the same place: it exists only once a call
 has run.
@@ -213,11 +227,16 @@ has run.
 input amount_usd(v: Amount) exactly_one(group_by: ()) result;
 ```
 
-A read of a result is a guarded read, and the values after it keep their
-proofs. Other inputs are available at entry, so a guard may read them before
-its wait. With no input declared `result`, any input may be one: every input
-read on the way from a precedence fact keeps the wait, including reads that
-follow a result.
+The planner warns about two lowering forms. An event rule that reads an
+undeclared fact whose rule reads a precedence fact the event rule does not
+read itself, such as `!blocked(t)` with `blocked(t) :- !inputs_ready(t)`,
+hides that wait: a proof of the alias skips it. Declare a constant alias
+`precedence`, or write the wait on the event rule. A rule that reads a result
+is guarded syntactically by a positive event literal or a precedence literal in
+the same body. A negated event alone leaves the read unguarded.
+Both warnings are advisory. A missing event declaration is not visible in the
+Boolean trace; an early read is found only by a replay that knows which call
+produces each result.
 
 ## Coverage obligations
 

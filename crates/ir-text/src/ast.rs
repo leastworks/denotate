@@ -25,6 +25,7 @@ pub(crate) struct Atom {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Timing {
     Precedence,
+    Event,
     Result,
 }
 #[derive(Clone, Debug)]
@@ -37,7 +38,7 @@ pub(crate) enum Decl {
         Vec<(Name, Name)>,
         Option<Name>,
         Option<(denotate_ir::Cardinality, Vec<Name>)>,
-        /// Declared `precedence` or `result`.
+        /// Declared `precedence`, `event` or `result`.
         Option<Timing>,
     ),
     Rule(Atom, Vec<(bool, Atom)>),
@@ -541,6 +542,7 @@ fn scope(
                     node.child_by_field_name("timing")
                         .map(|n| match text(source, n) {
                             "precedence" => Timing::Precedence,
+                            "event" => Timing::Event,
                             _ => Timing::Result,
                         }),
                 )

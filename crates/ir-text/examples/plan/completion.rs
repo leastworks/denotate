@@ -29,6 +29,17 @@ pub(super) fn export(
                     "origins":origins_json(p, &mut sources, &rules.into_iter().collect())?,
                     "inputs":inputs.iter().map(denotate_plan::atom_json).collect::<Vec<_>>(),"inputCount":count}))
             }
+            Warning::HiddenWait {
+                event,
+                rule,
+                alias,
+                definition,
+            } => Ok(json!({"code":"plan-hidden-wait",
+                "event":denotate_plan::atom_json(&event),"alias":denotate_plan::atom_json(&alias),
+                "origins":origins_json(p, &mut sources, &[rule, definition].into_iter().collect())?})),
+            Warning::UnguardedRead { rule, input } => Ok(json!({"code":"plan-unguarded-read",
+                "input":denotate_plan::atom_json(&input),
+                "origins":origins_json(p, &mut sources, &[rule].into_iter().collect())?})),
         })
         .collect::<Result<Vec<_>, String>>()?;
     let (code, mut json) = match build {

@@ -1012,6 +1012,29 @@ mod completion_tests {
         assert_eq!(w["origins"][0]["uri"], "file:///completion.den");
     }
     #[test]
+    fn timing_lints_name_the_alias_and_the_unguarded_read() {
+        let (code, j) = run(
+            "input go(); input raw() result; input late() result;
+             relation ready() precedence; ready() :- go(); ready() :- !go();
+             relation blocked(); blocked() :- !ready();
+             relation call() event; call() :- !blocked();
+             relation value(); value() :- call(), raw();
+             relation seen(); seen() :- go(), late();
+             verification checks{semantics:completion;decisions:[];assumptions:[];obligations:[];}",
+        );
+        assert_eq!(code, 0, "{j}");
+        let warnings = j["warnings"].as_array().unwrap();
+        let codes: Vec<&str> = warnings
+            .iter()
+            .map(|w| w["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(codes, ["plan-hidden-wait", "plan-unguarded-read"], "{j}");
+        assert_eq!(name(&warnings[0]["event"]), "call");
+        assert_eq!(name(&warnings[0]["alias"]), "blocked");
+        assert_eq!(warnings[0]["origins"].as_array().unwrap().len(), 2);
+        assert_eq!(name(&warnings[1]["input"]), "late");
+    }
+    #[test]
     fn a_proven_rejection_is_success_and_no_meaning_or_ambiguity_is_not() {
         // H has no producer: every run rejects, and the open loop stays open.
         let (code, j) = run(&format!("relation h();relation out();out():-!out();{V}"));

@@ -166,6 +166,7 @@ pub fn compare(
         assert_eq!(x.role, y.role);
         assert_eq!(x.input_cardinality, y.input_cardinality);
         assert_eq!(x.precedence, y.precedence);
+        assert_eq!(x.event, y.event);
         assert_eq!(x.result, y.result);
         assert_eq!(
             x.input_domain.map(|id| ids[&id.into()]),

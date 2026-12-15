@@ -523,6 +523,7 @@ fn singleton(n: usize) -> GroundingInput {
                 input_domain: None,
                 input_cardinality: None,
                 precedence: false,
+                event: false,
                 result: false,
                 parameters: vec![],
             },

@@ -6,7 +6,7 @@ mod layer_one;
 use denotate_check::{AtomKey, GroundAtom, completion_query::*};
 use denotate_plan::{
     Options, Order,
-    completion::{Build, Plan, Problem, Step},
+    completion::{Build, End, Plan, Planner, Problem, Step, Warning},
 };
 use layer_one::*;
 use std::collections::BTreeSet;
@@ -189,7 +189,7 @@ fn writers(applies: &str, results: &str) -> denotate_ir_text::LoadedProgram {
     loaded(&format!(
         "sort V; const v1, v2: V; input go(); {results}
         relation g(); g() :- go();
-        relation applies_a(); relation applies_b(); {applies}
+        relation applies_a() event; relation applies_b() event; {applies}
         relation x(); x() :- applies_b(), rb(v1);
         relation y(); y() :- applies_a(), ra(v1);
         relation ready_a() precedence; ready_a() :- x(); ready_a() :- !x();
@@ -201,6 +201,24 @@ const VARYING: &str =
     "input ra(v: V) at_most_one(group_by: ()); input rb(v: V) at_most_one(group_by: ());";
 const RESULTS: &str = "input ra(v: V) at_most_one(group_by: ()) result;
     input rb(v: V) at_most_one(group_by: ()) result;";
+
+fn build_with_warnings(
+    p: &denotate_ir_text::LoadedProgram,
+    options: &Options,
+) -> (Build, Vec<Warning>) {
+    let (build, _, warnings) = Planner::prepare(
+        &p.corpus,
+        &p.domains,
+        &p.keys,
+        p.corpus.verifications().next().unwrap().id,
+        &Default::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .build_with_diagnostics(options)
+    .unwrap();
+    (build, warnings)
+}
 
 fn settled_true_by_proof(plan: &Plan) -> BTreeSet<AtomKey> {
     steps_of(plan.root())
@@ -215,18 +233,15 @@ fn settled_true_by_proof(plan: &Plan) -> BTreeSet<AtomKey> {
 }
 
 #[test]
-fn call_literals_lead_from_a_wait_to_a_guarded_read() {
+fn only_declared_events_are_refused_a_true_proof() {
     let p = writers(
         "applies_a() :- g(), ready_a(); applies_b() :- !g(), ready_b();",
         VARYING,
     );
     let plan = ready(&p, &Options::default());
     assert_eq!(
-        plan.waits(),
-        &BTreeSet::from([
-            (key(&p, "applies_a", &[]), true),
-            (key(&p, "applies_b", &[]), true)
-        ])
+        plan.events(),
+        &BTreeSet::from([key(&p, "applies_a", &[]), key(&p, "applies_b", &[])])
     );
     assert_eq!(
         plan.precedence(),
@@ -471,24 +486,37 @@ fn a_statically_known_value_is_ready_before_its_writer_runs() {
 }
 
 #[test]
-fn a_double_negation_keeps_its_wait() {
+fn an_event_reading_an_alias_of_a_wait_is_linted() {
     let p = loaded(
-        "input go(); input raw();
+        "input go(); input raw() result;
         relation ready() precedence; ready() :- go(); ready() :- !go();
         relation not_ready(); not_ready() :- !ready();
-        relation call(); call() :- !not_ready();
+        relation call() event; call() :- !not_ready();
         relation value(); value() :- call(), raw();
         verification v { semantics: completion; assumptions: []; obligations: []; }",
     );
-    let plan = ready(&p, &Options::default());
-    assert_eq!(
-        plan.waits(),
-        &BTreeSet::from([
-            (key(&p, "not_ready", &[]), false),
-            (key(&p, "call", &[]), true)
-        ])
-    );
+    let (build, warnings) = build_with_warnings(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:?}")
+    };
+    assert_eq!(plan.events(), &BTreeSet::from([key(&p, "call", &[])]));
     assert!(validate_all(&p, &plan) > 0);
+    let [
+        Warning::HiddenWait {
+            event,
+            rule,
+            alias,
+            definition,
+        },
+    ] = warnings.as_slice()
+    else {
+        panic!("{warnings:?}")
+    };
+    assert_eq!(
+        (event, alias),
+        (&key(&p, "call", &[]), &key(&p, "not_ready", &[]))
+    );
+    assert_ne!(rule, definition);
 }
 
 #[test]
@@ -596,7 +624,7 @@ fn a_wait_private_to_one_join_arm_must_be_computed_in_the_continuation() {
          ready() :- q(); ready() :- !q();
          p() :- g(), !q(), ready(); q() :- !g(), !p(), extra();
          relation data(); data() :- p(), raw();
-         relation call(); call() :- ready();
+         relation call() event; call() :- ready();
          relation later(); later() :- call(), other();
          verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
     );
@@ -640,25 +668,43 @@ fn a_wait_private_to_one_join_arm_must_be_computed_in_the_continuation() {
 }
 
 #[test]
-fn a_proof_through_double_negation_does_not_discharge_a_wait() {
-    // nr_a is false on every run, but only once ready_a is computed:
-    // proving it false would let A run before x is known.
+fn a_negated_alias_of_a_wait_is_linted_and_the_explicit_wait_still_orders() {
+    // blocked_a is false on every run, but only once ready_a is computed. A
+    // proof of it skips A's wait for x: the lowering lint names the alias.
+    // With the wait written on the event rule, the overlap stays a cycle.
     let p = writers(
-        "relation nr_a(); nr_a() :- !ready_a();
-        applies_a() :- g(), !nr_a(); applies_b() :- g(), ready_b();",
+        "relation blocked_a(); blocked_a() :- !ready_a();
+        applies_a() :- g(), !blocked_a(); applies_b() :- g(), ready_b();",
         VARYING,
     );
-    let Build::Problems(problems) = build(&p, &Options::default()) else {
-        panic!("a plan through a proved double negation")
-    };
+    let (_, warnings) = build_with_warnings(&p, &Options::default());
     assert!(
-        matches!(problems.as_slice(), [Problem::CannotSequence { .. }]),
-        "{problems:#?}"
+        warnings
+            .iter()
+            .any(|w| matches!(w, Warning::HiddenWait { event, alias, .. }
+            if *event == key(&p, "applies_a", &[]) && *alias == key(&p, "blocked_a", &[]))),
+        "{warnings:?}"
+    );
+    let p = writers(
+        "applies_a() :- g(), ready_a(); applies_b() :- g(), ready_b();",
+        VARYING,
+    );
+    let (build, warnings) = build_with_warnings(&p, &Options::default());
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| matches!(w, Warning::HiddenWait { .. })),
+        "{warnings:?}"
+    );
+    assert!(
+        matches!(&build, Build::Problems(problems)
+            if matches!(problems.as_slice(), [Problem::CannotSequence { .. }])),
+        "{build:?}"
     );
 }
 
 #[test]
-fn replay_rejects_a_proof_of_a_call_literal() {
+fn replay_rejects_a_true_proof_of_an_event() {
     use denotate_plan::{
         ExecutionError,
         completion::{Block, End},
@@ -724,37 +770,481 @@ fn replay_rejects_a_proof_of_a_call_literal() {
 }
 
 #[test]
-fn values_after_a_declared_result_keep_their_proofs() {
-    // c follows A's result and guards a read of the entry input go. Without
-    // declared results go may be a result too, so y and c wait as well.
+fn facts_after_a_read_keep_their_proofs_with_or_without_result_declarations() {
+    // c follows A's result and guards a read of the entry input go. Only
+    // the declared events lose true proofs, whatever the inputs declare.
     let applies = "applies_a() :- g(), ready_a(); applies_b() :- !g(), ready_b();
         relation c(); c() :- y(); relation z(); z() :- c(), go();";
-    let p = writers(applies, RESULTS);
-    let calls = BTreeSet::from([
-        (key(&p, "applies_a", &[]), true),
-        (key(&p, "applies_b", &[]), true),
-    ]);
-    let plan = ready(&p, &Options::default());
-    assert_eq!(plan.waits(), &calls);
-    assert!(validate_all(&p, &plan) > 0);
-    let p = writers(applies, VARYING);
-    let plan = ready(&p, &Options::default());
-    let mut conservative = calls;
-    conservative.extend([(key(&p, "y", &[]), true), (key(&p, "c", &[]), true)]);
-    assert_eq!(plan.waits(), &conservative);
-    assert!(validate_all(&p, &plan) > 0);
+    for results in [RESULTS, VARYING] {
+        let p = writers(applies, results);
+        let plan = ready(&p, &Options::default());
+        assert_eq!(
+            plan.events(),
+            &BTreeSet::from([key(&p, "applies_a", &[]), key(&p, "applies_b", &[])])
+        );
+        assert!(validate_all(&p, &plan) > 0);
+    }
+}
+
+fn proved(plan: &Plan, target: &AtomKey) -> Vec<bool> {
+    steps_of(plan.root())
+        .into_iter()
+        .filter_map(|step| match step {
+            Step::Settle { fact, value, .. } if fact == target => Some(*value),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
-fn a_result_declaration_with_no_ground_facts_still_identifies_entry_inputs() {
+fn an_event_without_precedence_is_computed_even_as_the_hypothesis() {
+    // h is true on every run, so acceptance alone would prove it before the
+    // knot on x and y is cut. As an event it waits for x.
     let p = loaded(
-        "sort S; domain S = []; input r(v: S) result; input entry();
-         relation wait() precedence; wait() :- entry(); wait() :- !entry();
-         relation call(); call() :- wait();
-         relation observed(); observed() :- call(), entry();
+        "input i(); relation gi(); gi() :- i();
+         relation x(); relation y(); x() :- gi(), !y(); y() :- !gi(), !x();
+         relation h() event; h() :- x(); h() :- !x();
+         verification v { semantics: completion; hypothesis: h; assumptions: []; obligations: []; }",
+    );
+    for validate_lowering in [false, true] {
+        let options = Options {
+            validate_lowering,
+            ..Default::default()
+        };
+        let plan = ready(&p, &options);
+        let h = key(&p, "h", &[]);
+        assert!(proved(&plan, &h).is_empty(), "{}", outline(plan.root()));
+        assert!(
+            steps_of(plan.root())
+                .iter()
+                .any(|s| matches!(s, Step::Compute { fact, .. } if *fact == h))
+        );
+        assert_eq!(validate_all(&p, &plan), 2);
+    }
+}
+
+#[test]
+fn a_false_proof_may_eliminate_an_inactive_event() {
+    // Under H, q must hold, so ev is false. q is an event too: only the
+    // false proof of ev lets the plan compute q.
+    let p = loaded(
+        "input i(); relation ev() event; relation q() event; relation h();
+         ev() :- i(), !q(); q() :- !ev(); h() :- q();
+         verification v { semantics: completion; hypothesis: h; assumptions: []; obligations: []; }",
+    );
+    for validate_lowering in [false, true] {
+        let plan = ready(
+            &p,
+            &Options {
+                validate_lowering,
+                hypothesis_settles: Some(BTreeSet::from([key(&p, "ev", &[]).relation])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            proved(&plan, &key(&p, "ev", &[])),
+            vec![false],
+            "{}",
+            outline(plan.root())
+        );
+        assert!(proved(&plan, &key(&p, "q", &[])).is_empty());
+        assert_eq!(validate_all(&p, &plan), 2);
+    }
+}
+
+#[test]
+fn a_dead_alternative_does_not_hold_back_an_event() {
+    // ev's first rule waits on wb, which waits on ev's own result. gb is
+    // false on every run, so that rule is dead and ev follows wa alone.
+    // With gb live, the same wait is a cycle.
+    let program = |gb: &str| {
+        loaded(&format!(
+            "sort V; const v1: V; input a(); input b(); input r(v: V) at_most_one(group_by: ()) result;
+             relation ok(); ok() :- a(); ok() :- b();
+             relation gb(); {gb}
+             relation wa() precedence; wa() :- a(); wa() :- !a();
+             relation val(); val() :- ev(), r(v1);
+             relation wb() precedence; wb() :- val(); wb() :- !val();
+             relation ev() event; ev() :- gb(), wb(); ev() :- a(), wa();
+             verification v {{ semantics: completion; assumptions: []; obligations: []; }}"
+        ))
+    };
+    let p = program("gb() :- b(), !ok();");
+    let plan = ready(&p, &Options::default());
+    assert_eq!(validate_all(&p, &plan), 8);
+    let e = prepared(&p);
+    let program_rules = Program::new(&p, &e);
+    for w in permitted(&e) {
+        let (_, run) = validate(&e, &program_rules, &plan, &w).unwrap();
+        let at = |fact: &str| run.trace.iter().position(|k| *k == key(&p, fact, &[]));
+        if run.values[&key(&p, "ev", &[])] {
+            assert!(at("ev") < at("wb"), "{:?}", run.trace);
+        }
+    }
+    let p = program("gb() :- b();");
+    assert!(
+        matches!(build(&p, &Options::default()), Build::Problems(ref problems)
+            if problems.iter().any(|q| matches!(q, Problem::CannotSequence { .. }))),
+    );
+}
+
+/// One run of producer-aware replay.
+#[derive(Debug)]
+struct Access {
+    order: Order,
+    outcome: denotate_plan::completion::Outcome,
+    /// The run consumed the result.
+    read: bool,
+    /// It did so before the producer was computed true.
+    early: bool,
+}
+
+/// Producer-aware replay, as an embedding would run it, on every permitted
+/// run in both orders: each consumption of `result` that the executor
+/// reports must follow the computation of `producer` as true. A consumption
+/// is placed before the fact its own step settles. Proofs and definition
+/// checks consume nothing, and steps on arms the run did not take do not run.
+fn replay_reads(
+    p: &denotate_ir_text::LoadedProgram,
+    plan: &Plan,
+    producer: &str,
+    result: &AtomKey,
+) -> Vec<Access> {
+    let producer = key(p, producer, &[]);
+    let e = prepared(p);
+    let program = Program::new(p, &e);
+    let mut out = vec![];
+    for w in permitted(&e) {
+        let inputs = plan
+            .inputs()
+            .iter()
+            .map(|k| (k.clone(), w[&program.atoms[k]]))
+            .collect();
+        for order in [Order::Semantic, Order::ReverseSemantic] {
+            let run = plan.execute(&inputs, order, 1 << 20).unwrap();
+            let fired = run
+                .computed_true
+                .iter()
+                .copied()
+                .find(|&i| run.trace[i] == producer);
+            let reads: Vec<usize> = run
+                .reads
+                .iter()
+                .filter(|(_, k)| k == result)
+                .map(|(at, _)| *at)
+                .collect();
+            out.push(Access {
+                order,
+                outcome: run.outcome,
+                read: !reads.is_empty(),
+                early: reads.iter().any(|at| fired.is_none_or(|i| i >= *at)),
+            });
+        }
+    }
+    out
+}
+
+fn early_reads(
+    p: &denotate_ir_text::LoadedProgram,
+    plan: &Plan,
+    producer: &str,
+    result: &AtomKey,
+) -> usize {
+    replay_reads(p, plan, producer, result)
+        .iter()
+        .filter(|a| a.early)
+        .count()
+}
+
+#[test]
+fn a_false_guard_consumes_no_result() {
+    // fire produces raw. Where go is false fire is false, and the run must
+    // not touch raw, whichever order the rule lists its premises in.
+    for body in ["fire(), raw()", "raw(), fire()"] {
+        let p = loaded(&format!(
+            "input go(); input raw() result;
+             relation fire() event; fire() :- go();
+             relation field(); field() :- {body};
+             verification v {{ semantics: completion; assumptions: []; obligations: []; }}"
+        ));
+        let plan = ready(&p, &Options::default());
+        assert_eq!(validate_all(&p, &plan), 4);
+        let e = prepared(&p);
+        let program = Program::new(&p, &e);
+        let runs = replay_reads(&p, &plan, "fire", &key(&p, "raw", &[]));
+        assert_eq!(runs.len(), 8);
+        for (w, pair) in permitted(&e).iter().zip(runs.chunks(2)) {
+            let go = w[&program.atoms[&key(&p, "go", &[])]];
+            for run in pair {
+                assert_eq!(run.read, go, "{body}: {run:?}");
+                assert!(!run.early, "{body}: {run:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_private_event_still_precedes_its_read_on_a_rejecting_run() {
+    use denotate_plan::completion::{Block, Outcome};
+    let p = loaded(
+        "input go(); input raw() result;
+         relation g(); g() :- go();
+         relation fire() event; fire() :- g();
+         relation h(); h() :- fire(), raw();
+         verification v { semantics: completion; hypothesis: h; assumptions: []; obligations: []; }",
+    );
+    let plan = ready(&p, &Options::default());
+    let compute = |name| {
+        let k = key(&p, name, &[]);
+        plan.root()
+            .steps
+            .iter()
+            .find(|s| matches!(s, Step::Compute { fact, .. } if fact == &k))
+            .unwrap()
+            .clone()
+    };
+    let g = key(&p, "g", &[]);
+    let h = key(&p, "h", &[]);
+    // Replay a join that supplies H and leaves its intermediate producer private.
+    // Only the accepting continuation needs to settle that producer again.
+    let arm = vec![compute("fire"), compute("h")];
+    let root = Block {
+        steps: vec![
+            compute("g"),
+            Step::Join {
+                on: g.clone(),
+                when_true: Some(arm.clone()),
+                when_false: Some(arm),
+                prerequisites: BTreeSet::from([g]),
+                supplies: BTreeSet::from([h.clone()]),
+            },
+        ],
+        end: End::Branch {
+            on: h,
+            when_true: Some(Box::new(Block {
+                steps: vec![compute("fire")],
+                end: End::Complete,
+            })),
+            when_false: Some(Box::new(Block {
+                steps: vec![],
+                end: End::Rejected,
+            })),
+        },
+    };
+    let joined = plan.with_root(root);
+    assert_eq!(validate_all(&p, &joined), 4);
+    let runs = replay_reads(&p, &joined, "fire", &key(&p, "raw", &[]));
+    let rejected_reads: Vec<_> = runs
+        .iter()
+        .filter(|r| r.outcome == Outcome::Rejected && r.read)
+        .collect();
+    assert_eq!(rejected_reads.len(), 2);
+    assert!(
+        rejected_reads.iter().all(|r| !r.early),
+        "{rejected_reads:?}"
+    );
+}
+
+#[test]
+fn a_producer_reading_its_own_result_reads_too_early() {
+    // fire consumes raw in the step that first computes it: the read comes
+    // before fire is published, on every run and in both orders.
+    let p = loaded(
+        "input raw() result;
+         relation fire() event; fire() :- raw();
          verification v { semantics: completion; assumptions: []; obligations: []; }",
     );
     let plan = ready(&p, &Options::default());
-    assert!(plan.waits().is_empty(), "only the entry input is read");
+    let runs = replay_reads(&p, &plan, "fire", &key(&p, "raw", &[]));
+    assert_eq!(runs.len(), 4);
+    assert!(runs.iter().all(|r| r.read && r.early), "{runs:?}");
+}
+
+#[test]
+fn a_rejecting_run_is_replayed_up_to_its_rejection() {
+    // accepted is false where go is false; the plan proves the rejection
+    // there. A guarded read is not consumed on those runs; an unguarded one
+    // is, before fire could produce it. A read after !optional(), settled
+    // only on the accepting arm, is on the arm rejecting runs do not take.
+    let program = |body: &str| {
+        loaded(&format!(
+            "input go(); input raw() result;
+             relation fire() event; fire() :- go();
+             relation field(); field() :- {body};
+             relation accepted(); accepted() :- go();
+             relation optional(); optional() :- !go(), optional();
+             verification v {{ semantics: completion; hypothesis: accepted;
+                              decisions: []; assumptions: []; obligations: []; }}"
+        ))
+    };
+    use denotate_plan::completion::Outcome;
+    for (body, early_on_rejection) in [
+        ("fire(), raw()", false),
+        ("raw()", true),
+        ("!optional(), raw()", false),
+    ] {
+        let p = program(body);
+        let plan = ready(&p, &Options::default());
+        if body.starts_with('!') {
+            let End::Branch {
+                when_true: Some(accepting),
+                ..
+            } = &plan.root().end
+            else {
+                panic!("{}", outline(plan.root()))
+            };
+            let field = key(&p, "field", &[]);
+            let on = |steps: &[Step]| {
+                steps
+                    .iter()
+                    .any(|s| matches!(s, Step::Compute { fact, .. } if *fact == field))
+            };
+            assert!(on(&accepting.steps) && !on(&plan.root().steps));
+        }
+        assert_eq!(validate_all(&p, &plan), 4);
+        let runs = replay_reads(&p, &plan, "fire", &key(&p, "raw", &[]));
+        let rejected: Vec<&Access> = runs
+            .iter()
+            .filter(|r| r.outcome == Outcome::Rejected)
+            .collect();
+        assert_eq!(rejected.len(), 4, "{runs:?}");
+        for r in &rejected {
+            assert_eq!(
+                (r.read, r.early),
+                (early_on_rejection, early_on_rejection),
+                "{body}: {r:?}"
+            );
+        }
+        for r in runs.iter().filter(|r| r.outcome == Outcome::Accepted) {
+            assert!(r.read && (early_on_rejection || !r.early), "{body}: {r:?}");
+        }
+        assert!(
+            runs.iter().any(
+                |r| matches!(r.order, Order::ReverseSemantic) && r.outcome == Outcome::Rejected
+            )
+        );
+    }
+}
+
+#[test]
+fn an_omitted_event_is_linted_and_an_early_read_needs_its_producer() {
+    // make produces r but is not declared an event; other is an unrelated
+    // event. Nothing in the Boolean trace ties seen's read to make.
+    let program = |results: &str| {
+        loaded(&format!(
+            "sort V; const v1: V; input go(); {results}
+             relation make(); make() :- go();
+             relation other() event; other() :- go();
+             relation seen(); seen() :- go(), r(v1);
+             verification v {{ semantics: completion; assumptions: []; obligations: []; }}"
+        ))
+    };
+    let p = program("input r(v: V) at_most_one(group_by: ()) result;");
+    let (build, warnings) = build_with_warnings(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:?}")
+    };
+    assert!(
+        matches!(warnings.as_slice(), [Warning::UnguardedRead { input, .. }]
+            if *input == key(&p, "r", &["v1"])),
+        "{warnings:?}"
+    );
+    assert!(validate_all(&p, &plan) > 0);
+    assert!(early_reads(&p, &plan, "make", &key(&p, "r", &["v1"])) > 0);
+}
+
+#[test]
+fn a_negated_event_does_not_guard_a_result_read() {
+    let p = loaded(
+        "input go(); input raw() result; input other() result;
+         relation fire() event; fire() :- go();
+         relation field(); field() :- !fire(), raw();
+         relation guarded(); guarded() :- fire(), other();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let (build, warnings) = build_with_warnings(&p, &Options::default());
+    assert!(matches!(build, Build::Ready(_)), "{build:?}");
+    assert!(
+        matches!(warnings.as_slice(), [Warning::UnguardedRead { input, .. }]
+            if *input == key(&p, "raw", &[])),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_proved_field_value_is_no_early_read() {
+    // B has one possible result: x is proved where B applies and A runs
+    // with it before B does, without reading rb.
+    let p = writers(
+        "applies_a() :- g(), ready_a(); applies_b() :- g(), ready_b();",
+        "input ra(v: V) at_most_one(group_by: ()) result;
+         input rb(v: V) exactly_one(group_by: ()) result; domain V = [v1];",
+    );
+    let plan = ready(&p, &Options::default());
+    assert_eq!(
+        settled_true_by_proof(&plan),
+        BTreeSet::from([key(&p, "x", &[])])
+    );
+    assert_eq!(
+        early_reads(&p, &plan, "applies_b", &key(&p, "rb", &["v1"])),
+        0
+    );
+    assert_eq!(
+        early_reads(&p, &plan, "applies_a", &key(&p, "ra", &["v1"])),
+        0
+    );
+}
+
+#[test]
+fn a_choice_after_a_wait_cuts_a_self_admission_knot() {
+    // readable guards a later read and follows the wait w. Under H it must
+    // hold; with events declared it stays eligible for proof.
+    let p = loaded(
+        "input i(); input r() result;
+         relation w() precedence; w() :- i(); w() :- !i();
+         relation readable(); relation blocked();
+         readable() :- w(), !blocked(); blocked() :- !readable();
+         relation ev() event; ev() :- readable(), w();
+         relation val(); val() :- ev(), r();
+         relation h(); h() :- readable();
+         verification v { semantics: completion; hypothesis: h; assumptions: []; obligations: []; }",
+    );
+    for validate_lowering in [false, true] {
+        let (build, warnings) = build_with_warnings(
+            &p,
+            &Options {
+                validate_lowering,
+                hypothesis_settles: Some(BTreeSet::from([key(&p, "readable", &[]).relation])),
+                ..Default::default()
+            },
+        );
+        let Build::Ready(plan) = build else {
+            panic!("{build:?}")
+        };
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(proved(&plan, &key(&p, "readable", &[])), vec![true]);
+        assert!(proved(&plan, &key(&p, "ev", &[])).is_empty());
+        assert_eq!(validate_all(&p, &plan), 4);
+    }
+}
+
+#[test]
+fn of_two_conditional_writers_each_event_is_computed_and_their_summary_proved() {
+    // Exactly one writer applies on every run: that some writer applies is
+    // a proof, which writer is computed.
+    let p = loaded(
+        "sort W; const wa, wb: W; input pick(w: W) exactly_one(group_by: ());
+         relation ready() precedence; ready() :- pick(wa); ready() :- !pick(wa);
+         relation writes() event; writes() :- pick(wa), ready();
+         relation other_writes() event; other_writes() :- pick(wb), ready();
+         relation some(); some() :- writes(); some() :- other_writes();
+         relation done(); done() :- some(), !done_never();
+         relation done_never(); done_never() :- !some();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let plan = ready(&p, &Options::default());
+    for event in ["writes", "other_writes"] {
+        assert!(proved(&plan, &key(&p, event, &[])).is_empty());
+    }
     assert_eq!(validate_all(&p, &plan), 2);
 }

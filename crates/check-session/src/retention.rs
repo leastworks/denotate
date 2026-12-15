@@ -497,6 +497,7 @@ fields!(RelationSchema {
     input_domain,
     input_cardinality,
     precedence,
+    event,
     result
 });
 impl Retained for denotate_ir::InputCardinality {

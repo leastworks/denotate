@@ -745,6 +745,7 @@ pub fn load_with_resolver(
                 let relation = b.relation(m, n)?;
                 let declared = match timing {
                     Timing::Precedence => b.program.corpus.declare_precedence(relation),
+                    Timing::Event => b.program.corpus.declare_event(relation),
                     Timing::Result => b.program.corpus.declare_result(relation),
                 };
                 ir_construction(m, n.span.clone(), declared, &b.program.corpus)?;

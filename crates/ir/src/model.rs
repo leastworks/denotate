@@ -131,6 +131,9 @@ pub struct Relation {
     /// Used only to order steps: each ground fact has one value on every
     /// permitted input, which the checker verifies before relying on it.
     pub precedence: bool,
+    /// A moment at which results appear: a true fact is observed by
+    /// computation, never inferred by a proof or choice.
+    pub event: bool,
     /// An input that exists only once a call has run, so a read of it waits
     /// for the call's guard.
     pub result: bool,
@@ -711,6 +714,7 @@ impl Corpus {
                 input_domain: None,
                 input_cardinality: None,
                 precedence: false,
+                event: false,
                 result: false,
             },
         );
@@ -767,6 +771,7 @@ impl Corpus {
                 input_domain: None,
                 input_cardinality: None,
                 precedence: false,
+                event: false,
                 result: false,
             },
         );
@@ -1177,10 +1182,32 @@ impl Corpus {
         if r.role != RelationRole::Derived {
             return Err(invalid("precedence belongs on a derived relation"));
         }
+        if r.event {
+            return Err(invalid("an event relation cannot also be precedence"));
+        }
         if r.precedence {
             return Err(invalid("only one precedence declaration per relation"));
         }
         self.relations.get_mut(&relation).unwrap().precedence = true;
+        Ok(())
+    }
+
+    /// Declare a derived relation as an event relation.
+    pub fn declare_event(&mut self, relation: RelationId) -> Result<()> {
+        let r = self
+            .relation(relation)
+            .ok_or(ConstructionError::UnknownRelation(relation))?;
+        let invalid = |reason| ConstructionError::InvalidTiming { relation, reason };
+        if r.role != RelationRole::Derived {
+            return Err(invalid("event belongs on a derived relation"));
+        }
+        if r.precedence {
+            return Err(invalid("a precedence relation cannot also be an event"));
+        }
+        if r.event {
+            return Err(invalid("only one event declaration per relation"));
+        }
+        self.relations.get_mut(&relation).unwrap().event = true;
         Ok(())
     }
 

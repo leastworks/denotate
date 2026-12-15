@@ -91,8 +91,8 @@ pub struct Plan {
     facts: BTreeSet<AtomKey>,
     /// Facts of precedence relations, settled only by computation.
     precedence: BTreeSet<AtomKey>,
-    /// Values only computation after a wait may give (call literals).
-    waits: BTreeSet<(AtomKey, bool)>,
+    /// Facts of event relations: settled true only by computation.
+    events: BTreeSet<AtomKey>,
     root: Block,
     oracle_calls: usize,
 }
@@ -111,9 +111,9 @@ impl Plan {
     pub fn precedence(&self) -> &BTreeSet<AtomKey> {
         &self.precedence
     }
-    /// Values only computation after a wait may give (call literals).
-    pub fn waits(&self) -> &BTreeSet<(AtomKey, bool)> {
-        &self.waits
+    /// Facts of event relations: settled true only by computation.
+    pub fn events(&self) -> &BTreeSet<AtomKey> {
+        &self.events
     }
     pub fn root(&self) -> &Block {
         &self.root
@@ -382,6 +382,19 @@ pub enum Warning {
         inputs: Vec<AtomKey>,
         count: usize,
     },
+    /// An event rule reads `alias`, an undeclared fact whose rule
+    /// `definition` reads a precedence fact. A proof of the alias skips the
+    /// wait: a constant alias can be declared `precedence`, otherwise the
+    /// wait belongs in the event rule. `event` is one fact of `rule`.
+    HiddenWait {
+        event: AtomKey,
+        rule: RuleKey,
+        alias: AtomKey,
+        definition: RuleKey,
+    },
+    /// `rule` reads `input`, a declared result, without a positive event
+    /// literal or a precedence literal in the same body.
+    UnguardedRead { rule: RuleKey, input: AtomKey },
 }
 /// Lowering validation: why check 2 left a choice under H open on a path.
 #[derive(Debug, Clone)]
@@ -428,6 +441,8 @@ struct Fact {
     designated: bool,
     /// Of a precedence relation: a constant used only to order steps.
     precedence: bool,
+    /// Of an event relation: true only once computed.
+    event: bool,
     /// An input declared a call's result.
     result: bool,
     rules: Vec<(Vec<(A, bool)>, usize)>,
@@ -639,10 +654,6 @@ struct Flow<'e> {
     /// The engine for value questions: the certified precedence constants
     /// substituted, or `None` with no precedence facts declared.
     values: Option<q::Engine>,
-    /// Call literals: a value a fact takes only once a precedence fact is
-    /// computed, on a route to the guard of a timed input read. Only rule
-    /// evaluation may settle a fact to such a value.
-    waits: BTreeSet<(A, bool)>,
 }
 
 impl Planner<'_> {
@@ -823,6 +834,7 @@ impl Planner<'_> {
                         .corpus
                         .relation(a.relation)
                         .is_some_and(|r| r.precedence),
+                event: !input && self.corpus.relation(a.relation).is_some_and(|r| r.event),
                 result: input && self.corpus.relation(a.relation).is_some_and(|r| r.result),
                 rules: vec![],
                 readers: vec![],
@@ -908,7 +920,6 @@ impl Planner<'_> {
             truncated: false,
             probed: None,
             values: None,
-            waits: BTreeSet::new(),
         };
         let build = self.schedule(&mut flow)?;
         // A diagnostic may use remaining work after the verdict has been
@@ -918,7 +929,10 @@ impl Planner<'_> {
             if flow.invocation_over() || limits.cancellation.check().is_err() {
                 flow.event("root cycle warning scan skipped: the build was stopped".into());
             } else {
-                match flow.raw_input_cycles() {
+                match flow.lowering_lints().and_then(|mut found| {
+                    found.extend(flow.raw_input_cycles()?);
+                    Ok(found)
+                }) {
                     Ok(found) => *warnings = found,
                     Err(
                         e @ (CheckError::LimitExceeded { .. }
@@ -949,7 +963,7 @@ impl Planner<'_> {
             return flow.stopped(e);
         }
         if flow.problems.is_empty() {
-            if let Err(e) = flow.certify_precedence(self.corpus) {
+            if let Err(e) = flow.certify_precedence() {
                 return flow.stopped(e);
             }
         }
@@ -1010,10 +1024,11 @@ impl Planner<'_> {
                 .filter(|f| f.precedence)
                 .map(|f| f.key.clone())
                 .collect(),
-            waits: flow
-                .waits
+            events: flow
+                .facts
                 .iter()
-                .map(|(a, v)| (flow.facts[*a].key.clone(), *v))
+                .filter(|f| f.event)
+                .map(|f| f.key.clone())
                 .collect(),
             root,
             oracle_calls: flow.calls,
@@ -1813,7 +1828,7 @@ impl Flow<'_> {
     /// Certify the declared precedence facts constant in one question before
     /// any value question substitutes them. Anything short of a complete
     /// certificate blocks export, in both lowering modes.
-    fn certify_precedence(&mut self, corpus: &denotate_ir::Corpus) -> Result<()> {
+    fn certify_precedence(&mut self) -> Result<()> {
         let facts: Vec<GroundAtom> = self
             .facts
             .iter()
@@ -1835,14 +1850,6 @@ impl Flow<'_> {
         ));
         if answer.certified() {
             self.values = Some(self.engine.with_constants(&answer.constant)?);
-            let constants = answer
-                .constant
-                .iter()
-                .map(|(a, v)| Ok((self.index(a)?, *v)))
-                .collect::<Result<Vec<_>>>()?;
-            let has_declared_results = corpus.relations().any(|r| r.result);
-            self.waits = self.call_literals(&constants, has_declared_results)?;
-            self.event(format!("{} call literals", self.waits.len()));
             return Ok(());
         }
         let key = |a: &GroundAtom| self.facts[self.index[a]].key.clone();
@@ -1857,80 +1864,6 @@ impl Flow<'_> {
             cutoff: answer.cutoff,
         });
         Ok(())
-    }
-    /// The literals each value of which follows a wait. From each precedence
-    /// fact's constant, a literal reaches a reader's head through any body
-    /// reading it: the head is true once that body holds (the literal
-    /// agrees with the body's sign) and false once the wait kills the body.
-    /// A guarded read is a body on a route that reads a declared result,
-    /// judged per body, and the walk stops there: values after it keep their
-    /// proofs. With no result declared, any input may be one: every body
-    /// that reads an input is a guarded read and the walk continues through
-    /// it. The call literals are the route's literals that lead to a guarded
-    /// read's guard.
-    fn call_literals(
-        &mut self,
-        constants: &[(A, bool)],
-        has_declared_results: bool,
-    ) -> Result<BTreeSet<(A, bool)>> {
-        let reads = |flow: &Self, body: &[(A, bool)]| {
-            body.iter().any(|(x, _)| {
-                flow.facts[*x].input && (flow.facts[*x].result || !has_declared_results)
-            })
-        };
-        let mut route: BTreeSet<(A, bool)> = constants.iter().copied().collect();
-        let mut from: BTreeMap<(A, bool), Vec<(A, bool)>> = BTreeMap::new();
-        let mut stack: Vec<(A, bool)> = constants.to_vec();
-        let mut guarded = BTreeSet::new();
-        while let Some((p, v)) = stack.pop() {
-            for &h in &self.facts[p].readers {
-                if self.facts[h].precedence {
-                    continue;
-                }
-                self.work.tick(self.facts[h].rules.len() + 1)?;
-                for (k, (body, _)) in self.facts[h].rules.iter().enumerate() {
-                    if !body.iter().any(|(b, _)| *b == p) {
-                        continue;
-                    }
-                    if reads(self, body) {
-                        guarded.insert((h, k));
-                        if has_declared_results {
-                            continue;
-                        }
-                    }
-                    for &(b, positive) in body {
-                        if b != p {
-                            continue;
-                        }
-                        let next = (h, v == positive);
-                        from.entry(next).or_default().push((p, v));
-                        if route.insert(next) {
-                            stack.push(next);
-                        }
-                    }
-                }
-            }
-        }
-        let mut stack = vec![];
-        for (h, k) in guarded {
-            self.work.tick(self.facts[h].rules[k].0.len())?;
-            stack.extend(
-                self.facts[h].rules[k]
-                    .0
-                    .iter()
-                    .copied()
-                    .filter(|l| route.contains(l)),
-            );
-        }
-        let mut calls = BTreeSet::new();
-        while let Some(l) = stack.pop() {
-            self.work.tick(1)?;
-            if calls.insert(l) {
-                stack.extend(from.get(&l).into_iter().flatten().copied());
-            }
-        }
-        calls.retain(|(a, _)| !self.facts[*a].precedence);
-        Ok(calls)
     }
     /// With precedence constants substituted, one interpretation of the
     /// original question's scope on a run of the path, so that a proof
@@ -1961,9 +1894,10 @@ impl Flow<'_> {
         )
     }
     /// A proof, fix or choice under H may settle `a` to `value`: never a
-    /// precedence fact, and never a call literal.
+    /// precedence fact, and an event only to false. An event is observed,
+    /// not inferred.
     fn may_prove(&self, a: A, value: bool) -> bool {
-        !self.facts[a].precedence && !self.waits.contains(&(a, value))
+        !self.facts[a].precedence && !(self.facts[a].event && value)
     }
     /// Probe classification on every permitted assignment. A cutoff leaves
     /// the question to each complete or rejecting path.
@@ -2568,7 +2502,12 @@ impl Flow<'_> {
         for (body, _) in &live {
             let mut conjunction = vec![];
             let mut f = vec![];
-            for (b, p) in body {
+            // A run consumes a conjunction in order and stops at the first
+            // false operand: settled facts first, so a guard is read before
+            // the inputs it guards, and declared results last.
+            let mut body = body.clone();
+            body.sort_by_key(|(b, _)| (self.facts[*b].input, self.facts[*b].result));
+            for (b, p) in &body {
                 if !self.facts[*b].input {
                     prerequisites.insert(*b);
                 }
@@ -2830,6 +2769,69 @@ impl Flow<'_> {
             .collect())
     }
     /// Inspect the root after rule settlement, independently of branch choices.
+    /// Timing declarations the lowering could state more precisely, one
+    /// warning per pair of source rules. They are advisory: a proof
+    /// restriction comes only from a declaration.
+    fn lowering_lints(&mut self) -> Result<Vec<Warning>> {
+        let guard = |f: &Fact| f.precedence || f.event;
+        let (mut hidden, mut unguarded) = (BTreeMap::new(), BTreeMap::new());
+        for (e, fact) in self.facts.iter().enumerate() {
+            for (body, source) in &fact.rules {
+                self.work.tick(body.len() + 1)?;
+                let guarded_read = body.iter().any(|&(b, positive)| {
+                    self.facts[b].precedence || (positive && self.facts[b].event)
+                });
+                if !guarded_read {
+                    if let Some((r, _)) = body.iter().find(|(b, _)| self.facts[*b].result) {
+                        unguarded.entry(*source).or_insert(*r);
+                    }
+                }
+                if !fact.event {
+                    continue;
+                }
+                // A wait the event rule also reads directly is not hidden.
+                for &(alias, _) in body {
+                    let a = &self.facts[alias];
+                    if a.input || guard(a) {
+                        continue;
+                    }
+                    for (definition, d) in &a.rules {
+                        self.work.tick(definition.len() * body.len())?;
+                        if definition.iter().any(|(b, _)| {
+                            self.facts[*b].precedence && !body.iter().any(|(x, _)| x == b)
+                        }) {
+                            hidden.entry((*source, *d)).or_insert((e, alias));
+                        }
+                    }
+                }
+            }
+        }
+        let mut warnings = vec![];
+        for ((rule, definition), (event, alias)) in hidden {
+            self.event(format!(
+                "event {} reads {}, an undeclared alias of a wait",
+                self.label(&self.facts[event].key),
+                self.label(&self.facts[alias].key)
+            ));
+            warnings.push(Warning::HiddenWait {
+                event: self.facts[event].key.clone(),
+                rule: self.sources[rule].clone(),
+                alias: self.facts[alias].key.clone(),
+                definition: self.sources[definition].clone(),
+            });
+        }
+        for (rule, input) in unguarded {
+            self.event(format!(
+                "result {} is read with no positive event or wait in the same rule",
+                self.label(&self.facts[input].key)
+            ));
+            warnings.push(Warning::UnguardedRead {
+                rule: self.sources[rule].clone(),
+                input: self.facts[input].key.clone(),
+            });
+        }
+        Ok(warnings)
+    }
     fn raw_input_cycles(&mut self) -> Result<Vec<Warning>> {
         let mut s = self.entry();
         self.evaluate(&mut s, &mut vec![])?;
@@ -2883,7 +2885,10 @@ impl Flow<'_> {
                 rules,
                 count,
                 ..
-            } = w;
+            } = w
+            else {
+                continue;
+            };
             let what = format!(
                 "input-only cycle at root (facts={facts}, input-reading rules={}, distinct inputs={count}): all external derived premises in live rules are constant",
                 rules.len()
@@ -3090,7 +3095,7 @@ impl Flow<'_> {
                     }
                 }
             }
-            // A call literal waits for its computation.
+            // A true event waits for its computation.
             forced.retain(|(atom, value)| {
                 self.index
                     .get(atom)
