@@ -682,24 +682,26 @@ fn a_proof_is_validated_before_its_own_value() {
     assert_eq!(validate_all(&p, &plan), 2);
     let optional = key(&p, "optional", &[]);
     // Forge a proof of `optional = true` on the rejecting arm.
-    let forged = steps_of(plan.root())
+    let (definition, sources) = steps_of(plan.root())
         .into_iter()
         .find_map(|s| match s {
-            Step::Settle { fact, .. } if *fact == optional => Some(s.clone()),
+            Step::Compute {
+                fact,
+                definition,
+                sources,
+                ..
+            }
+            | Step::Settle {
+                fact,
+                definition,
+                sources,
+                ..
+            } if *fact == optional => Some((definition.clone(), sources.clone())),
             _ => None,
         })
-        .expect("optional is proved on the accepting arm");
-    let Step::Settle {
-        fact,
-        definition,
-        sources,
-        ..
-    } = forged
-    else {
-        unreachable!()
-    };
+        .expect("optional is settled on the accepting arm");
     let forged = Step::Settle {
-        fact,
+        fact: optional,
         value: true,
         hypothesis: false,
         promised: false,
@@ -3431,14 +3433,16 @@ fn path_constants_match_enumeration_and_the_contradiction_loop() {
 
 #[test]
 fn a_fix_round_does_not_ask_again_what_an_earlier_round_showed_to_vary() {
-    // The knot reads v = x, w = y, u = x and k, which is always false. The
+    // v and u both compute XOR. Knowing either outcome alone determines
+    // neither operand, so testing the memo still needs a fixing question. The
     // first round fixes k and shows v, w and u varying; fixing k keeps the
     // reachable inputs, so the next round on the path has nothing to ask.
     // A split adds an outcome: on each arm of the split on v, u is constant
     // and is fixed there.
     let p = loaded(
         "input x(); input y();
-         relation v(); v() :- x(); relation w(); w() :- y(); relation u(); u() :- x();
+         relation v(); v() :- x(), !y(); v() :- !x(), y(); relation w(); w() :- y();
+         relation u(); u() :- x(), !y(); u() :- !x(), y();
          relation k(); k() :- x(), !x();
          relation p(); relation q();
          p() :- v(), !q(); q() :- w(), !p(); p() :- k(), p(); q() :- u(), q();

@@ -1272,6 +1272,9 @@ fn build_with_events(
 /// root; `pre` and `preb` guard the tasks.
 const GUARDS: &str = "resp() :- !i(); pre() :- resp(); preb() :- !resp();";
 fn request_response(guards: &str) -> denotate_ir_text::LoadedProgram {
+    request_response_with(guards, "")
+}
+fn request_response_with(guards: &str, selected: &str) -> denotate_ir_text::LoadedProgram {
     loaded(&format!(
         "sort V; const v1: V; input i(); input z();
          input ra(v: V) at_most_one(group_by: ()) result;
@@ -1283,7 +1286,7 @@ fn request_response(guards: &str) -> denotate_ir_text::LoadedProgram {
          relation y(); y() :- build(), rb(v1); y() :- !resp(), z();
          relation ready_p() precedence; ready_p() :- y(); ready_p() :- !y();
          relation ready_b() precedence; ready_b() :- x(); ready_b() :- !x();
-         verification v {{ semantics: completion; assumptions: []; obligations: []; }}"
+         verification v {{ semantics: completion; assumptions: [{selected}]; obligations: []; }}"
     ))
 }
 
@@ -1449,6 +1452,7 @@ fn a_value_every_arm_refines_alike_stays_constant_after_the_join() {
          relation c(); c() :- g(), !g2();
          relation p(); relation q(); p() :- g(), !q(); q() :- !g(), !p();
          relation t(); t() :- c(), p(), w(); t() :- w(), y();
+         relation post(); post() :- p(), x(); post() :- q(), !x();
          verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
     );
     let (build, events) = build_with_events(&p, &Options::default());
@@ -1485,6 +1489,14 @@ fn a_value_every_arm_refines_alike_stays_constant_after_the_join() {
         outline(plan.root())
     );
     assert!(prerequisites.contains(&key(&p, "c", &[])));
+    // The arms established opposite raw x values. Their continuation
+    // computes post against the selected arm and the original input.
+    let post = key(&p, "post", &[]);
+    assert!(
+        steps[join + 1..]
+            .iter()
+            .any(|s| matches!(s, Step::Compute {fact, ..} if *fact == post))
+    );
     assert_eq!(validate_all(&p, &plan), 8);
 }
 
@@ -1937,4 +1949,61 @@ fn a_designated_fact_can_break_a_frontier_cycle_closed_by_a_wait() {
             .map(String::as_str),
         Some("frontier at []: 1 value-knot facts, 0 wait-knot facts")
     );
+}
+
+#[test]
+fn exclusive_input_values_cut_the_writer_wait_cycle_on_either_arm() {
+    // A truth on one slot excludes its siblings. A false slot leaves the
+    // other two values possible. The independent slot has the same labels.
+    for (decl, selected, exclusive) in [
+        ("at_most_one(group_by: (slot))", "", true),
+        ("exactly_one(group_by: (slot))", "", true),
+        ("", "single", true),
+        ("", "", false),
+        ("at_least_one(group_by: (slot))", "", false),
+    ] {
+        let p = request_response_with(
+            &format!(
+                "sort S; const one, two: S; sort M; const a,b,c: M;
+             input kind(slot:S,m:M) {decl};
+             assumption single: at_most_one(kind,group_by:(slot));
+             resp() :- kind(one,a); pre() :- kind(one,a); preb() :- kind(one,b);
+             relation third(); third() :- kind(one,c);
+             relation independent(); independent() :- x(), kind(two,b);
+             relation remainder(); remainder() :- y(), kind(one,c);"
+            ),
+            selected,
+        );
+        for validate_lowering in [false, true] {
+            let (build, events) = build_with_events(
+                &p,
+                &Options {
+                    validate_lowering,
+                    ..Default::default()
+                },
+            );
+            if exclusive {
+                let Build::Ready(plan) = build else {
+                    panic!("{decl} {selected}: {build:#?}\n{events:#?}")
+                };
+                assert_eq!(plan.splits(), 1, "{events:#?}");
+                // All three other computed tests are refined immediately
+                // on the true arm, before the next SAT fixing round.
+                let taken = events.iter().find(|e| e.starts_with("split on ")).unwrap();
+                assert!(taken.contains("; refined 3 / "), "{taken}");
+                assert!(
+                    !events.iter().any(|e| e.starts_with("fixed ")),
+                    "{events:#?}"
+                );
+                assert!(validate_all(&p, &plan) > 0);
+                assert_eq!(early_reads(&p, &plan, "parse", &key(&p, "ra", &["v1"])), 0);
+                assert_eq!(early_reads(&p, &plan, "build", &key(&p, "rb", &["v1"])), 0);
+            } else {
+                assert!(
+                    matches!(build,Build::Problems(ref p) if p.iter().any(|x|matches!(x,Problem::CannotSequence{..}))),
+                    "{build:#?}\n{events:#?}"
+                );
+            }
+        }
+    }
 }

@@ -329,7 +329,14 @@ current turn are tested together, in one question on one encoding: one run
 reaching the path proposes each value, and each further run whose computation
 contradicts a proposal removes it. The survivors are fixed at once, with no
 branch and no depth, also at a split limit. Fixed constants hold on every
-reachable input, so a candidate shown to vary stays varying on the path and is
+reachable input. Splits and fixes also propagate required raw input values
+through the candidate's saved computation. A required true tuple excludes its
+siblings in the same declared or selected exclusive input group. The path
+retains the original outcome formula. Its derived fact remains a prerequisite
+when an implied input simplifies a later rule. Input refinements are private
+to the arm unless all feasible arms agree at a join.
+
+A candidate shown to vary stays varying on the path and is
 not proposed again until a split adds an outcome. With no frontier, the fix
 candidates are ordered by the number of live rules of open facts reading them,
 and the fix is asked before the proofs over every open fact.

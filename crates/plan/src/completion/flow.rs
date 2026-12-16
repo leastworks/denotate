@@ -495,6 +495,9 @@ impl State {
 struct State {
     known: Vec<Option<Known>>,
     formula: Vec<Option<Rc<F>>>,
+    /// Computed split/fix (or join selector) that established a raw input.
+    /// Use the derived prerequisite when simplifying a subsequent step.
+    input_source: BTreeMap<A, A>,
     /// Settled derived facts in the order they were settled.
     order: Vec<A>,
     /// Computed facts made constant on this path (a split outcome, a fix or
@@ -632,6 +635,9 @@ struct Flow<'e> {
     work: Work<'e>,
     facts: Vec<Fact>,
     index: BTreeMap<GroundAtom, A>,
+    /// Only exclusive groups of raw inputs in this verification's contract.
+    exclusive: Vec<Vec<A>>,
+    memberships: BTreeMap<A, Vec<usize>>,
     sources: Vec<RuleKey>,
     hypothesis: Option<A>,
     calls: usize,
@@ -933,6 +939,50 @@ impl Planner<'_> {
         for (fact, (n, negative)) in facts.iter_mut().zip(mentions) {
             fact.read_once = n == 1 && !negative;
         }
+        // Index each partition once. A declaration and a selected assumption
+        // can both constrain the same input with different grouping columns.
+        let mut partitions = BTreeMap::<_, BTreeSet<Vec<usize>>>::new();
+        for r in self.corpus.relations() {
+            if let Some(c) = &r.input_cardinality {
+                if c.kind.has_uniqueness() {
+                    partitions
+                        .entry(r.id)
+                        .or_default()
+                        .insert(c.group_by.clone());
+                }
+            }
+        }
+        for id in &v.assumptions {
+            let r = &self.corpus.assumption(*id).unwrap().restriction;
+            if r.kind().has_uniqueness() {
+                partitions
+                    .entry(r.relation())
+                    .or_default()
+                    .insert(r.group_by().to_vec());
+            }
+        }
+        let mut groups = BTreeMap::new();
+        for (i, fact) in facts.iter().enumerate().filter(|(_, f)| f.input) {
+            let atom = &fact.ground;
+            if let Some(keys) = partitions.get(&atom.relation) {
+                for (partition, columns) in keys.iter().enumerate() {
+                    work.tick(columns.len() + 1)?;
+                    let key: Vec<_> = columns.iter().map(|c| atom.arguments[*c]).collect();
+                    groups
+                        .entry((atom.relation, partition, key))
+                        .or_insert_with(Vec::new)
+                        .push(i);
+                }
+            }
+        }
+        let exclusive: Vec<_> = groups.into_values().filter(|g| g.len() > 1).collect();
+        let mut memberships = BTreeMap::<_, Vec<usize>>::new();
+        for (i, members) in exclusive.iter().enumerate() {
+            work.tick(members.len())?;
+            for a in members {
+                memberships.entry(*a).or_default().push(i);
+            }
+        }
         let hypothesis = hypothesis.map(|h| index[&h]);
         let engine = engine.planning_configured(&q::CheckOptions {
             max_worlds: options.meaning.max_worlds,
@@ -946,6 +996,8 @@ impl Planner<'_> {
             work,
             facts,
             index,
+            exclusive,
+            memberships,
             sources,
             hypothesis,
             calls: 0,
@@ -1097,6 +1149,7 @@ impl Flow<'_> {
         let mut s = State {
             known: vec![None; n],
             formula: vec![None; n],
+            input_source: BTreeMap::new(),
             order: vec![],
             unrefined: vec![],
             refined: vec![],
@@ -1450,8 +1503,12 @@ impl Flow<'_> {
         };
         // Computed facts each arm refined to a constant.
         let refined = |a: &Option<Arm>| {
-            a.as_ref()
-                .map_or(0, |a| a.state.refined.len() - s.refined.len())
+            a.as_ref().map_or(0, |a| {
+                a.state.refined[s.refined.len()..]
+                    .iter()
+                    .filter(|r| !self.facts[**r].input)
+                    .count()
+            })
         };
         let label = format!(
             "split on {} at {}: open {} -> arms {} / {}; frontier gain {} / {} of {}; shortlist {} frontier premises of {} eligible; {} candidates before cap {}; refined {} / {}",
@@ -2615,6 +2672,54 @@ impl Flow<'_> {
         }
         Ok(())
     }
+    /// Follow the saved computation under an established outcome. Collect
+    /// requirements against a single snapshot: an inconsistent speculative
+    /// arm supplies no input information and still owes reachability.
+    fn apply_outcome(&mut self, s: &mut State, on: A, value: bool) -> Result<()> {
+        let root = s.formula[on]
+            .clone()
+            .expect("a split candidate is computed");
+        let inputs = required_inputs(
+            root,
+            value,
+            &s.known,
+            &s.formula,
+            |a| self.facts[a].input,
+            |n| self.work.tick(n),
+        )?;
+        s.make_constant(on, value);
+        let Some(mut inputs) = inputs else {
+            return Ok(());
+        };
+        let positive: Vec<A> = inputs
+            .iter()
+            .filter_map(|(a, value)| value.then_some(*a))
+            .collect();
+        for a in positive {
+            for &group in self.memberships.get(&a).into_iter().flatten() {
+                self.work.tick(self.exclusive[group].len())?;
+                for &other in &self.exclusive[group] {
+                    if other != a && inputs.insert(other, false) == Some(true) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if inputs
+            .iter()
+            .any(|(a, v)| s.known[*a] == Some(Known::Constant(!*v)))
+        {
+            return Ok(());
+        }
+        for (a, v) in inputs {
+            if s.known[a] == Some(Known::Computed) {
+                s.make_constant(a, v);
+                s.refined.push(a);
+                s.input_source.insert(a, on);
+            }
+        }
+        Ok(())
+    }
     /// Propagate the constants computed facts acquired on this path through
     /// the saved computations of their computed readers, to a fixed point.
     /// A reader whose formula folds to one value becomes that constant with
@@ -2689,7 +2794,9 @@ impl Flow<'_> {
             if self.dead(s, body) {
                 // The settled literals that eliminate this rule.
                 killed.extend(body.iter().filter_map(|(b, p)| match s.known[*b] {
-                    Some(Known::Constant(v)) if v != *p => Some(*b),
+                    Some(Known::Constant(v)) if v != *p => {
+                        Some(s.input_source.get(b).copied().unwrap_or(*b))
+                    }
                     _ => None,
                 }));
                 continue;
@@ -3997,7 +4104,7 @@ impl Flow<'_> {
         // The fixed outcomes extend every later question's scope: proof
         // results found without them are asked again.
         for (c, v) in proposals {
-            s.make_constant(c, v);
+            self.apply_outcome(s, c, v)?;
             s.outcomes.push((c, v));
         }
         // Fixed outcomes keep the reachable inputs: the memo stays valid.
@@ -4043,7 +4150,7 @@ impl Flow<'_> {
             let mut forced = [0; 2];
             for (slot, value) in forced.iter_mut().zip([true, false]) {
                 let mut t = s.clone();
-                t.make_constant(c, value);
+                self.apply_outcome(&mut t, c, value)?;
                 t.outcomes.push((c, value));
                 self.evaluate(&mut t, &mut vec![])?;
                 let path = self.path(&t)?;
@@ -4403,7 +4510,7 @@ impl Flow<'_> {
             let mut trials = vec![];
             for value in [true, false] {
                 let mut t = s.clone();
-                t.make_constant(c, value);
+                self.apply_outcome(&mut t, c, value)?;
                 t.outcomes.push((c, value));
                 t.failed.clear();
                 t.attempted.clear();
@@ -4494,7 +4601,9 @@ impl Flow<'_> {
             let mut cycle = [0; 2];
             for ((gain, cycle), value) in gains.iter_mut().zip(cycle.iter_mut()).zip([true, false])
             {
-                t.make_constant(c, value);
+                self.apply_outcome(&mut t, c, value)?;
+                #[cfg(debug_assertions)]
+                let mut full = t.clone();
                 // The candidate's readers, and those of the computed facts
                 // it refines, are evaluated from that change.
                 let evaluated =
@@ -4514,6 +4623,7 @@ impl Flow<'_> {
                     t.formula[a] = s.formula[a].clone();
                 }
                 for a in t.refined.drain(s.refined.len()..) {
+                    t.input_source.remove(&a);
                     t.known[a] = s.known[a];
                 }
                 t.unrefined.clear();
@@ -4523,8 +4633,7 @@ impl Flow<'_> {
                 #[cfg(debug_assertions)]
                 {
                     debug_assert!(t.known == s.known, "a trial left a refinement behind");
-                    let mut full = s.clone();
-                    full.known[c] = Some(Known::Constant(value));
+                    debug_assert_eq!(t.input_source, s.input_source);
                     self.refine_all(&mut full)?;
                     let pending = self.open_facts(&full);
                     // The reference calculation still polls caller cancellation.
@@ -4667,7 +4776,7 @@ impl Flow<'_> {
             let mut resolved = [None, None];
             for (slot, value) in resolved.iter_mut().zip([true, false]) {
                 let mut t = s.clone();
-                t.make_constant(c, value);
+                self.apply_outcome(&mut t, c, value)?;
                 t.outcomes.push((c, value));
                 self.evaluate(&mut t, &mut vec![])?;
                 let settled: usize = heavy
@@ -4743,7 +4852,7 @@ impl Flow<'_> {
         value: bool,
     ) -> Result<std::result::Result<Option<Arm>, Inconclusive>> {
         let mut state = s.clone();
-        state.make_constant(c, value);
+        self.apply_outcome(&mut state, c, value)?;
         state.outcomes.push((c, value));
         state.failed.clear();
         state.attempted.clear();
@@ -4888,6 +4997,9 @@ impl Flow<'_> {
         for (a, v) in constant {
             if !joined.contains(&a) {
                 s.refined.push(a);
+                if self.facts[a].input {
+                    s.input_source.insert(a, on);
+                }
             }
             s.known[a] = Some(Known::Constant(v));
             s.unrefined.push(a);
@@ -5014,7 +5126,7 @@ struct Discovered {
 fn constants(s: &State, body: &[(A, bool)]) -> BTreeSet<A> {
     body.iter()
         .filter(|(b, _)| matches!(s.known[*b], Some(Known::Constant(_))))
-        .map(|(b, _)| *b)
+        .map(|(b, _)| s.input_source.get(b).copied().unwrap_or(*b))
         .collect()
 }
 /// An invocation limit as a cutoff cause; `None` for any other error.
@@ -5096,6 +5208,75 @@ fn fold(
     };
     memo.insert(Rc::as_ptr(f), v);
     Ok(v)
+}
+/// Input literals required by the saved computation of one outcome. A
+/// constant proof has no input premises. A contradiction returns None and
+/// supplies no reachability evidence.
+fn required_inputs(
+    root: Rc<F>,
+    value: bool,
+    known: &[Option<Known>],
+    formulas: &[Option<Rc<F>>],
+    is_input: impl Fn(A) -> bool,
+    mut tick: impl FnMut(usize) -> Result<()>,
+) -> Result<Option<BTreeMap<A, bool>>> {
+    let mut todo = vec![(root, value)];
+    let mut seen = BTreeSet::new();
+    let mut folded = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
+    while let Some((node, value)) = todo.pop() {
+        tick(1)?;
+        if !seen.insert((Rc::as_ptr(&node), value)) {
+            continue;
+        }
+        match &*node {
+            F::Const(v) if *v != value => return Ok(None),
+            F::Const(_) => {}
+            F::Read(a) if is_input(*a) => {
+                if inputs.insert(*a, value) == Some(!value) {
+                    return Ok(None);
+                }
+            }
+            F::Read(a) => {
+                let source = formulas[*a]
+                    .as_ref()
+                    .expect("a saved formula reads a settled fact");
+                todo.push((source.clone(), value));
+            }
+            F::Not(x) => todo.push((x.clone(), !value)),
+            F::If(a, yes, no) => {
+                if let Some(Known::Constant(test)) = known[*a] {
+                    todo.push((if test { yes } else { no }.clone(), value));
+                }
+            }
+            F::And(xs) | F::Or(xs) => {
+                if xs.len() == 1 || value != matches!(&*node, F::Or(_)) {
+                    tick(xs.len())?;
+                    todo.extend(xs.iter().map(|x| (x.clone(), value)));
+                } else {
+                    // A true OR or false AND may have several causes.
+                    let mut possible = None;
+                    let mut several = false;
+                    for x in xs {
+                        if fold(x, known, &mut folded, &mut || tick(1))? != Some(!value) {
+                            if possible.is_some() {
+                                several = true;
+                                break;
+                            }
+                            possible = Some(x);
+                        }
+                    }
+                    if !several {
+                        let Some(x) = possible else {
+                            return Ok(None);
+                        };
+                        todo.push((x.clone(), value));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(inputs))
 }
 /// Collect reads from a saved formula. Inlining preserves shared subexpressions,
 /// so visit each distinct node once even when several arms reference it.
@@ -5204,6 +5385,40 @@ mod tests {
             Err(CheckError::LimitExceeded { .. })
         ));
         assert!(reads.is_empty());
+    }
+
+    #[test]
+    fn input_implications_follow_only_required_formula_operands() {
+        let read = |a| Rc::new(F::Read(a));
+        let known = [
+            Some(Known::Computed),
+            Some(Known::Computed),
+            Some(Known::Constant(true)),
+            Some(Known::Computed),
+        ];
+        let formulas = [
+            Some(read(0)),
+            Some(read(1)),
+            Some(Rc::new(F::Const(true))),
+            Some(Rc::new(F::Not(read(0)))),
+        ];
+        let infer = |f: F, value| {
+            required_inputs(Rc::new(f), value, &known, &formulas, |a| a < 2, |_| Ok(())).unwrap()
+        };
+        let empty = Some(BTreeMap::new());
+        let one = |a, v| Some(BTreeMap::from([(a, v)]));
+        assert_eq!(infer(F::Read(2), true), empty);
+        assert_eq!(infer(F::Read(3), true), one(0, false));
+        assert_eq!(infer(F::Or(vec![read(0), read(1)]), true), empty);
+        assert_eq!(infer(F::And(vec![read(0), read(1)]), false), empty);
+        assert_eq!(infer(F::And(vec![read(0), read(2)]), false), one(0, false));
+        assert_eq!(
+            infer(F::Or(vec![read(3), read(1)]), false),
+            Some(BTreeMap::from([(0, true), (1, false)]))
+        );
+        assert_eq!(infer(F::If(2, read(0), read(1)), true), one(0, true));
+        assert_eq!(infer(F::If(1, read(0), read(1)), true), empty);
+        assert_eq!(infer(F::And(vec![read(0), read(3)]), true), None);
     }
 
     #[test]
