@@ -414,7 +414,7 @@ fn an_exclusive_wait_cycle_at_the_split_limit_is_inconclusive() {
         issues.iter().any(|issue| matches!(
             issue,
             Problem::Blocked {
-                reason: denotate_plan::completion::Blocked::SplitDepth,
+                reason: denotate_plan::completion::Blocked::SplitDepth { .. },
                 ..
             } | Problem::Undecided { .. }
         )),
@@ -1326,10 +1326,11 @@ fn a_split_constant_reaches_the_guards_computed_before_it() {
 
 #[test]
 fn a_fixed_constant_reaches_the_guards_computed_before_it() {
-    // pre is true on every permitted input and preb reads it. A sweep of
-    // one question leaves the knot to fixes, and a fix of pre alone, the
-    // one candidate the cap admits, also settles preb and kills build:
-    // no second fix and no split.
+    // resp and pre are true on every permitted input, and preb reads pre.
+    // A sweep of one question leaves the knot to fixes. resp, read by the
+    // most open rules, is the one candidate the cap admits (C2): its fix
+    // refines pre, computed before it, and through pre also preb, which
+    // kills build: no second fix and no split.
     let p = request_response(
         "sort M; const m1: M; input kind(m: M) exactly_one(group_by: ());
          resp() :- kind(m1); pre() :- resp(); preb() :- !pre();",
@@ -1345,7 +1346,7 @@ fn a_fixed_constant_reaches_the_guards_computed_before_it() {
     };
     let fixes: Vec<&String> = events.iter().filter(|e| e.starts_with("fixed ")).collect();
     assert_eq!(fixes.len(), 1, "{events:#?}");
-    assert!(fixes[0].ends_with(": pre = true"), "{fixes:?}");
+    assert!(fixes[0].ends_with(": resp = true"), "{fixes:?}");
     assert!(
         !events.iter().any(|e| e.starts_with("split on ")),
         "{events:#?}"
@@ -1584,10 +1585,11 @@ fn a_wait_cycle_live_after_folding_still_cannot_be_sequenced() {
         let [Problem::CannotSequence { path, facts, .. }] = problems.as_slice() else {
             panic!("{problems:#?}\n{events:#?}")
         };
-        // The Response path, reached by a split and a fix.
+        // The Response path. pre and preb are each read once, so the split
+        // is on resp, which they read (C3).
         assert_eq!(
             path.first(),
-            Some(&(key(&p, "pre", &[]), true)),
+            Some(&(key(&p, "resp", &[]), true)),
             "{events:#?}"
         );
         assert!(path.iter().all(|(_, v)| *v), "{path:?}");
@@ -1595,4 +1597,299 @@ fn a_wait_cycle_live_after_folding_still_cannot_be_sequenced() {
             assert!(facts.contains(&key(&p, fact, &[])), "{fact}: {facts:?}");
         }
     }
+}
+
+/// A wait cycle with no value cycle, so no frontier: parse waits on y, y on
+/// build, build on x, x on parse. `extra` adds rules and facts.
+fn unframed_wait(extra: &str) -> denotate_ir_text::LoadedProgram {
+    loaded(&format!(
+        "sort V; const v1: V; input z();
+         input ra(v: V) at_most_one(group_by: ()) result;
+         input rb(v: V) at_most_one(group_by: ()) result;
+         {extra}
+         relation parse() event; parse() :- ready_p();
+         relation x(); x() :- parse(), ra(v1);
+         relation y(); y() :- build(), rb(v1);
+         relation ready_p() precedence; ready_p() :- y(); ready_p() :- !y();
+         relation ready_b() precedence; ready_b() :- x(); ready_b() :- !x();
+         verification v {{ semantics: completion; assumptions: []; obligations: []; }}"
+    ))
+}
+
+#[test]
+fn with_no_frontier_the_most_read_fix_comes_first_and_before_the_proofs() {
+    // 300 computed fill facts, each read by one rule of x (twice in its
+    // body), come before k in fact order; k is true on every permitted
+    // input and read by three open rules. Ranked by readers, k is in the
+    // first fixing round, before any discovery, and its fix kills build.
+    let names: Vec<String> = (1..=300).map(|n| format!("n{n}")).collect();
+    let p = unframed_wait(&format!(
+        "sort N; const {}: N; sort M; const m1: M;
+         input kind(m: M) exactly_one(group_by: ());
+         relation slot(n: N); {}
+         relation fill(n: N); fill(X) :- slot(X), z();
+         x() :- fill(X), fill(X), z();
+         relation k(); k() :- kind(m1);
+         x() :- k(), z();
+         relation build() event; build() :- !k(), ready_b();
+         y() :- !k(), z();",
+        names.join(", "),
+        names
+            .iter()
+            .map(|n| format!("slot({n});"))
+            .collect::<String>()
+    ));
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    let fixed = events
+        .iter()
+        .position(|e| e.starts_with("fixed ") && e.contains(" at [] ") && e.ends_with(": k = true"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(
+        events[fixed].starts_with("fixed 1 of 256 candidates"),
+        "{events:#?}"
+    );
+    assert!(
+        !events[..fixed]
+            .iter()
+            .any(|e| e.starts_with("discovery ") || e.starts_with("proofs ")),
+        "{events:#?}"
+    );
+    assert_eq!(plan.splits(), 0);
+    validate_all(&p, &plan);
+    assert_eq!(early_reads(&p, &plan, "parse", &key(&p, "ra", &["v1"])), 0);
+}
+
+#[test]
+fn an_unproductive_early_fix_leaves_the_proofs_their_turn() {
+    // f1 and f2 vary, so the early fixing question finds nothing; build's
+    // equation is false on every run, and the proof settles it.
+    let p = unframed_wait(
+        "relation f1(); f1() :- z(); relation f2(); f2() :- !z();
+         relation build() event; build() :- f1(), f2(), ready_b();",
+    );
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert!(
+        !events.iter().any(|e| e.starts_with("fixed ")),
+        "{events:#?}"
+    );
+    let done = events.iter().find(|e| e.starts_with("done:")).unwrap();
+    assert!(done.contains("\"plan_constants\""), "{done}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("proofs at [] over every open fact")),
+        "{events:#?}"
+    );
+    assert_eq!(proved(&plan, &key(&p, "build", &[])), vec![false]);
+    assert_eq!(plan.splits(), 0);
+    validate_all(&p, &plan);
+}
+
+/// Constraint lines of a term in a value knot t <-> t2, with one model on
+/// every input: cb false makes l2 false (C3). l1 is read
+/// twice in one body, l2 through the nested intermediate m, which also
+/// reaches ca; l3 is read negatively, l4 by two rules (one of a computed
+/// head), and H is read once.
+fn lines(ca: &str) -> denotate_ir_text::LoadedProgram {
+    loaded(&format!(
+        "sort M; const m1: M; input kind(m: M) exactly_one(group_by: ());
+         input a(); input b(); input w(); input z(); input q();
+         relation ca(); {ca}
+         relation cb(); cb() :- b();
+         relation cw(); cw() :- w();
+         relation cz(); cz() :- z();
+         relation ch(); ch() :- q();
+         relation m(); m() :- cb(), ca();
+         relation l1(); l1() :- ca();
+         relation l2(); l2() :- m();
+         relation l3(); l3() :- cw();
+         relation l4(); l4() :- cz();
+         relation done(); done() :- l4();
+         relation h(); h() :- ch();
+         relation t(); relation t2();
+         t() :- l1(), l1(), l2(), !l3(), l4(), h(), !t2();
+         t2() :- !cb(), !t();
+         verification v {{ semantics: completion; hypothesis: h; assumptions: []; obligations: []; }}"
+    ))
+}
+
+#[test]
+fn facts_read_once_pass_their_split_weight_to_what_they_read() {
+    let p = lines("ca() :- a();");
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    validate_all(&p, &plan);
+    let first = events
+        .iter()
+        .find(|e| e.starts_with("split candidates at []"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    // cb is credited by both knot rules; ca once, though t's rule reaches
+    // it through l1 and through l2 and m. Ties keep the order of encounter.
+    assert_eq!(
+        first, "split candidates at []: cb, ca, l3, l4, h; read once, passed through: l1, l2, m",
+        "{events:#?}"
+    );
+}
+
+#[test]
+fn fixing_still_reaches_a_line_read_once_and_what_it_reads() {
+    // ca and l1 are true on every permitted input. Only the fix list holds
+    // l1, and it fixes both.
+    let p = lines("ca() :- kind(m1);");
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    validate_all(&p, &plan);
+    let fixed = events
+        .iter()
+        .find(|e| e.starts_with("fixed ") && e.contains(" at [] "))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(
+        fixed.contains("l1 = true") && fixed.contains("ca = true"),
+        "{fixed}"
+    );
+}
+
+#[test]
+fn a_wait_cycle_fed_by_a_fact_left_out_as_read_once_is_not_called_unsequenceable() {
+    // As in the live wait cycle above, but parse has a second rule reading
+    // l = c1 and c2, which is read once and passes its weight to them. On
+    // resp = true a split on c1 or c2 settles nothing on either arm, while
+    // l = true would let the path complete. The search left l out, so the
+    // path is reported blocked, not CannotSequence.
+    let live = "resp() :- !i(); pre() :- resp(); preb() :- resp();";
+    let p = request_response(&format!(
+        "{live} input s(); input u(); relation c1(); c1() :- s(); relation c2(); c2() :- u();
+         relation l(); l() :- c1(), c2(); parse() :- l(), ready_p();"
+    ));
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Problems(problems) = build else {
+        panic!("{build:?}\n{events:#?}")
+    };
+    assert!(
+        !problems
+            .iter()
+            .any(|q| matches!(q, Problem::CannotSequence { .. })),
+        "{problems:#?}\n{events:#?}"
+    );
+    assert!(
+        problems.iter().any(|q| matches!(q,
+            Problem::Blocked { path, reason: denotate_plan::completion::Blocked::NoSplit, .. }
+                if path.first() == Some(&(key(&p, "resp", &[]), true)))),
+        "{problems:#?}\n{events:#?}"
+    );
+    assert!(
+        events.iter().any(
+            |e| e.starts_with("split candidates at [resp = true]: c1, c2;")
+                && e.ends_with("passed through: l")
+        ),
+        "{events:#?}"
+    );
+}
+
+/// Eight independent request/response wait cycles, each cut only by a
+/// split on its own resp(k). Wait cycles do not join, so every arm splits
+/// on the next one: 255 splits at depth 8.
+fn eight_wait_cycles() -> denotate_ir_text::LoadedProgram {
+    let ks: Vec<String> = (1..=8).map(|k| format!("k{k}")).collect();
+    loaded(&format!(
+        "sort K; const {}: K; input i(k: K); input z();
+         relation slot(k: K); {}
+         relation resp(k: K); resp(K) :- slot(K), !i(K);
+         relation pre(k: K); pre(K) :- resp(K);
+         relation preb(k: K); preb(K) :- slot(K), !resp(K);
+         relation parse(k: K) event; parse(K) :- pre(K), ready_p(K);
+         relation build(k: K) event; build(K) :- preb(K), ready_b(K);
+         relation x(k: K); x(K) :- parse(K), z(); x(K) :- resp(K), z();
+         relation y(k: K); y(K) :- build(K), z(); y(K) :- slot(K), !resp(K), z();
+         relation ready_p(k: K) precedence; ready_p(K) :- y(K); ready_p(K) :- slot(K), !y(K);
+         relation ready_b(k: K) precedence; ready_b(K) :- x(K); ready_b(K) :- slot(K), !x(K);
+         verification v {{ semantics: completion; assumptions: []; obligations: []; }}",
+        ks.join(", "),
+        ks.iter().map(|k| format!("slot({k});")).collect::<String>()
+    ))
+}
+
+#[test]
+fn a_completion_plan_has_no_default_split_count() {
+    let p = eight_wait_cycles();
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert_eq!(plan.splits(), 255);
+    assert_eq!(validate_all(&p, &plan), 512);
+    // A count equal to the bound on a finished build is success.
+    let exact = Options {
+        max_splits: Some(255),
+        ..Default::default()
+    };
+    assert!(matches!(build_with_events(&p, &exact).0, Build::Ready(_)));
+}
+
+#[test]
+fn an_explicit_split_count_stops_paths_as_a_limit_with_one_summary() {
+    let p = eight_wait_cycles();
+    for (bound, stopped) in [(254, 1), (1, 2)] {
+        let options = Options {
+            max_splits: Some(bound),
+            ..Default::default()
+        };
+        let (build, events) = build_with_events(&p, &options);
+        let Build::Problems(problems) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        assert_eq!(problems.len(), stopped, "{problems:#?}");
+        assert!(
+            problems.iter().all(|q| matches!(q,
+                Problem::Blocked { reason: denotate_plan::completion::Blocked::Splits { bound: b }, .. }
+                    if *b == bound)),
+            "{problems:#?}"
+        );
+        let summaries: Vec<&String> = events
+            .iter()
+            .filter(|e| e.starts_with("splits limit "))
+            .collect();
+        assert_eq!(summaries.len(), 1, "{events:#?}");
+        assert!(
+            summaries[0].starts_with(&format!("splits limit {bound} reached: {stopped} paths")),
+            "{summaries:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e.starts_with("blocked ")),
+            "{events:#?}"
+        );
+    }
+    // A depth limit stops each path at depth 3, and the siblings of a
+    // stopped arm are still planned: all eight paths at that depth stop.
+    let options = Options {
+        max_split_depth: 3,
+        ..Default::default()
+    };
+    let (build, events) = build_with_events(&p, &options);
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert_eq!(problems.len(), 8, "{problems:#?}");
+    assert!(
+        problems.iter().all(|q| matches!(q,
+            Problem::Blocked { reason: denotate_plan::completion::Blocked::SplitDepth { bound: 3 }, path, .. }
+                if path.len() == 3)),
+        "{problems:#?}"
+    );
+    let summaries: Vec<&String> = events.iter().filter(|e| e.contains(" limit ")).collect();
+    assert_eq!(summaries.len(), 1, "{events:#?}");
+    assert!(
+        summaries[0].starts_with("split depth limit 3 reached: 8 paths"),
+        "{summaries:?}"
+    );
 }

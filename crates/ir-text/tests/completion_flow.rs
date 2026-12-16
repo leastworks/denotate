@@ -1763,7 +1763,7 @@ fn a_fixed_outcome_can_change_discovery_on_the_same_permitted_inputs() {
     for (max_split_depth, max_splits) in [
         (defaults.max_split_depth, defaults.max_splits),
         (0, defaults.max_splits),
-        (defaults.max_split_depth, 0),
+        (defaults.max_split_depth, Some(0)),
     ] {
         let options = Options {
             sweep_questions: Some(1),
@@ -2541,7 +2541,9 @@ fn a_downstream_expectation_follows_its_rule() {
 #[test]
 fn split_depth_defaults_to_64_and_fixes_take_none() {
     let defaults = Options::default();
-    assert_eq!((defaults.max_split_depth, defaults.max_splits), (64, 128));
+    assert_eq!((defaults.max_split_depth, defaults.max_splits), (64, None));
+    assert_eq!(defaults.stable_splits(), 128);
+    assert_eq!(defaults.completion_splits(), None);
     // H = p: the g = false arm rejects, so the split branches.
     let branching = loaded(
         "input x(); relation g(); g() :- x(); relation p(); relation q();
@@ -2562,7 +2564,7 @@ fn split_depth_defaults_to_64_and_fixes_take_none() {
         matches!(
             problems.as_slice(),
             [Problem::Blocked {
-                reason: Blocked::SplitDepth,
+                reason: Blocked::SplitDepth { bound: 0 },
                 ..
             }]
         ),
@@ -2690,7 +2692,7 @@ fn a_cut_off_choice_is_retried_once_another_is_in_force() {
     );
     let mut options = Options {
         validate_lowering: true,
-        max_splits: 0,
+        max_splits: Some(0),
         hypothesis_settles: Some(BTreeSet::from([
             key(&p, "a", &[]).relation,
             key(&p, "b", &[]).relation,
@@ -2734,7 +2736,10 @@ fn a_cut_off_choice_is_retried_once_another_is_in_force() {
     assert!(
         events
             .iter()
-            .any(|e| e.what.starts_with("blocked []") && e.what.contains("under H 1")),
+            // The split limit stops the path, after the choice under H.
+            .any(|e| e.what.starts_with("splits limit 0 reached: 1 paths")
+                && e.what.contains("[]: ")
+                && e.what.contains("under H 1")),
         "{events:?}"
     );
 }
@@ -3054,7 +3059,7 @@ fn fixes_need_no_branch_budget_but_forks_do() {
          p() :- g(), !q(); q() :- !g(), !p();
          verification v { semantics: completion; hypothesis: p; decisions: []; assumptions: []; obligations: []; }",
     );
-    for limits in [(0, 128), (64, 0)] {
+    for limits in [(0, Some(128)), (64, Some(0))] {
         let options = Options {
             max_split_depth: limits.0,
             max_splits: limits.1,
@@ -3070,7 +3075,7 @@ fn fixes_need_no_branch_budget_but_forks_do() {
             matches!(
                 problems.as_slice(),
                 [Problem::Blocked {
-                    reason: Blocked::SplitDepth | Blocked::Splits,
+                    reason: Blocked::SplitDepth { bound: 0 } | Blocked::Splits { bound: 0 },
                     ..
                 }]
             ),

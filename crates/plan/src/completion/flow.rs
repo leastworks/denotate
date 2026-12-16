@@ -172,8 +172,11 @@ impl Plan {
 pub enum Blocked {
     /// No settled derived fact made progress on either arm.
     NoSplit,
-    SplitDepth,
-    Splits,
+    /// The configured split depth stopped branching on this path after the
+    /// work allowed without a branch: a search limit, not a finding.
+    SplitDepth { bound: usize },
+    /// The configured split count stopped branching, likewise.
+    Splits { bound: usize },
 }
 #[derive(Debug)]
 pub enum Problem {
@@ -447,6 +450,9 @@ struct Fact {
     result: bool,
     rules: Vec<(Vec<(A, bool)>, usize)>,
     readers: Vec<A>,
+    /// Mentioned by exactly one ground rule instance of the program, and
+    /// only positively (C3). Ranking can pass its weight to its premises.
+    read_once: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Known {
@@ -603,6 +609,13 @@ struct Probes {
     total: usize,
     results: Vec<(A, [Option<usize>; 2])>,
 }
+/// A turn's candidates: splits, and fixes asked in one question.
+struct Shortlists {
+    split: Vec<A>,
+    fix: Vec<A>,
+    /// Facts read once whose split weight passed to what they read (C3).
+    through: Vec<A>,
+}
 struct Arm {
     state: State,
     steps: Vec<Step>,
@@ -660,6 +673,9 @@ struct Flow<'e> {
     shortlist: (usize, usize),
     /// A shortlist in the current path context dropped a split candidate.
     truncated: bool,
+    /// Facts read once (C3) left out of a split shortlist in the current
+    /// path context: a wait cycle they feed was not searched exhaustively.
+    passed: BTreeSet<A>,
     /// The last ranking probes (B1) and the path context they were asked
     /// in: each probed candidate's weight resolved on its true and false
     /// arms, `None` where the probe gave no answer.
@@ -668,6 +684,9 @@ struct Flow<'e> {
         (usize, usize, usize, usize),
         Vec<(A, [Option<usize>; 2])>,
     )>,
+    /// Paths a configured split limit stopped, by resource: the bound, the
+    /// number of paths and the first few, for one summary event.
+    limit_stops: BTreeMap<&'static str, (usize, usize, Vec<String>)>,
     /// The engine for value questions: the certified precedence constants
     /// substituted, or `None` with no precedence facts declared.
     values: Option<q::Engine>,
@@ -855,6 +874,7 @@ impl Planner<'_> {
                 result: input && self.corpus.relation(a.relation).is_some_and(|r| r.result),
                 rules: vec![],
                 readers: vec![],
+                read_once: false,
             });
             index.insert(a.clone(), i);
             Ok(i)
@@ -885,6 +905,9 @@ impl Planner<'_> {
             });
             facts[head].rules.push((body, source));
         }
+        // Ground rule instances mentioning each fact, and whether any
+        // mentions it negatively; repeats within one body count once.
+        let mut mentions = vec![(0usize, false); facts.len()];
         for a in 0..facts.len() {
             work.tick(facts[a].rules.len())?;
             let mut read: Vec<A> = facts[a]
@@ -897,6 +920,18 @@ impl Planner<'_> {
             for x in read {
                 facts[x].readers.push(a);
             }
+            for (body, _) in &facts[a].rules {
+                let mut once = BTreeSet::new();
+                for &(x, positive) in body {
+                    if once.insert(x) {
+                        mentions[x].0 += 1;
+                    }
+                    mentions[x].1 |= !positive;
+                }
+            }
+        }
+        for (fact, (n, negative)) in facts.iter_mut().zip(mentions) {
+            fact.read_once = n == 1 && !negative;
         }
         let hypothesis = hypothesis.map(|h| index[&h]);
         let engine = engine.planning_configured(&q::CheckOptions {
@@ -935,6 +970,8 @@ impl Planner<'_> {
             halted: false,
             shortlist: (0, 0),
             truncated: false,
+            passed: BTreeSet::new(),
+            limit_stops: BTreeMap::new(),
             probed: None,
             values: None,
         };
@@ -995,6 +1032,7 @@ impl Planner<'_> {
         if flow.problems.is_empty() {
             flow.certify_owed()?;
         }
+        flow.limit_summary();
         let asked = format!("done: {:?}", flow.asked);
         flow.event(asked);
         flow.repeats();
@@ -1103,7 +1141,7 @@ impl Flow<'_> {
         let mut shortlist_context = None;
         loop {
             self.mark(&s);
-            let propagated = self.propagate(&mut s, &mut steps)?;
+            let propagated = self.propagate(&mut s, &mut steps, true)?;
             self.mark(&s);
             if self.halted {
                 return Ok(None);
@@ -1148,23 +1186,27 @@ impl Flow<'_> {
                 }));
             }
             let limit = if depth >= self.options.max_split_depth {
-                Some(Blocked::SplitDepth)
-            } else if self.splits >= self.options.max_splits {
-                Some(Blocked::Splits)
+                Some(Blocked::SplitDepth {
+                    bound: self.options.max_split_depth,
+                })
             } else {
-                None
+                self.options
+                    .completion_splits()
+                    .filter(|bound| self.splits >= *bound)
+                    .map(|bound| Blocked::Splits { bound })
             };
             // Frontier, downstream and resumed turns all contribute to the
             // same decision until a fact or a path constraint changes.
             let context = s.context_key();
             if shortlist_context != Some(context) {
                 self.truncated = false;
+                self.passed.clear();
                 shortlist_context = Some(context);
             }
             // B2: computed premises of the current turn that are constant on
             // every run reaching this path are fixed together, without a
             // branch and without depth, also at a split limit.
-            if self.bulk_fixes(&mut s)? {
+            if self.bulk_fixes(&mut s, false)? {
                 continue;
             }
             // A paused sweep: a split whose arm settles facts by rules alone
@@ -1224,7 +1266,7 @@ impl Flow<'_> {
                         self.path_label(&s)
                     );
                     self.event(turn);
-                    if self.bulk_fixes(&mut s)? {
+                    if self.bulk_fixes(&mut s, false)? {
                         continue;
                     }
                     let tried = match limit {
@@ -1306,8 +1348,15 @@ impl Flow<'_> {
                 }
             }
             let Some(split) = chosen else {
-                let done = format!("blocked {}: {}", self.path_label(&s), self.progress(&s));
-                self.event(done);
+                match limit {
+                    // Limit stops are summarized once per resource.
+                    Some(reason) => self.limited(&s, reason),
+                    None => {
+                        let done =
+                            format!("blocked {}: {}", self.path_label(&s), self.progress(&s));
+                        self.event(done);
+                    }
+                }
                 self.blocked(&s, limit.unwrap_or(Blocked::NoSplit))?;
                 return Ok(None);
             };
@@ -1353,7 +1402,7 @@ impl Flow<'_> {
             if arm.state.paused {
                 self.mark(&arm.state);
                 self.finishing = true;
-                let finished = self.propagate(&mut arm.state, &mut arm.steps);
+                let finished = self.propagate(&mut arm.state, &mut arm.steps, false);
                 self.finishing = false;
                 if let Err(cause) = finished? {
                     self.soft(cause)?;
@@ -1829,6 +1878,7 @@ impl Flow<'_> {
             } => (phase, resource, details),
             other => return Err(other),
         };
+        self.limit_summary();
         self.event(format!(
             "stopped: {} by {resource} at {}; asked {:?}",
             self.last, self.frontier, self.asked
@@ -2186,6 +2236,38 @@ impl Flow<'_> {
         }
         Ok(Ok(()))
     }
+    /// A configured split limit left this path owing a branch.
+    fn limited(&mut self, s: &State, reason: Blocked) {
+        let (resource, bound) = match reason {
+            Blocked::SplitDepth { bound } => ("split depth", bound),
+            Blocked::Splits { bound } => ("splits", bound),
+            Blocked::NoSplit => return,
+        };
+        let label = format!("{}: {}", self.path_label(s), self.progress(s));
+        let (_, count, paths) = self
+            .limit_stops
+            .entry(resource)
+            .or_insert((bound, 0, vec![]));
+        *count += 1;
+        if paths.len() < 8 {
+            paths.push(label);
+        }
+    }
+    /// One event per split limit that stopped paths.
+    fn limit_summary(&mut self) {
+        for (resource, (bound, count, paths)) in std::mem::take(&mut self.limit_stops) {
+            let more = count - paths.len();
+            self.event(format!(
+                "{resource} limit {bound} reached: {count} paths left owing a split: {}{}",
+                paths.join("; "),
+                if more > 0 {
+                    format!("; … {more} more")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+    }
     fn record(&mut self, p: Problem) {
         if self.problems.len() < 16 {
             self.problems.push(p);
@@ -2233,6 +2315,12 @@ impl Flow<'_> {
                 .into_iter()
                 .filter(|g| g.iter().any(|a| self.facts[*a].precedence))
                 .find(|g| self.is_cycle(s, g));
+            // A fact read once that was left out of the split shortlists
+            // (C3) and feeds the cycle leaves its search incomplete.
+            let waiting = match waiting {
+                Some(cycle) if self.feeds(s, &cycle, &self.passed.clone())? => None,
+                other => other,
+            };
             if let Some(cycle) = waiting {
                 let mut rules = vec![];
                 for &a in &cycle {
@@ -2309,6 +2397,31 @@ impl Flow<'_> {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+    /// Whether any of `facts` lies in the live cone of `group`.
+    fn feeds(&mut self, s: &State, group: &[A], facts: &BTreeSet<A>) -> Result<bool> {
+        if facts.is_empty() {
+            return Ok(false);
+        }
+        let mut pending = group.to_vec();
+        let mut visited: BTreeSet<A> = group.iter().copied().collect();
+        while let Some(a) = pending.pop() {
+            self.work.tick(self.facts[a].rules.len() + 1)?;
+            for (body, _) in &self.facts[a].rules {
+                if self.dead(s, body) {
+                    continue;
+                }
+                for (b, _) in body {
+                    if facts.contains(b) {
+                        return Ok(true);
+                    }
+                    if visited.insert(*b) {
+                        pending.push(*b);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
     /// Why forcing found no constant for a component: totality on its own
     /// cone tells both values from a run with no interpretation.
@@ -2393,10 +2506,15 @@ impl Flow<'_> {
     /// under H is the plan loop's last resort, never part of this (A8), so
     /// split trials and the finishing of trial arms make no choices under
     /// H. `Err`: a checker question was cut off.
+    ///
+    /// On a real path (`real`) with no frontier knot, bulk fixing gets its
+    /// turn before the proofs over every open fact (C2); speculative arms
+    /// keep proofs only.
     fn propagate(
         &mut self,
         s: &mut State,
         steps: &mut Vec<Step>,
+        real: bool,
     ) -> Result<std::result::Result<(), Inconclusive>> {
         self.sweep = self.calls;
         s.paused = false;
@@ -2418,6 +2536,9 @@ impl Flow<'_> {
             }
             if s.open < open_before {
                 // A proof of H may have made rule bodies ready.
+                continue;
+            }
+            if real && self.bulk_fixes(s, true)? {
                 continue;
             }
             // A sweep of optional proofs gets a fixed number of questions,
@@ -3750,15 +3871,22 @@ impl Flow<'_> {
     /// left to contradict, the survivors are certified together. The plan's
     /// own computation decides, never an interpretation, and no proposal is
     /// assumed while it is tested.
-    fn bulk_fixes(&mut self, s: &mut State) -> Result<bool> {
+    ///
+    /// `without_frontier`: only when no frontier knot remains, the early
+    /// turn before the proofs over every open fact (C2). The attempt record
+    /// is shared with the plan loop's turn, so a context is asked once.
+    fn bulk_fixes(&mut self, s: &mut State, without_frontier: bool) -> Result<bool> {
         let turn = (s.context_key(), s.downstream);
         if s.bulk_tried == Some(turn) {
             return Ok(false);
         }
-        s.bulk_tried = Some(turn);
         let frontier = self.frontier_facts(s)?;
+        if without_frontier && !frontier.is_empty() {
+            return Ok(false);
+        }
+        s.bulk_tried = Some(turn);
         let widened = frontier.is_empty() || s.downstream;
-        let candidates = self.candidates(s, &frontier, widened)?;
+        let candidates = self.candidates(s, &frontier, widened)?.fix;
         if candidates.is_empty() {
             return Ok(false);
         }
@@ -3861,8 +3989,8 @@ impl Flow<'_> {
             return Ok(Ok(None));
         }
         // Both turns' shortlists, each under its own cap.
-        let mut list = self.candidates(s, &frontier, false)?;
-        for c in self.candidates(s, &frontier, true)? {
+        let mut list = self.candidates(s, &frontier, false)?.split;
+        for c in self.candidates(s, &frontier, true)?.split {
             if !list.contains(&c) {
                 list.push(c);
             }
@@ -3985,34 +4113,176 @@ impl Flow<'_> {
         }
         Ok(Ok(fallback))
     }
-    /// Settled derived facts that may split the open ones, through live
-    /// rules only. On the frontier's own turn: the computed premises of its
-    /// live rules, most read first. On a downstream turn (`widened` with a
-    /// frontier): the premises the other open facts' live rules read, then
-    /// the rest of their live cone, without the frontier's exhausted ones.
-    /// With no frontier: every open fact's premises, then H, then the rest
-    /// of their live cone. The cap applies to the list of that turn. A
-    /// computed H follows a frontier or downstream list outside the cap: a
-    /// split on H is its own classification step.
-    fn candidates(&mut self, s: &State, frontier: &BTreeSet<A>, widened: bool) -> Result<Vec<A>> {
-        let facts = &self.facts;
-        // A precedence fact is constant: splitting on it decides nothing.
-        let eligible =
-            |a: A| !facts[a].input && !facts[a].precedence && s.known[a] == Some(Known::Computed);
+    /// Settled derived facts that may split or be fixed on this turn,
+    /// through live rules only, each list under its own cap. On the
+    /// frontier's own turn: the computed premises of its live rules, most
+    /// read first. On a downstream turn (`widened` with a frontier): the
+    /// premises the other open facts' live rules read, then the rest of
+    /// their live cone, without the frontier's exhausted ones. With no
+    /// frontier: every open fact's premises, most read first (C2), then H,
+    /// then the rest of their live cone. A computed H follows a frontier or
+    /// downstream list outside the cap: a split on H is its own
+    /// classification step.
+    ///
+    /// A fact read once (C3) is no split candidate: the rule reading it is
+    /// credited to the eligible premises of its live rules instead, most
+    /// credited first. The fix list keeps it and reaches what it reads.
+    fn candidates(
+        &mut self,
+        s: &State,
+        frontier: &BTreeSet<A>,
+        widened: bool,
+    ) -> Result<Shortlists> {
+        let cap = self.options.max_split_candidates;
+        let hypothesis = self.hypothesis.filter(|h| self.eligible(s, *h));
+        let classification = |candidates: &mut Vec<A>| {
+            if let Some(h) = hypothesis {
+                if !candidates.contains(&h) {
+                    candidates.push(h);
+                }
+            }
+        };
+        let none = BTreeSet::new();
         // The frontier's computed premises by the live ground rules that
-        // read them, each rule counted once, first encounter breaking ties,
-        // so the cap cannot drop a widely read premise.
+        // read them, so the cap cannot drop a widely read premise.
+        let heads: Vec<A> = frontier.iter().copied().collect();
+        let ranked = self.by_readers(s, &heads, &none)?;
+        let frontier_premises = ranked.len();
+        if !widened {
+            let (credited, through) = self.split_weights(s, &heads, &none)?;
+            self.shortlist = (frontier_premises, credited.len());
+            let mut split = credited.clone();
+            self.truncated |= split.len() > cap;
+            split.truncate(cap);
+            classification(&mut split);
+            let mut fix = ranked;
+            let mut listed: BTreeSet<A> = fix.iter().copied().collect();
+            let passed = through.clone();
+            for a in through.into_iter().chain(credited) {
+                if listed.insert(a) {
+                    fix.push(a);
+                }
+            }
+            fix.truncate(cap);
+            classification(&mut fix);
+            return Ok(Shortlists {
+                split,
+                fix,
+                through: passed,
+            });
+        }
+        // A downstream turn starts where the frontier's candidates failed;
+        // with no frontier every open fact takes part.
+        let turn = !frontier.is_empty();
+        let open: Vec<A> = (0..self.facts.len())
+            .filter(|a| !self.facts[*a].input && s.known[*a].is_none() && !frontier.contains(a))
+            .collect();
+        let exhausted: BTreeSet<A> = ranked.iter().copied().collect();
+        let (credited, mut through) = self.split_weights(s, &open, &exhausted)?;
+        // The fix list: on a downstream turn the premises in the order the
+        // open rules read them; with no frontier, most read first (C2).
+        let mut fix = if turn {
+            let mut direct = vec![];
+            let mut seen = exhausted.clone();
+            for &a in &open {
+                for (body, _) in &self.facts[a].rules {
+                    if self.dead(s, body) {
+                        continue;
+                    }
+                    for (b, _) in body {
+                        if self.eligible(s, *b) && seen.insert(*b) {
+                            direct.push(*b);
+                        }
+                    }
+                }
+            }
+            direct
+        } else {
+            self.by_readers(s, &open, &none)?
+        };
+        let mut split = credited;
+        if !turn {
+            classification(&mut fix);
+            classification(&mut split);
+        }
+        // The rest of the live cone, for both lists.
+        let mut in_fix: BTreeSet<A> = fix.iter().chain(&exhausted).copied().collect();
+        let mut in_split: BTreeSet<A> = split.iter().chain(&exhausted).copied().collect();
+        let mut in_through: BTreeSet<A> = through.iter().copied().collect();
+        let mut pending = open.clone();
+        let mut visited: BTreeSet<A> = open.iter().copied().collect();
+        while let Some(a) = pending.pop() {
+            for (body, _) in &self.facts[a].rules {
+                if self.dead(s, body) {
+                    continue;
+                }
+                for (b, _) in body {
+                    if visited.insert(*b) {
+                        pending.push(*b);
+                        if self.eligible(s, *b) {
+                            if in_fix.insert(*b) {
+                                fix.push(*b);
+                            }
+                            if self.passes(s, *b) {
+                                if in_through.insert(*b) {
+                                    through.push(*b);
+                                }
+                            } else if in_split.insert(*b) {
+                                split.push(*b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.work.tick(visited.len())?;
+        self.passed.extend(through.iter().copied());
+        self.shortlist = (if turn { 0 } else { frontier_premises }, split.len());
+        self.truncated |= split.len() > cap;
+        split.truncate(cap);
+        fix.truncate(cap);
+        classification(&mut split);
+        if turn {
+            classification(&mut fix);
+        }
+        Ok(Shortlists {
+            split,
+            fix,
+            through,
+        })
+    }
+    /// A computed derived fact a split or fix may use. A precedence fact is
+    /// constant: splitting on it decides nothing.
+    fn eligible(&self, s: &State, a: A) -> bool {
+        let f = &self.facts[a];
+        !f.input && !f.precedence && s.known[a] == Some(Known::Computed)
+    }
+    /// An eligible fact read once (C3), H excepted, whose live rules read an
+    /// eligible fact: its split weight passes to what it reads. With only
+    /// raw inputs or open facts behind it, the fact itself stays a candidate.
+    fn passes(&self, s: &State, a: A) -> bool {
+        self.facts[a].read_once
+            && Some(a) != self.hypothesis
+            && self.eligible(s, a)
+            && self.facts[a].rules.iter().any(|(body, _)| {
+                !self.dead(s, body) && body.iter().any(|(b, _)| self.eligible(s, *b))
+            })
+    }
+    /// The eligible premises the live rules of `heads` read, outside `skip`,
+    /// by the number of those rules reading each (a rule counts once per
+    /// premise, either polarity), first encounter breaking ties.
+    fn by_readers(&mut self, s: &State, heads: &[A], skip: &BTreeSet<A>) -> Result<Vec<A>> {
         let mut readers: Vec<(A, usize)> = vec![];
         let mut at = BTreeMap::new();
-        for &a in frontier {
-            self.work.tick(facts[a].rules.len() + 1)?;
-            for (body, _) in &facts[a].rules {
+        for &a in heads {
+            self.work.tick(self.facts[a].rules.len() + 1)?;
+            for (body, _) in &self.facts[a].rules {
                 if self.dead(s, body) {
                     continue;
                 }
                 let mut counted = BTreeSet::new();
                 for &(b, _) in body {
-                    if eligible(b) && counted.insert(b) {
+                    if self.eligible(s, b) && !skip.contains(&b) && counted.insert(b) {
                         let i = *at.entry(b).or_insert_with(|| {
                             readers.push((b, 0));
                             readers.len() - 1
@@ -4022,76 +4292,60 @@ impl Flow<'_> {
                 }
             }
         }
-        let frontier_premises = readers.len();
         readers.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-        let ranked: Vec<A> = readers.into_iter().map(|(b, _)| b).collect();
-        let classification = |candidates: &mut Vec<A>| {
-            if let Some(h) = self.hypothesis.filter(|h| eligible(*h)) {
-                if !candidates.contains(&h) {
-                    candidates.push(h);
-                }
-            }
-        };
-        if !widened {
-            self.shortlist = (frontier_premises, ranked.len());
-            let mut candidates = ranked;
-            self.truncated |= candidates.len() > self.options.max_split_candidates;
-            candidates.truncate(self.options.max_split_candidates);
-            classification(&mut candidates);
-            return Ok(candidates);
-        }
-        // A downstream turn starts where the frontier's candidates failed;
-        // with no frontier every open fact takes part.
-        let turn = !frontier.is_empty();
-        let open: Vec<A> = (0..facts.len())
-            .filter(|a| !facts[*a].input && s.known[*a].is_none() && !frontier.contains(a))
-            .collect();
-        let mut seen: BTreeSet<A> = ranked.iter().copied().collect();
-        let mut candidates = if turn { vec![] } else { ranked };
-        for &a in &open {
-            for (body, _) in &facts[a].rules {
+        Ok(readers.into_iter().map(|(b, _)| b).collect())
+    }
+    /// C3's split weights over the live rules of `heads`: each rule credits
+    /// once every eligible fact outside `skip` that it reads, passing
+    /// through facts read once to the eligible premises of their live rules,
+    /// also by several routes. The credited facts, most credited first with
+    /// first encounter breaking ties, and the facts passed through, in
+    /// encounter order; these are recorded in `passed`.
+    fn split_weights(
+        &mut self,
+        s: &State,
+        heads: &[A],
+        skip: &BTreeSet<A>,
+    ) -> Result<(Vec<A>, Vec<A>)> {
+        let mut credit: Vec<(A, usize)> = vec![];
+        let mut at = BTreeMap::new();
+        let mut through = vec![];
+        let mut passed = BTreeSet::new();
+        for &a in heads {
+            for (body, _) in &self.facts[a].rules {
                 if self.dead(s, body) {
                     continue;
                 }
-                for (b, _) in body {
-                    if eligible(*b) && seen.insert(*b) {
-                        candidates.push(*b);
+                // Facts this rule reached, so it credits each once.
+                let mut reached = BTreeSet::new();
+                let mut todo: Vec<A> = body.iter().rev().map(|(b, _)| *b).collect();
+                while let Some(b) = todo.pop() {
+                    self.work.tick(1)?;
+                    if skip.contains(&b) || !self.eligible(s, b) || !reached.insert(b) {
+                        continue;
                     }
-                }
-            }
-        }
-        if !turn {
-            if let Some(h) = self.hypothesis.filter(|h| eligible(*h)) {
-                if seen.insert(h) {
-                    candidates.push(h);
-                }
-            }
-        }
-        let mut pending = open.clone();
-        let mut visited: BTreeSet<A> = open.iter().copied().collect();
-        while let Some(a) = pending.pop() {
-            for (body, _) in &facts[a].rules {
-                if self.dead(s, body) {
-                    continue;
-                }
-                for (b, _) in body {
-                    if visited.insert(*b) {
-                        pending.push(*b);
-                        if eligible(*b) && seen.insert(*b) {
-                            candidates.push(*b);
+                    if self.passes(s, b) {
+                        if passed.insert(b) {
+                            through.push(b);
                         }
+                        for (inner, _) in self.facts[b].rules.iter().rev() {
+                            if !self.dead(s, inner) {
+                                todo.extend(inner.iter().rev().map(|(c, _)| *c));
+                            }
+                        }
+                        continue;
                     }
+                    let i = *at.entry(b).or_insert_with(|| {
+                        credit.push((b, 0));
+                        credit.len() - 1
+                    });
+                    credit[i].1 += 1;
                 }
             }
         }
-        self.shortlist = (if turn { 0 } else { frontier_premises }, candidates.len());
-        self.truncated |= candidates.len() > self.options.max_split_candidates;
-        candidates.truncate(self.options.max_split_candidates);
-        if turn {
-            classification(&mut candidates);
-        }
-        self.work.tick(visited.len())?;
-        Ok(candidates)
+        self.passed.extend(passed);
+        credit.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        Ok((credit.into_iter().map(|(b, _)| b).collect(), through))
     }
     /// A split whose arm settles facts by rules alone, asking the checker
     /// only whether each arm is reachable: one-sided progress suffices, and
@@ -4166,7 +4420,25 @@ impl Flow<'_> {
         // ranked first by the frontier facts it settles in each arm.
         let frontier = self.frontier_facts(s)?;
         let widened = frontier.is_empty() || s.downstream;
-        let candidates = self.candidates(s, &frontier, widened)?;
+        let lists = self.candidates(s, &frontier, widened)?;
+        let names = |list: &[A]| {
+            let mut names: Vec<String> = list
+                .iter()
+                .take(8)
+                .map(|a| self.label(&self.facts[*a].key))
+                .collect();
+            if list.len() > 8 {
+                names.push(format!("… {} more", list.len() - 8));
+            }
+            names.join(", ")
+        };
+        self.event(format!(
+            "split candidates at {}: {}; read once, passed through: {}",
+            self.path_label(s),
+            names(&lists.split),
+            names(&lists.through)
+        ));
+        let candidates = lists.split;
         let mut scored = vec![];
         let mut rest = vec![];
         // The path is at a rules fixpoint here, so setting a candidate can
@@ -4448,7 +4720,7 @@ impl Flow<'_> {
             Search::NotAnalysed => unreachable!(),
         }
         let mut steps = vec![];
-        if let Err(cause) = self.propagate(&mut state, &mut steps)? {
+        if let Err(cause) = self.propagate(&mut state, &mut steps, false)? {
             return Ok(Err(cause));
         }
         let settled = state.order[s.order.len()..].iter().copied().collect();

@@ -492,7 +492,7 @@ impl<'a, 'b> Search<'a, 'b> {
                 // Hard ceiling also bounds native recursion and recursive artifact
                 // drop/serialization. No arbitrarily deep user-supplied cap.
                 room(depth, self.options.max_split_depth.min(64), "split depth")?;
-                room(self.splits, self.options.max_splits, "splits")?;
+                room(self.splits, self.options.stable_splits(), "splits")?;
                 self.splits += 1;
                 let mut arms = Vec::new();
                 for value in [true, false] {

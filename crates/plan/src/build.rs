@@ -21,7 +21,10 @@ pub struct Options {
     /// value always wins.
     pub max_oracle_calls: Option<usize>,
     pub max_split_depth: usize,
-    pub max_splits: usize,
+    /// Two-arm splits one build may take. `None`: the planner's default,
+    /// 128 for stable plans and no cap for completion plans; an explicit
+    /// value always wins, 0 included.
+    pub max_splits: Option<usize>,
     pub max_split_candidates: usize,
     pub max_support_trials: usize,
     pub oracle: OracleLimits,
@@ -90,9 +93,18 @@ pub struct Options {
 }
 impl Options {
     pub const STABLE_ORACLE_CALLS: usize = 256;
+    pub const STABLE_SPLITS: usize = 128;
     pub const COMPLETION_ORACLE_CALLS: usize = 4096;
     pub fn stable_oracle_calls(&self) -> usize {
         self.max_oracle_calls.unwrap_or(Self::STABLE_ORACLE_CALLS)
+    }
+    pub fn stable_splits(&self) -> usize {
+        self.max_splits.unwrap_or(Self::STABLE_SPLITS)
+    }
+    /// A completion build has no split cap unless one is set: its counted
+    /// allowances and the caller's cancellation bound it (010, C6).
+    pub fn completion_splits(&self) -> Option<usize> {
+        self.max_splits
     }
     pub fn completion_oracle_calls(&self) -> usize {
         self.max_oracle_calls
@@ -105,7 +117,7 @@ impl Default for Options {
             max_nodes: 100_000,
             max_oracle_calls: None,
             max_split_depth: 64,
-            max_splits: 128,
+            max_splits: None,
             max_split_candidates: 256,
             max_support_trials: 64,
             oracle: OracleLimits::default(),

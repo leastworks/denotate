@@ -327,13 +327,26 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
                     Ok(row)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            json!({"state":"unresolved","code":"plan-value-unresolved","reason":match reason {
-                    Blocked::NoSplit => "no-split",
-                    Blocked::SplitDepth => "split-depth",
-                    Blocked::Splits => "splits",
-                },
-                "path":path_json(&path),"facts":atoms(&facts),"rules":rules,"unsettled":unsettled,
-                "diagnosis":diagnosis.map(|(question, c)| json!({"question":question,"phase":c.phase,"resource":c.resource}))})
+            let diagnosis = diagnosis.map(
+                |(question, c)| json!({"question":question,"phase":c.phase,"resource":c.resource}),
+            );
+            // A configured split limit is a search limit: the path is
+            // inconclusive, not shown to be blocked.
+            let limit = match reason {
+                Blocked::NoSplit => None,
+                Blocked::SplitDepth { bound } => Some(("split-depth", bound)),
+                Blocked::Splits { bound } => Some(("splits", bound)),
+            };
+            match limit {
+                Some((resource, bound)) => {
+                    json!({"state":"inconclusive","code":"plan-split-limit","resource":resource,"bound":bound,
+                    "path":path_json(&path),"facts":atoms(&facts),"rules":rules,"unsettled":unsettled,"diagnosis":diagnosis})
+                }
+                None => {
+                    json!({"state":"unresolved","code":"plan-value-unresolved","reason":"no-split",
+                    "path":path_json(&path),"facts":atoms(&facts),"rules":rules,"unsettled":unsettled,"diagnosis":diagnosis})
+                }
+            }
         }
     })
 }

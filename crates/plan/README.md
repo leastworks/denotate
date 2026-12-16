@@ -114,7 +114,8 @@ and checks cancellation/deadline between operations; a solver operation has its
 own cooperative timeout and can finish after the driver deadline, which is then
 reported as inconclusive. `Options` caps plan nodes (100,000) and oracle calls (256),
 with the existing per-call `OracleLimits`. Additional defaults are 64 nested splits
-(also the hard safety ceiling), 128 attempted splits, 256 candidate guard/component pairs
+(also the hard safety ceiling), 128 attempted splits (stable plans; a completion plan
+has no default split count, see below), 256 candidate guard/component pairs
 per ranking step and 64 support-removal trials per build. Both arms' construction
 counts against the shared node/work/call allowances, even if later pruned. The node
 cap counts operations; reported size additionally counts their implicit joins.
@@ -316,7 +317,8 @@ same body (`UnguardedRead`).
 A split that lets a precedence fact be computed counts
 as progress. A path blocked with every split tried, whose open facts still wait
 on each other through a precedence fact, is reported as `CannotSequence`; at a
-split limit, or when the candidate cap dropped a candidate, the block stays a
+split limit, when the candidate cap dropped a candidate, or when a fact read once
+was left out of the split candidates and feeds the cycle, the block stays a
 search limit.
 
 **Fixes and split ranking.** Before split trials, the computed candidates of the
@@ -325,7 +327,17 @@ reaching the path proposes each value, and each further run whose computation
 contradicts a proposal removes it. The survivors are fixed at once, with no
 branch and no depth, also at a split limit. Fixed constants hold on every
 reachable input, so a candidate shown to vary stays varying on the path and is
-not proposed again until a split adds an outcome. A split's rules-only trial starts
+not proposed again until a split adds an outcome. With no frontier, the fix
+candidates are ordered by the number of live rules of open facts reading them,
+and the fix is asked before the proofs over every open fact.
+
+Splitting and fixing use separate candidate lists. A fact mentioned by exactly
+one ground rule of the program, and only positively, is no split candidate: a
+split on it is one-sided by construction, since its reader needs the rest of its
+body too. That rule counts instead for the computed premises of the fact's live
+rules, through such facts transitively; split candidates are ordered by these
+counts. H stays a candidate. The fix list keeps the facts read once and reaches
+what they read. A split's rules-only trial starts
 from the candidate's readers, since the path is at a rules fixpoint, and is
 undone on one working copy. The first
 `ranking_probes` candidates (default 8) in the reader-ordered shortlist are
@@ -348,7 +360,11 @@ the candidates are scored. This split branches on the computed classification
 and can finish its false arm without a designated proof.
 
 **Budgets.** Scheduling uses counted allowances for oracle calls, solves,
-conflicts, worlds, dependencies and work. Each ordinary question receives
+conflicts, worlds, dependencies and work. A completion plan has no default
+split count; `max_splits` bounds it when set, and `max_split_depth` (64)
+always applies. A path stopped by either limit is reported as a limit stop
+(`Blocked::Splits` or `Blocked::SplitDepth`, with the bound; one summary event
+per limit), which leaves the build inconclusive. Each ordinary question receives
 `question_work` (1G by default) across all its searches. The two root
 classification probes share `classification_probe_work` (100M). Each ranking
 probe receives `ranking_probe_work` (20M), and each question in a trace

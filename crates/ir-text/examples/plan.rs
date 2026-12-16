@@ -22,7 +22,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading (a completion plan has no deadline unless --timeout-ms is passed, and then the deadline only stops the build; its counted allowances do not depend on it); 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --discovery-directed-phase (completion only, an experiment) sets the solver's saved phases before each difference round so that it tries to flip the whole chunk. Completed discoveries agree; a cutoff can leave different targets unanswered. --question-work N|none (completion only; default 1000000000) is the checker work one question may use across all its searches; --classification-probe N (solves; 0 skips) and --classification-probe-work N (default 100000000) bound the root classification probes together; --ranking-probe-work N (default 20000000) bounds each ranking probe. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --discovery-directed-phase (completion only, an experiment) sets the solver's saved phases before each difference round so that it tries to flip the whole chunk. Completed discoveries agree; a cutoff can leave different targets unanswered. --question-work N|none (completion only; default 1000000000) is the checker work one question may use across all its searches; --classification-probe N (solves; 0 skips) and --classification-probe-work N (default 100000000) bound the root classification probes together; --ranking-probe-work N (default 20000000) bounds each ranking probe. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --max-splits N bounds the two-arm splits of a build: by default 128 for a stable plan and no bound for a completion plan, whose counted allowances bound it; an explicit value applies to both, 0 included. A completion path stopped by --max-splits or --max-split-depth (default 64) is reported inconclusive (plan-split-limit), not blocked. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -175,7 +175,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--max-nodes" => result.options.max_nodes = number(&value)?,
             "--max-oracle-calls" => result.options.max_oracle_calls = Some(number(&value)?),
             "--max-split-depth" => result.options.max_split_depth = number(&value)?,
-            "--max-splits" => result.options.max_splits = number(&value)?,
+            "--max-splits" => result.options.max_splits = Some(number(&value)?),
             "--max-split-candidates" => result.options.max_split_candidates = number(&value)?,
             "--max-support-trials" => result.options.max_support_trials = number(&value)?,
             "--max-available" => result.options.oracle.max_available = number(&value)?,
@@ -1053,6 +1053,40 @@ mod completion_tests {
         assert_eq!(code, 2);
         assert_eq!(j["problems"][0]["code"], "plan-multiple-meanings", "{j}");
         assert_eq!(name(&j["problems"][0]["differing"][0]), "p", "{j}");
+    }
+    #[test]
+    fn a_split_limit_is_an_inconclusive_limit_stop_and_completion_has_no_default() {
+        let none: [&str; 0] = [];
+        let base = ["root", "--verification", "checks"].map(str::to_owned);
+        let parsed = parse(base.clone()).unwrap();
+        assert_eq!(parsed.options.max_splits, None);
+        assert_eq!(parsed.options.stable_splits(), 128);
+        let zero = parse(
+            base.into_iter()
+                .chain(["--max-splits", "0"].map(str::to_owned)),
+        )
+        .unwrap();
+        assert_eq!(zero.options.max_splits, Some(0));
+        // H = p: the g = false arm rejects, so the split branches.
+        let fork = "input x();relation g();g():-x();relation p();relation q();
+             p():-g(),!q();q():-!g(),!p();
+             verification checks{semantics:completion;hypothesis:p;decisions:[];assumptions:[];obligations:[];}";
+        let (code, j) = run_with(fork, &none);
+        assert_eq!((code, j["state"].as_str()), (0, Some("ready")), "{j}");
+        for (flag, resource) in [
+            ("--max-splits", "splits"),
+            ("--max-split-depth", "split-depth"),
+        ] {
+            let (code, j) = run_with(fork, &[flag, "0"]);
+            assert_eq!(code, 2);
+            assert_eq!(j["state"], "inconclusive", "{j}");
+            let stop = &j["problems"][0];
+            assert_eq!(stop["code"], "plan-split-limit", "{j}");
+            assert_eq!(stop["state"], "inconclusive");
+            assert_eq!(stop["resource"], resource);
+            assert_eq!(stop["bound"], 0);
+            assert_eq!(stop["path"].as_array().unwrap().len(), 0, "{j}");
+        }
     }
     #[test]
     fn a_blocked_path_names_its_facts_rules_and_reason() {

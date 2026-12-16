@@ -58,7 +58,7 @@ fn a_split_limit_allows_proofs_to_finish_across_sweeps() {
     let p = loaded(&source);
     for options in [
         Options {
-            max_splits: 0,
+            max_splits: Some(0),
             ..Default::default()
         },
         Options {

@@ -580,7 +580,7 @@ fn split_bounds_never_publish_a_partial_plan() {
         let mut o = split_options();
         match which {
             0 => o.max_split_depth = 0,
-            1 => o.max_splits = 0,
+            1 => o.max_splits = Some(0),
             2 => o.max_split_candidates = 0,
             _ => o.max_nodes = 1,
         };
