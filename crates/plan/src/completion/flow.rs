@@ -2928,6 +2928,33 @@ impl Flow<'_> {
     /// settles or reshapes what depends on it.
     fn frontier(&mut self, s: &State) -> Result<Vec<(Vec<A>, bool)>> {
         let groups = self.open_components(s)?;
+        let mut values = self.mark_frontier(s, groups)?;
+        if self.values.is_none() || values.iter().any(|(_, marked)| *marked) {
+            return Ok(values);
+        }
+        // A timing SCC can span independent value components. Use timing
+        // only to select members; retain the original groups for forcing.
+        let timing = self.open_graph(s, true)?;
+        let waits: BTreeSet<A> = self
+            .mark_frontier(s, timing)?
+            .into_iter()
+            .filter(|(_, marked)| *marked)
+            .flat_map(|(group, _)| group)
+            .collect();
+        for (group, marked) in &mut values {
+            *marked = waits.contains(&group[0]);
+        }
+        // Their live rules supply split candidates too. The waits
+        // themselves have certified values and are never proof targets.
+        values.extend(
+            waits
+                .into_iter()
+                .filter(|a| self.facts[*a].precedence)
+                .map(|a| (vec![a], true)),
+        );
+        Ok(values)
+    }
+    fn mark_frontier(&mut self, s: &State, groups: Vec<Vec<A>>) -> Result<Vec<(Vec<A>, bool)>> {
         let mut group = BTreeMap::new();
         for (g, members) in groups.iter().enumerate() {
             for a in members {
@@ -3167,13 +3194,29 @@ impl Flow<'_> {
         // cut, or for their turn before the path blocks.
         let frontier = components.iter().any(|(_, f)| *f);
         let focus = frontier && !s.downstream;
+        if !self.trial && s.ordinary_discovery.is_none() {
+            let size: usize = components
+                .iter()
+                .filter(|(_, f)| *f)
+                .map(|(g, _)| g.len())
+                .sum();
+            let timing = components
+                .iter()
+                .any(|(g, f)| *f && self.facts[g[0]].precedence);
+            self.event(format!(
+                "frontier at {}: {} value-knot facts, {} wait-knot facts",
+                self.path_label(s),
+                if timing { 0 } else { size },
+                if timing { size } else { 0 }
+            ));
+        }
         let mut groups: Vec<Vec<A>> = components
             .into_iter()
             .filter(|(_, f)| *f || !focus)
             .map(|(g, _)| g)
             .collect();
         for g in &mut groups {
-            g.retain(|a| Some(*a) != self.hypothesis);
+            g.retain(|a| Some(*a) != self.hypothesis && !self.facts[*a].precedence);
         }
         groups.retain(|g| !g.is_empty() && !s.failed.contains_key(g));
         if groups.is_empty() {
@@ -3451,7 +3494,7 @@ impl Flow<'_> {
         let frontier = self.frontier_facts(s)?;
         let open: Vec<A> = frontier
             .into_iter()
-            .filter(|a| *a != h && self.facts[*a].designated)
+            .filter(|a| *a != h && self.facts[*a].designated && !self.facts[*a].precedence)
             .collect();
         if open.is_empty() || s.failed.contains_key(&[vec![h], open.clone()].concat()) {
             return Ok(Ok(false));
@@ -3983,7 +4026,7 @@ impl Flow<'_> {
         let designated: Vec<A> = frontier
             .iter()
             .copied()
-            .filter(|a| *a != h && self.facts[*a].designated)
+            .filter(|a| *a != h && self.facts[*a].designated && !self.facts[*a].precedence)
             .collect();
         if designated.is_empty() {
             return Ok(Ok(None));
@@ -4015,7 +4058,7 @@ impl Flow<'_> {
                 let targets: Vec<GroundAtom> = self
                     .frontier_facts(&t)?
                     .into_iter()
-                    .filter(|a| *a != h && self.facts[*a].designated)
+                    .filter(|a| *a != h && self.facts[*a].designated && !self.facts[*a].precedence)
                     .map(|a| self.facts[a].ground.clone())
                     .collect();
                 if targets.is_empty() {
@@ -4595,7 +4638,7 @@ impl Flow<'_> {
                 let read: BTreeSet<A> = body
                     .iter()
                     .map(|(b, _)| *b)
-                    .filter(|b| frontier.contains(b))
+                    .filter(|b| frontier.contains(b) && !self.facts[*b].precedence)
                     .collect();
                 for b in read {
                     *weight.entry(b).or_default() += 1;

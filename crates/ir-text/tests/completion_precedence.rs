@@ -1599,20 +1599,14 @@ fn a_wait_cycle_live_after_folding_still_cannot_be_sequenced() {
     }
 }
 
-/// A wait cycle with no value cycle, so no frontier: parse waits on y, y on
-/// build, build on x, x on parse. `extra` adds rules and facts.
-fn unframed_wait(extra: &str) -> denotate_ir_text::LoadedProgram {
+/// A live escape can hold a head open without a value or timing cycle.
+fn without_knot(extra: &str) -> denotate_ir_text::LoadedProgram {
     loaded(&format!(
-        "sort V; const v1: V; input z();
-         input ra(v: V) at_most_one(group_by: ()) result;
-         input rb(v: V) at_most_one(group_by: ()) result;
+        "input z(); input go(); relation h(); h() :- go();
+         relation build(); relation x(); relation y();
+         x() :- build(); y() :- build();
          {extra}
-         relation parse() event; parse() :- ready_p();
-         relation x(); x() :- parse(), ra(v1);
-         relation y(); y() :- build(), rb(v1);
-         relation ready_p() precedence; ready_p() :- y(); ready_p() :- !y();
-         relation ready_b() precedence; ready_b() :- x(); ready_b() :- !x();
-         verification v {{ semantics: completion; assumptions: []; obligations: []; }}"
+         verification v {{ semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }}"
     ))
 }
 
@@ -1623,7 +1617,7 @@ fn with_no_frontier_the_most_read_fix_comes_first_and_before_the_proofs() {
     // input and read by three open rules. Ranked by readers, k is in the
     // first fixing round, before any discovery, and its fix kills build.
     let names: Vec<String> = (1..=300).map(|n| format!("n{n}")).collect();
-    let p = unframed_wait(&format!(
+    let p = without_knot(&format!(
         "sort N; const {}: N; sort M; const m1: M;
          input kind(m: M) exactly_one(group_by: ());
          relation slot(n: N); {}
@@ -1631,7 +1625,7 @@ fn with_no_frontier_the_most_read_fix_comes_first_and_before_the_proofs() {
          x() :- fill(X), fill(X), z();
          relation k(); k() :- kind(m1);
          x() :- k(), z();
-         relation build() event; build() :- !k(), ready_b();
+         build() :- build(), !h(), !k();
          y() :- !k(), z();",
         names.join(", "),
         names
@@ -1659,16 +1653,15 @@ fn with_no_frontier_the_most_read_fix_comes_first_and_before_the_proofs() {
     );
     assert_eq!(plan.splits(), 0);
     validate_all(&p, &plan);
-    assert_eq!(early_reads(&p, &plan, "parse", &key(&p, "ra", &["v1"])), 0);
 }
 
 #[test]
 fn an_unproductive_early_fix_leaves_the_proofs_their_turn() {
     // f1 and f2 vary, so the early fixing question finds nothing; build's
     // equation is false on every run, and the proof settles it.
-    let p = unframed_wait(
+    let p = without_knot(
         "relation f1(); f1() :- z(); relation f2(); f2() :- !z();
-         relation build() event; build() :- f1(), f2(), ready_b();",
+         build() :- build(), !h(), f1(), f2();",
     );
     let (build, events) = build_with_events(&p, &Options::default());
     let Build::Ready(plan) = build else {
@@ -1891,5 +1884,57 @@ fn an_explicit_split_count_stops_paths_as_a_limit_with_one_summary() {
     assert!(
         summaries[0].starts_with("split depth limit 3 reached: 8 paths"),
         "{summaries:?}"
+    );
+}
+
+#[test]
+fn a_designated_fact_can_break_a_frontier_cycle_closed_by_a_wait() {
+    let source = "input r() result; relation ready() precedence; ready() :- readable(); ready() :- !readable();
+         relation applies() event; applies() :- ready();
+         relation term(); term() :- applies(), r();
+         relation h(); h() :- term();
+         relation expected(); expected() :- term(); expected() :- expected(), !h();
+         relation readable(); readable() :- expected();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }";
+    let p = loaded(source);
+    for validate_lowering in [false, true] {
+        for designate in [false, true] {
+            let (result, events) = build_with_events(
+                &p,
+                &Options {
+                    validate_lowering,
+                    hypothesis_settles: designate
+                        .then(|| BTreeSet::from([key(&p, "expected", &[]).relation])),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e == "frontier at []: 0 value-knot facts, 6 wait-knot facts"),
+                "{events:#?}"
+            );
+            if designate {
+                let Build::Ready(plan) = result else {
+                    panic!("{result:#?}\n{events:#?}")
+                };
+                assert_eq!(validate_all(&p, &plan), 2);
+                assert_eq!(early_reads(&p, &plan, "applies", &key(&p, "r", &[])), 0);
+            } else {
+                assert!(
+                    matches!(result, Build::Problems(ref issues) if issues.iter().any(|p| matches!(p, Problem::CannotSequence {..}))),
+                    "{result:#?}"
+                );
+            }
+        }
+    }
+    let with_value_knot = loaded(&format!("{source} relation q(); q() :- q();"));
+    let (_, events) = build_with_events(&with_value_knot, &Options::default());
+    assert_eq!(
+        events
+            .iter()
+            .find(|e| e.starts_with("frontier at []"))
+            .map(String::as_str),
+        Some("frontier at []: 1 value-knot facts, 0 wait-knot facts")
     );
 }

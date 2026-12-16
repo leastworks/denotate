@@ -260,7 +260,10 @@ step of the exported tree, arm steps and branch ends included.
 
 **The frontier.** Proof, choice and split work goes to the frontier: the open
 cycles (several facts, or a live self-loop) that depend on no other open cycle.
-Independent cycles are on it together. Split candidates are the computed premises
+Independent cycles are on it together. Value cycles have priority. When those
+are exhausted, cycles through live precedence waits supply the frontier.
+Ordinary proofs use each member's original value component. Waits contribute
+their readers to ranking and can be settled only by computation. Split candidates are the computed premises
 of the frontier's live rules, ordered by the number of those rules that read them,
 before the candidate cap applies. Other open facts wait for their rules once the
 frontier is cut. Before a path blocks they get one turn: first the splits only
@@ -332,10 +335,9 @@ candidates are ordered by the number of live rules of open facts reading them,
 and the fix is asked before the proofs over every open fact.
 
 Splitting and fixing use separate candidate lists. A fact mentioned by exactly
-one ground rule of the program, and only positively, is no split candidate: a
-split on it is one-sided by construction, since its reader needs the rest of its
-body too. That rule counts instead for the computed premises of the fact's live
-rules, through such facts transitively; split candidates are ordered by these
+one ground rule of the program, and only positively, passes that reader's
+weight upstream when a live rule has an eligible computed premise. If there
+is no replacement, the fact itself stays eligible. Weight passes transitively; split candidates are ordered by these
 counts. H stays a candidate. The fix list keeps the facts read once and reaches
 what they read. A split's rules-only trial starts
 from the candidate's readers, since the path is at a rules fixpoint, and is
