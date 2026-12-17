@@ -636,10 +636,13 @@ fn a_wait_private_to_one_join_arm_must_be_computed_in_the_continuation() {
             .position(|s| matches!(s, Step::Compute { fact, .. } if fact == target))
     };
     for validate_lowering in [false, true] {
+        // With joins of stuck cycles only, the wait is needed on the true
+        // arm alone and computed again after the join.
         let plan = ready(
             &p,
             &Options {
                 validate_lowering,
+                join_every_split: false,
                 ..Default::default()
             },
         );
@@ -663,6 +666,38 @@ fn a_wait_private_to_one_join_arm_must_be_computed_in_the_continuation() {
         assert!(!supplies.contains(&wait));
         let after = &steps[join + 1..];
         assert!(computes(after, &wait).unwrap() < computes(after, &call).unwrap());
+        assert_eq!(validate_all(&p, &plan), 16);
+        // Joined at every split (C7), both arms establish the wait and the
+        // call, so the join supplies them; each arm calls after its wait.
+        let plan = ready(
+            &p,
+            &Options {
+                validate_lowering,
+                ..Default::default()
+            },
+        );
+        let steps = &plan.root().steps;
+        let (when_true, when_false, supplies) = steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Join {
+                    on,
+                    when_true: Some(t),
+                    when_false: Some(f),
+                    supplies,
+                    ..
+                } if *on == key(&p, "g", &[]) => Some((t, f, supplies)),
+                _ => None,
+            })
+            .expect("a join on g");
+        for arm in [when_true, when_false] {
+            assert!(
+                computes(arm, &wait).unwrap() < computes(arm, &call).unwrap(),
+                "{}",
+                outline(plan.root())
+            );
+        }
+        assert!(supplies.contains(&wait) && supplies.contains(&call));
         assert_eq!(validate_all(&p, &plan), 16);
     }
 }
@@ -736,6 +771,22 @@ fn replay_rejects_a_true_proof_of_an_event() {
                         definition: definition.clone(),
                         sources: sources.clone(),
                     };
+                }
+            }
+            // A join's arms hold their own steps.
+            if let Step::Join {
+                when_true,
+                when_false,
+                ..
+            } = step
+            {
+                for arm in [when_true, when_false].into_iter().flatten() {
+                    let mut block = Block {
+                        steps: std::mem::take(arm),
+                        end: End::Complete,
+                    };
+                    forge(&mut block, target);
+                    *arm = block.steps;
                 }
             }
         }
@@ -1384,9 +1435,20 @@ fn a_split_after_a_join_folds_the_joined_values_through_their_selector() {
          relation z(); z() :- witness(), !u(), w();
          verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
     );
-    // k, read twice by the second knot, is its only candidate.
+    // k, read twice by the second knot, is its only candidate. Joined at
+    // every split (C7) the plan replays too; the assertions below follow
+    // the join of the stuck cycle alone, as the mechanism they check.
+    let joined = ready(
+        &p,
+        &Options {
+            max_split_candidates: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(validate_all(&p, &joined), 8);
     let options = Options {
         max_split_candidates: 1,
+        join_every_split: false,
         ..Default::default()
     };
     let (build, events) = build_with_events(&p, &options);
@@ -1455,7 +1517,15 @@ fn a_value_every_arm_refines_alike_stays_constant_after_the_join() {
          relation post(); post() :- p(), x(); post() :- q(), !x();
          verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
     );
-    let (build, events) = build_with_events(&p, &Options::default());
+    // Joined at every split (C7) the plan replays too; t is then supplied
+    // by the join. The assertions below follow the join of the stuck cycle
+    // alone, whose continuation computes t.
+    assert_eq!(validate_all(&p, &ready(&p, &Options::default())), 8);
+    let branching = Options {
+        join_every_split: false,
+        ..Default::default()
+    };
+    let (build, events) = build_with_events(&p, &branching);
     let Build::Ready(plan) = build else {
         panic!("{events:#?}")
     };
@@ -1826,8 +1896,13 @@ fn eight_wait_cycles() -> denotate_ir_text::LoadedProgram {
 
 #[test]
 fn a_completion_plan_has_no_default_split_count() {
+    // Without joins of every split, each arm splits on the next cycle.
     let p = eight_wait_cycles();
-    let (build, events) = build_with_events(&p, &Options::default());
+    let branching = Options {
+        join_every_split: false,
+        ..Default::default()
+    };
+    let (build, events) = build_with_events(&p, &branching);
     let Build::Ready(plan) = build else {
         panic!("{build:#?}\n{events:#?}")
     };
@@ -1836,9 +1911,21 @@ fn a_completion_plan_has_no_default_split_count() {
     // A count equal to the bound on a finished build is success.
     let exact = Options {
         max_splits: Some(255),
-        ..Default::default()
+        ..branching
     };
     assert!(matches!(build_with_events(&p, &exact).0, Build::Ready(_)));
+    // Joined (C7), each cycle is planned once, one after the other.
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert_eq!(plan.splits(), 8);
+    assert_eq!(
+        events.iter().filter(|e| e.contains(": joined;")).count(),
+        8,
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 512);
 }
 
 #[test]
@@ -1847,6 +1934,7 @@ fn an_explicit_split_count_stops_paths_as_a_limit_with_one_summary() {
     for (bound, stopped) in [(254, 1), (1, 2)] {
         let options = Options {
             max_splits: Some(bound),
+            join_every_split: false,
             ..Default::default()
         };
         let (build, events) = build_with_events(&p, &options);
@@ -1878,6 +1966,7 @@ fn an_explicit_split_count_stops_paths_as_a_limit_with_one_summary() {
     // stopped arm are still planned: all eight paths at that depth stop.
     let options = Options {
         max_split_depth: 3,
+        join_every_split: false,
         ..Default::default()
     };
     let (build, events) = build_with_events(&p, &options);
@@ -2006,4 +2095,509 @@ fn exclusive_input_values_cut_the_writer_wait_cycle_on_either_arm() {
             }
         }
     }
+}
+
+/// A wait cycle cut only by a split on `t`: p waits for y, y for b, b for
+/// x, x for p; x reads `read` once p has fired.
+fn request_cycle(t: &str, read: &str) -> String {
+    format!(
+        " relation p_{t}() event; p_{t}() :- {t}(), rp_{t}();
+         relation b_{t}() event; b_{t}() :- !{t}(), rb_{t}();
+         relation x_{t}(); x_{t}() :- p_{t}(), {read}();
+         relation y_{t}(); y_{t}() :- b_{t}(), z();
+         relation rp_{t}() precedence; rp_{t}() :- y_{t}(); rp_{t}() :- !y_{t}();
+         relation rb_{t}() precedence; rb_{t}() :- x_{t}(); rb_{t}() :- !x_{t}();"
+    )
+}
+
+/// A merchant example as wait cycles (C7): the merchant terms ss
+/// (5541) and afd (5542), three transaction codes and three POS values,
+/// each test cutting its own request cycle, and fuel consuming the
+/// merchant tasks' results.
+fn merchant_toy() -> denotate_ir_text::LoadedProgram {
+    let mut text = String::from(
+        "sort M; const m5541, m5542, mother: M; input mcc(m: M) exactly_one(group_by: ());
+         sort P; const p10, p11, p20: P; input pcode(c: P) exactly_one(group_by: ());
+         sort Q; const q13, q51, qother: Q; input pos(q: Q) exactly_one(group_by: ());
+         input z(); input r_ss() result; input r_afd() result;
+         relation ss(); ss() :- mcc(m5541); relation afd(); afd() :- mcc(m5542);
+         relation c10(); c10() :- pcode(p10); relation c11(); c11() :- pcode(p11);
+         relation c20(); c20() :- pcode(p20);
+         relation d13(); d13() :- pos(q13); relation d51(); d51() :- pos(q51);
+         relation dother(); dother() :- pos(qother);
+         relation fuel(); fuel() :- x_ss(); fuel() :- x_afd();",
+    );
+    for t in ["ss", "afd"] {
+        text.push_str(&request_cycle(t, &format!("r_{t}")));
+    }
+    for t in ["c10", "c11", "c20", "d13", "d51", "dother"] {
+        text.push_str(&request_cycle(t, "z"));
+    }
+    text.push_str(" verification v { semantics: completion; assumptions: []; obligations: []; }");
+    loaded(&text)
+}
+
+/// Complete or rejected ends of a plan tree.
+fn leaves(b: &denotate_plan::completion::Block) -> usize {
+    match &b.end {
+        End::Branch {
+            when_true,
+            when_false,
+            ..
+        } => [when_true, when_false]
+            .into_iter()
+            .flatten()
+            .map(|b| leaves(b))
+            .sum(),
+        _ => 1,
+    }
+}
+
+/// The selectors of a plan's joins, at any depth, with repetitions.
+fn joins_on(b: &denotate_plan::completion::Block) -> Vec<AtomKey> {
+    let mut out = vec![];
+    for step in steps_of(b) {
+        if let Step::Join { on, .. } = step {
+            out.push(on.clone());
+        }
+    }
+    out
+}
+
+#[test]
+fn local_case_splits_are_joined_and_the_rest_is_planned_once() {
+    // Branching, the code × POS part is planned under each of the three
+    // merchant cases: 3 × 3 × 3 = 27 leaves. Joined at every split, each
+    // selector is one case step and the plan has one leaf. ss = true
+    // excludes 5542, so afd's cycle is settled on that arm only: owed by
+    // ss, and settled by the join on afd.
+    let p = merchant_toy();
+    let branching = ready(
+        &p,
+        &Options {
+            join_every_split: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        leaves(branching.root()),
+        27,
+        "{}",
+        outline(branching.root())
+    );
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(joined) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert_eq!(leaves(joined.root()), 1, "{}", outline(joined.root()));
+    let on = joins_on(joined.root());
+    for t in ["ss", "afd", "c10", "c11", "d13", "d51"] {
+        assert_eq!(
+            on.iter().filter(|k| **k == key(&p, t, &[])).count(),
+            1,
+            "{t}: {}",
+            outline(joined.root())
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("join on ss at [] (#1): joined;") && !e.contains("owed 0)")),
+        "{events:#?}"
+    );
+    // Every permitted input computes the same values both ways, in both
+    // execution orders, and reads a merchant result only after its task
+    // fired.
+    let e = prepared(&p);
+    let program = Program::new(&p, &e);
+    for w in permitted(&e) {
+        let (_, a) = validate(&e, &program, &branching, &w).unwrap();
+        let (_, b) = validate(&e, &program, &joined, &w).unwrap();
+        assert_eq!(a.values, b.values, "{w:?}");
+    }
+    for t in ["ss", "afd"] {
+        let result = key(&p, &format!("r_{t}"), &[]);
+        assert_eq!(
+            early_reads(&p, &joined, &format!("p_{t}"), &result),
+            0,
+            "{t}"
+        );
+    }
+}
+
+/// Join outcomes (C7). The knot a/bb is cut by g; m2/n2 by s2 and stays
+/// open on both arms of g, holding back what reads it there.
+fn join_outcomes() -> denotate_ir_text::LoadedProgram {
+    loaded(
+        "input x(); input y(); input w(); input u();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();
+         relation same(); same() :- a(); same() :- bb();
+         relation diff(); diff() :- a();
+         relation mixed(); mixed() :- a(), w(); mixed() :- bb();
+         relation kd(); kd() :- g(); kd() :- !g(), m2(); kd() :- !g(), !m2();
+         relation kv(); kv() :- g(); kv() :- !g(), m2();
+         relation both(); both() :- m2(), u();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    )
+}
+
+#[test]
+fn a_join_supplies_both_arm_facts_proves_parent_constants_and_owes_the_rest() {
+    // same: true on both arms; diff: true / false; mixed: w / true; kd:
+    // true on g's true arm only, and true on every run, so proved on the
+    // parent; kv: true on the true arm only, and m2 on the other, so owed;
+    // both: open on both arms until s2.
+    let p = join_outcomes();
+    for (validate_lowering, full_trace) in [(false, false), (true, false), (false, true)] {
+        let (build, events) = build_with_events(
+            &p,
+            &Options {
+                validate_lowering,
+                full_trace,
+                ..Default::default()
+            },
+        );
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        let join = events
+            .iter()
+            .find(|e| e.starts_with("join on g at [] (#1): joined;"))
+            .unwrap_or_else(|| panic!("{events:#?}"));
+        assert!(
+            join.contains("on one 2 (eligible 2 in 2 scopes, proved 1, owed 1)"),
+            "{join}"
+        );
+        let supplies = plan
+            .root()
+            .steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Join { on, supplies, .. } if *on == key(&p, "g", &[]) => Some(supplies),
+                _ => None,
+            })
+            .unwrap();
+        for f in ["a", "bb", "same", "diff", "mixed"] {
+            assert!(supplies.contains(&key(&p, f, &[])), "{f}: {supplies:?}");
+        }
+        for f in ["kd", "kv", "both"] {
+            assert!(!supplies.contains(&key(&p, f, &[])), "{f}: {supplies:?}");
+        }
+        // kd is proved after the join, on the parent's prerequisites only.
+        assert!(
+            plan.root().steps.iter().any(|s| matches!(s,
+            Step::Settle { fact, value: true, prerequisites, .. }
+                if *fact == key(&p, "kd", &[]) && !prerequisites.contains(&key(&p, "g", &[])))),
+            "{}",
+            outline(plan.root())
+        );
+        // kv's true value on one arm installs nothing: it is computed once
+        // m2 is known.
+        assert!(proved(&plan, &key(&p, "kv", &[])).is_empty());
+        assert_eq!(validate_all(&p, &plan), 16);
+    }
+}
+
+#[test]
+fn an_owing_selector_is_branched_on_once_the_independent_work_is_done() {
+    // o is true on g's true arm. On the false arm it reads m2, open until
+    // s2 is split, and is false only once that frontier is gone: o is owed
+    // by g. The join on s2 comes first; then g is branched on once.
+    let p = loaded(
+        "input x(); input y(); input w();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();
+         relation o(); o() :- g(); o() :- !g(), o(), w(), !w(), m2();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    for sweep_questions in [Some(16), Some(1), None] {
+        let options = Options {
+            sweep_questions,
+            ..Default::default()
+        };
+        let (build, events) = build_with_events(&p, &options);
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        let at = |prefix: &str| {
+            events
+                .iter()
+                .position(|e| e.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix}: {events:#?}"))
+        };
+        let owed = at("join on g at [] (#1): joined;");
+        assert!(events[owed].contains("owed 1)"), "{}", events[owed]);
+        let again: Vec<&String> = events
+            .iter()
+            .filter(|e| e.starts_with("split on g again at []"))
+            .collect();
+        assert_eq!(
+            again,
+            ["split on g again at []: 1 facts owed"],
+            "{events:#?}"
+        );
+        assert!(
+            at("join on s2 at []") < at("split on g again"),
+            "{events:#?}"
+        );
+        // At s2's join o is settled on one arm again: a second owner, with
+        // no new proof offered for a fact already owed.
+        let second = &events[at("join on s2 at [] (#1): joined;")];
+        assert!(
+            second.contains("on one 1 (eligible 0 in 0 scopes, proved 0, owed 1)"),
+            "{second}"
+        );
+        let End::Branch { on, .. } = &plan.root().end else {
+            panic!("{}", outline(plan.root()))
+        };
+        assert_eq!(*on, key(&p, "g", &[]));
+        assert_eq!(plan.splits(), 3, "{}\n{events:#?}", outline(plan.root()));
+        assert_eq!(validate_all(&p, &plan), 8);
+    }
+    // With two splits allowed, the owed branch is a limit stop, not a block.
+    let (build, events) = build_with_events(
+        &p,
+        &Options {
+            max_splits: Some(2),
+            ..Default::default()
+        },
+    );
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert!(
+        matches!(
+            problems.as_slice(),
+            [Problem::Blocked {
+                reason: denotate_plan::completion::Blocked::Splits { bound: 2 },
+                ..
+            }]
+        ),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_supply_behind_a_private_proof_branches_instead_of_joining() {
+    // On g's true arm p is proved true (p = p or not p) and j is computed
+    // from it; on the false arm j is true and p waits for m2. j is settled
+    // on both arms, but its true-arm value rests on a proof private to that
+    // arm, which only p's later value would be checked against: branch.
+    let p = loaded(
+        "input x(); input y(); input u(); input w();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();
+         relation p(); p() :- g(), p(); p() :- g(), !p(); p() :- !g(), p(), m2(), w(), !w();
+         relation j(); j() :- p(), u(); j() :- !g();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert!(
+        events.iter().any(|e| e
+            .starts_with("join on g at [] (#1): branched, a private proof of p behind a supply")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+}
+
+#[test]
+fn a_rejecting_arm_still_branches() {
+    // acc = !g and w: g's true arm rejects while m2 and n2 are still
+    // open, so the split is not joined.
+    let p = loaded(
+        "input x(); input w(); input y();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();
+         relation acc(); acc() :- !g(), w();
+         verification v { semantics: completion; hypothesis: acc; assumptions: []; obligations: []; }",
+    );
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("join on g at [] (#1): branched, an arm rejects")),
+        "{events:#?}"
+    );
+    assert!(matches!(plan.root().end, End::Branch { .. }));
+    assert_eq!(validate_all(&p, &plan), 8);
+}
+
+#[test]
+fn a_join_reports_parent_proof_work_when_the_invocation_stops() {
+    // Find the boundary between a completed discovery and its component
+    // confirmation. Other planner questions may change the absolute call count.
+    let p = join_outcomes();
+    for quota in 1..=64 {
+        let (build, events) = build_with_events(
+            &p,
+            &Options {
+                max_oracle_calls: Some(quota),
+                ..Default::default()
+            },
+        );
+        let Some(split) = events
+            .iter()
+            .position(|e| e.starts_with("split on g at []:"))
+        else {
+            continue;
+        };
+        let after = &events[split + 1..];
+        if after
+            .iter()
+            .any(|e| e.starts_with("stopped: plan_forced by oracle calls at []"))
+            && !after.iter().any(|e| e.starts_with("split candidates"))
+        {
+            assert!(
+                after
+                    .iter()
+                    .any(|e| e.starts_with("join on g at []") && e.contains("discovery 1")),
+                "the join lost its completed discovery at the call limit: {after:#?}"
+            );
+            return;
+        }
+        if matches!(build, Build::Ready(_)) {
+            break;
+        }
+    }
+    panic!("no cutoff between discovery and confirmation at the join");
+}
+
+#[test]
+fn a_shared_chain_of_join_supplies_fits_the_trace_question() {
+    // Two arms compute the same chain. All 65 heads are supplied. Checking
+    // each equation should not require encoding every preceding formula again.
+    let mut source = String::from(
+        "input x(); input z(); relation g(); g() :- x();
+         relation a(); relation b(); a() :- g(), !b(); b() :- !g(), !a();
+         relation v0(); v0() :- a(), z(); v0() :- b(), z();",
+    );
+    for i in 1..65 {
+        source.push_str(&format!("relation v{i}(); v{i}() :- v{}(), z(); ", i - 1));
+    }
+    source.push_str("verification v { semantics: completion; assumptions: []; obligations: []; }");
+    let p = loaded(&source);
+    for join_every_split in [false, true] {
+        let (build, _) = build_with_events(
+            &p,
+            &Options {
+                full_trace: true,
+                join_every_split,
+                question_work: Some(50_000),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(build, Build::Ready(_)),
+            "join_every_split={join_every_split}: {build:?}"
+        );
+    }
+}
+
+#[test]
+fn owed_facts_are_no_discovery_targets_on_a_later_branch() {
+    // o is owed after the joins on s2 and g. The split on acc branches (one
+    // arm rejects), so [acc = true] is a new context in which o is still
+    // owed and the only open fact on the frontier: no discovery is asked
+    // there until s2 is branched on again.
+    let p = loaded(
+        "input x(); input y(); input w(); input v();
+         relation g(); g() :- x(); relation s2(); s2() :- y(); relation r(); r() :- v();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();
+         relation q(); relation qn(); q() :- r(), !qn(), m2(); qn() :- !r(), !q();
+         relation o(); o() :- g(); o() :- !g(), o(), w(), !w(), m2();
+         relation acc(); acc() :- !q();
+         verification v { semantics: completion; hypothesis: acc; assumptions: []; obligations: []; }",
+    );
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("split on s2 again at [acc = true]")),
+        "{events:#?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.starts_with("discovery at [acc = true] ")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+}
+
+#[test]
+fn a_join_preserves_opposite_computation_orders_on_its_arms() {
+    // When g holds, p reads i and q reads p. On the other arm q reads j
+    // and p reads q. Neither ordering works as a shared list of plain reads.
+    let p = loaded(
+        "input x(); input i(); input j(); relation g(); g() :- x();
+         relation p(); p() :- g(), i(); p() :- !g(), q(), i();
+         relation q(); q() :- !g(), j(); q() :- g(), p(), j();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    for full_trace in [false, true] {
+        let plan = ready(
+            &p,
+            &Options {
+                full_trace,
+                ..Options::default()
+            },
+        );
+        let supplies = plan
+            .root()
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Join { on, supplies, .. } if *on == key(&p, "g", &[]) => Some(supplies),
+                _ => None,
+            })
+            .expect("g joins the two arm computations");
+        assert!(supplies.contains(&key(&p, "p", &[])) && supplies.contains(&key(&p, "q", &[])));
+        assert_eq!(validate_all(&p, &plan), 8);
+    }
+}
+
+#[test]
+fn agreement_in_the_union_does_not_prove_a_one_arm_fact() {
+    // kv is false when both selectors are false. That input has no model
+    // for bad, so every model of the union gives kv=true. Its own cone varies.
+    let p = loaded(
+        "input x(); input y();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();
+         relation kv(); kv() :- g(); kv() :- !g(), m2();
+         relation bad(); bad() :- g(); bad() :- !g(), m2();
+         bad() :- !g(), !m2(), !bad();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let (_, events) = build_with_events(
+        &p,
+        &Options {
+            max_split_candidates: 1,
+            ..Default::default()
+        },
+    );
+    let join = events
+        .iter()
+        .find(|e| e.starts_with("join on g at []"))
+        .expect("join on g");
+    assert!(
+        join.contains("on one 2 (eligible 2 in 2 scopes, proved 1, owed 1)"),
+        "{events:#?}"
+    );
 }

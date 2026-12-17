@@ -60,7 +60,20 @@ const CYCLE: &str = "
 #[test]
 fn a_cycle_is_closed_by_a_split_and_a_join() {
     let p = loaded(CYCLE);
-    let plan = ready(&p, &Options::default());
+    // Joined at every split (C7), r is settled on both arms and supplied by
+    // the join too.
+    let joined = ready(&p, &Options::default());
+    assert!(steps_of(joined.root()).iter().any(|s| matches!(s,
+        Step::Join { supplies, .. } if supplies.contains(&key(&p, "r", &[])))));
+    assert_eq!(validate_all(&p, &joined), 4);
+    // Joining the stuck cycle only, r is planned once after the join.
+    let plan = ready(
+        &p,
+        &Options {
+            join_every_split: false,
+            ..Options::default()
+        },
+    );
     let root = plan.root();
     assert_eq!(root.end, End::Complete, "{root:#?}");
     let join = root

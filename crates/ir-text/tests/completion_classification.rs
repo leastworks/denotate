@@ -723,15 +723,31 @@ fn a_join_owes_existence_for_its_arms_before_a_later_choice() {
          relation h(); h() :- g(), d(), !bad();
          {V}"
     ));
-    let options = Options {
+    // Joined at every split (C7) the join owes existence on both arm
+    // regions before any trace can cover them: the same verdict, with both
+    // regions asked. Joining stuck cycles only, the trace covers one.
+    let (x, z) = (ground(&p, "x", &[]), ground(&p, "z", &[]));
+    let joined = Options {
         hypothesis_settles: Some([key(&p, "d", &[]).relation].into()),
         ..deferred()
+    };
+    let (build, events) = built(&p, &joined, Default::default());
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}")
+    };
+    assert!(
+        matches!(problems.as_slice(), [Problem::NoMeaning { observation, .. }]
+            if observation.present.contains(&z) && observation.absent.contains(&x)),
+        "{problems:#?}\n{events:?}"
+    );
+    let options = Options {
+        join_every_split: false,
+        ..joined
     };
     let (build, events) = built(&p, &options, Default::default());
     let Build::Problems(problems) = build else {
         panic!("{build:#?}")
     };
-    let (x, z) = (ground(&p, "x", &[]), ground(&p, "z", &[]));
     assert!(
         matches!(problems.as_slice(), [Problem::NoMeaning { observation, .. }]
             if observation.present.contains(&z) && observation.absent.contains(&x)),

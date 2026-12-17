@@ -284,6 +284,22 @@ before each difference round to the values that differ from the reference, so
 the solver tries to flip several targets in one model. It is off by default.
 Completed discoveries agree. A cutoff can leave different targets unanswered.
 
+**A join at every split.** When both arms of a taken split are feasible and
+neither rejects, they are joined. A fact settled on both arms is supplied by the
+join: each arm keeps its own steps, and the continuation reads `if x then a else
+b`. A fact settled on one arm only is offered once for an ordinary proof on the
+parent path, before the split, in its own component's scope; if it is not
+proved, it is owed by the selector `x`. Owed facts are not proof targets and `x`
+is not a split candidate while it owes them; the rest is planned once from the
+joined state. When no other work makes progress, `x` is branched on again as an
+ordinary split; it never joins again on that continuation. An owed fact is
+released as soon as one of its owners has a real outcome. A supply whose value
+rests on a proof or choice private to one arm is not joined: the split branches,
+and the reason is reported. Each attempted join reports the facts settled on
+both arms and on one, the proof targets, scopes, proofs and owed facts, and the
+questions it asked with their time. `join_every_split = false` joins only when
+both arms settle facts of a stuck cycle, as before, for comparisons.
+
 **Constants reach computed facts.** A split outcome or a fix can make a fact
 that was already computed constant on its path. Its computed readers are then
 rechecked through their saved computations, to a fixed point. A reader whose

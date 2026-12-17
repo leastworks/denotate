@@ -85,6 +85,12 @@ pub struct Options {
     /// input set shared by several trial arms is computed once and
     /// replayed. Trial scores are the same either way.
     pub trial_cache: bool,
+    /// Completion plans (C7): join the two feasible, nonrejecting arms of
+    /// every split, owing the facts one arm settled to the selector, which
+    /// is branched on again once the independent work is done. `false`
+    /// joins only when both arms settle facts of a stuck cycle, as before,
+    /// for comparisons.
+    pub join_every_split: bool,
     /// Completion plans: checker work one question may use across all its
     /// searches. Counted, so where a question stops does not depend on the
     /// machine; `None` leaves each search to `meaning`'s work limit alone.
@@ -145,6 +151,7 @@ impl Default for Options {
             ranking_probes: 8,
             ranking_peel: true,
             trial_cache: true,
+            join_every_split: true,
             question_work: Some(1_000_000_000),
             classification_probe_work: 100_000_000,
             ranking_probe_work: 20_000_000,

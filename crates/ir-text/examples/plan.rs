@@ -11,7 +11,7 @@ use denotate_plan::{Build, Options, Planner, Problem};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
 
-const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none] [--discovery-width N] [--discovery-patience N|none] [--discovery-directed-phase] [--ranking-probes N] [--no-ranking-peel] [--no-trial-cache] [--validate-lowering]\n\
+const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none] [--discovery-width N] [--discovery-patience N|none] [--discovery-directed-phase] [--ranking-probes N] [--no-ranking-peel] [--no-trial-cache] [--no-join-every-split] [--validate-lowering]\n\
   --engine sat (optional; planning always uses SAT)\n\
   --max-atoms N --max-rules N --max-dependencies N --max-work N --timeout-ms N\n\
   --sat-max-solves N --sat-max-refinements N --sat-max-polls N\n\
@@ -22,7 +22,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading (a completion plan has no deadline unless --timeout-ms is passed, and then the deadline only stops the build; its counted allowances do not depend on it); 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --discovery-directed-phase (completion only, an experiment) sets the solver's saved phases before each difference round so that it tries to flip the whole chunk. Completed discoveries agree; a cutoff can leave different targets unanswered. --question-work N|none (completion only; default 1000000000) is the checker work one question may use across all its searches; --classification-probe N (solves; 0 skips) and --classification-probe-work N (default 100000000) bound the root classification probes together; --ranking-probe-work N (default 20000000) bounds each ranking probe. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --no-ranking-peel (completion only) keeps the probes when a rules-only trial settles at least 90% of the open facts on one arm; by default such a split is taken without them. --no-trial-cache (completion only, for measurement) recomputes every rules-only trial instead of reusing the effect of an input set shared by several trials; the scores are the same. --max-splits N bounds the two-arm splits of a build: by default 128 for a stable plan and no bound for a completion plan, whose counted allowances bound it; an explicit value applies to both, 0 included. A completion path stopped by --max-splits or --max-split-depth (default 64) is reported inconclusive (plan-split-limit), not blocked. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --discovery-directed-phase (completion only, an experiment) sets the solver's saved phases before each difference round so that it tries to flip the whole chunk. Completed discoveries agree; a cutoff can leave different targets unanswered. --question-work N|none (completion only; default 1000000000) is the checker work one question may use across all its searches; --classification-probe N (solves; 0 skips) and --classification-probe-work N (default 100000000) bound the root classification probes together; --ranking-probe-work N (default 20000000) bounds each ranking probe. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --no-ranking-peel (completion only) keeps the probes when a rules-only trial settles at least 90% of the open facts on one arm; by default such a split is taken without them. --no-trial-cache (completion only, for measurement) recomputes every rules-only trial instead of reusing the effect of an input set shared by several trials; the scores are the same. --no-join-every-split (completion only, for comparisons) joins the arms of a split only when both settle facts of a stuck cycle, as before; by default every split whose two arms are feasible and do not reject is joined, and the facts one arm settled wait for the selector to be split on again. --max-splits N bounds the two-arm splits of a build: by default 128 for a stable plan and no bound for a completion plan, whose counted allowances bound it; an explicit value applies to both, 0 included. A completion path stopped by --max-splits or --max-split-depth (default 64) is reported inconclusive (plan-split-limit), not blocked. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -82,6 +82,11 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         }
         if arg == "--no-ranking-peel" {
             result.options.ranking_peel = false;
+            result.sweeps = true;
+            continue;
+        }
+        if arg == "--no-join-every-split" {
+            result.options.join_every_split = false;
             result.sweeps = true;
             continue;
         }
@@ -1519,6 +1524,13 @@ mod completion_tests {
         assert!(default.options.ranking_peel && default.options.trial_cache);
         let off = args(&["--no-ranking-peel", "--no-trial-cache"]).unwrap();
         assert!(!off.options.ranking_peel && !off.options.trial_cache);
+        assert!(default.options.join_every_split);
+        assert!(
+            !args(&["--no-join-every-split"])
+                .unwrap()
+                .options
+                .join_every_split
+        );
         assert!(
             args(&["--discovery-directed-phase"])
                 .unwrap()
