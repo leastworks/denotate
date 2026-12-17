@@ -77,6 +77,14 @@ pub struct Options {
     /// probed with one forcing question each over the heaviest frontier
     /// facts (B1); 0 ranks by rules alone.
     pub ranking_probes: usize,
+    /// Completion plans (C8): a split whose rules-only trial settles at
+    /// least 90% of the open facts on one arm is taken without ranking
+    /// probes. `false` ranks every turn as before.
+    pub ranking_peel: bool,
+    /// Completion plans (C9): within one ranking, the effect of an implied
+    /// input set shared by several trial arms is computed once and
+    /// replayed. Trial scores are the same either way.
+    pub trial_cache: bool,
     /// Completion plans: checker work one question may use across all its
     /// searches. Counted, so where a question stops does not depend on the
     /// machine; `None` leaves each search to `meaning`'s work limit alone.
@@ -135,6 +143,8 @@ impl Default for Options {
             discovery_patience: None,
             discovery_directed_phase: false,
             ranking_probes: 8,
+            ranking_peel: true,
+            trial_cache: true,
             question_work: Some(1_000_000_000),
             classification_probe_work: 100_000_000,
             ranking_probe_work: 20_000_000,

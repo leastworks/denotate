@@ -2884,7 +2884,7 @@ fn a_paused_fallback_resumes_without_restarting() {
     assert!(
         events
             .iter()
-            .any(|e| e.what == "rules-only split trials: 0 in 0.00s"),
+            .any(|e| e.what.starts_with("rules-only split trials: 0 in 0.00s")),
         "{events:?}"
     );
 }
@@ -3144,10 +3144,12 @@ fn untimed(what: &str) -> String {
 }
 
 /// t cuts p only by forcing (p = t, through p's own rules); g settles the
-/// ten r_i by rules on its false arm only.
+/// ten r_i by rules on its false arm only. The self-loops q0 and q1 read
+/// neither, so g's arm stays below a peel (10 of 13 open facts, C8).
 fn term_or_profile() -> String {
     let mut text = String::from(
-        "input x(); input y();
+        "input x(); input y(); input z();
+         relation q0(); q0() :- q0(), z(); relation q1(); q1() :- q1(), z();
          relation t(); t() :- x(); relation g(); g() :- y();
          relation p(); p() :- t(), p(); p() :- t(), !p();",
     );
@@ -3475,4 +3477,537 @@ fn a_fix_round_does_not_ask_again_what_an_earlier_round_showed_to_vary() {
             "{events:?}"
         );
     }
+}
+
+/// Three independent self-loop knots whose candidates settle nothing by
+/// rules alone (C5). z, read by five rules of q, never makes progress; on
+/// c = true a proof settles p (p = c or d1); c3 and d1 are similar and
+/// later in the shortlist.
+fn no_rules_gain() -> String {
+    "input x(); input y(); input w1(); input x3(); input w3(); input s();
+     input v1(); input v2(); input v3(); input v4(); input v5();
+     relation c(); c() :- x(); relation d1(); d1() :- w1();
+     relation p(); p() :- c(), p(); p() :- c(), !p(); p() :- !c(), d1(), p(); p() :- !c(), d1(), !p();
+     relation z(); z() :- y();
+     relation q(); q() :- z(), q(), v1(); q() :- z(), q(), v2(); q() :- z(), q(), v3();
+     q() :- z(), q(), v4(); q() :- z(), q(), v5(); q() :- q(), s();
+     relation c3(); c3() :- x3(); relation d3(); d3() :- w3();
+     relation p3(); p3() :- c3(), p3(); p3() :- c3(), !p3(); p3() :- !c3(), d3(), p3();
+     verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }"
+        .into()
+}
+
+/// The full trial arms a build ran to choose splits, from its closing event.
+fn full_arms(events: &[denotate_plan::completion::Event]) -> usize {
+    events
+        .iter()
+        .find_map(|e| e.what.split("full split trial arms: ").nth(1))
+        .unwrap_or_else(|| panic!("{events:?}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn without_a_two_sided_probe_the_first_productive_full_trial_is_taken() {
+    // z's arms make no progress and are skipped; c's true arm settles p by
+    // a proof, so c is taken and c3, d1 and d3 are never tried. Neither
+    // zero probes, all-one-sided probes nor cut-off probes confirm a
+    // two-sided candidate.
+    let p = loaded(&no_rules_gain());
+    for (ranking_probes, probe_work) in [(0, None), (8, None), (8, Some(1))] {
+        let mut options = Options {
+            sweep_questions: None,
+            ranking_probes,
+            max_splits: Some(1),
+            ..Options::default()
+        };
+        if let Some(work) = probe_work {
+            options.ranking_probe_work = work;
+        }
+        let (_, events) = built_with_events(&p, &options);
+        if probe_work.is_some() {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.what.starts_with("ranking probes at []")
+                        && e.what.contains("c ? / ?")),
+                "{events:?}"
+            );
+        }
+        let candidates = events
+            .iter()
+            .find(|e| e.what.starts_with("split candidates at []"))
+            .unwrap_or_else(|| panic!("{events:?}"));
+        assert!(
+            candidates
+                .what
+                .starts_with("split candidates at []: z, c, c3, d1, d3;"),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.what.starts_with("split on c at []")),
+            "{ranking_probes} {probe_work:?}: {events:?}"
+        );
+        assert_eq!(
+            full_arms(&events),
+            4,
+            "{ranking_probes} {probe_work:?}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn a_two_sided_probe_keeps_the_full_trial_search() {
+    // Settling first, the split is chosen from full trials. Probed, t is
+    // two-sided and taken first. Unprobed, g leads the rules-only order,
+    // makes progress on one arm and is taken without trying t (C5).
+    let p = loaded(&term_or_profile());
+    let first = |ranking_probes| {
+        let options = Options {
+            sweep_questions: None,
+            ranking_probes,
+            max_splits: Some(1),
+            ..Options::default()
+        };
+        let (_, events) = built_with_events(&p, &options);
+        let split = events
+            .iter()
+            .find(|e| e.what.starts_with("split on"))
+            .unwrap_or_else(|| panic!("{events:?}"))
+            .what
+            .clone();
+        (split, full_arms(&events), events)
+    };
+    let (split, arms, events) = first(8);
+    assert!(split.starts_with("split on t at []"), "{events:?}");
+    assert_eq!(arms, 2, "{events:?}");
+    let (split, arms, events) = first(0);
+    assert!(split.starts_with("split on g at []"), "{events:?}");
+    assert_eq!(arms, 2, "{events:?}");
+}
+
+/// A peel fixture (C8): g = false kills the r self-loops; the arm g = true
+/// rejects (acc = !g). Each pair a/b is settled on both arms of its h by
+/// rules, so h ranks before g by rules alone. With `twin`, g2 kills the
+/// same self-loops.
+fn peel(r: usize, pairs: usize, twin: bool) -> String {
+    let mut text = String::from("input y(); input y2(); relation g(); g() :- y();");
+    if twin {
+        text.push_str(" relation g2(); g2() :- y2();");
+    }
+    let guards = if twin { "g(), g2()" } else { "g()" };
+    for i in 0..r {
+        text.push_str(&format!(" relation r{i}(); r{i}() :- r{i}(), {guards};"));
+    }
+    for j in 0..pairs {
+        text.push_str(&format!(
+            " input x{j}(); relation h{j}(); h{j}() :- x{j}();
+             relation a{j}(); relation b{j}(); a{j}() :- h{j}(), !b{j}(); b{j}() :- !h{j}(), !a{j}();"
+        ));
+    }
+    text.push_str(
+        " relation acc(); acc() :- !g();
+         verification v { semantics: completion; hypothesis: acc; decisions: []; assumptions: []; obligations: []; }",
+    );
+    text
+}
+
+#[test]
+fn a_split_settling_nine_tenths_of_the_open_facts_is_taken_without_probes() {
+    // (r, pairs, open facts, peel): 18 of 20 is exactly 90%; 17 of 19 is
+    // below; 19 of 21 is above with an odd remainder; 9 of 11 is below;
+    // 1 of 1 is a peel.
+    for (r, pairs, open, peeled) in [
+        (18, 1, 20, true),
+        (17, 1, 19, false),
+        (19, 1, 21, true),
+        (9, 1, 11, false),
+        (1, 0, 1, true),
+    ] {
+        let p = loaded(&peel(r, pairs, false));
+        for sweep_questions in [None, Some(1)] {
+            let options = Options {
+                sweep_questions,
+                ..Options::default()
+            };
+            let (build, events) = built_with_events(&p, &options);
+            let Build::Ready(plan) = build else {
+                panic!("{build:?}\n{events:?}")
+            };
+            validate_all(&p, &plan);
+            let peel = format!(
+                "peel at []: g settles 0 / {r} of {open} open facts; ranking probes skipped"
+            );
+            let probes = events
+                .iter()
+                .any(|e| e.what.starts_with("ranking probes at []"));
+            if peeled {
+                assert!(events.iter().any(|e| e.what == peel), "{r}: {events:?}");
+                assert!(!probes, "{r}: {events:?}");
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| e.what.starts_with("split on g at []")),
+                    "{r}: {events:?}"
+                );
+            } else {
+                // The first ranking probes; a later one, after the split on
+                // h0 has joined, may peel.
+                let first = events
+                    .iter()
+                    .find(|e| e.what.starts_with("peel") || e.what.starts_with("ranking probes"))
+                    .unwrap_or_else(|| panic!("{r}: {events:?}"));
+                assert!(
+                    first.what.starts_with("ranking probes at []"),
+                    "{r}: {events:?}"
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| e.what.starts_with("split on h0 at []")),
+                    "{r}: {events:?}"
+                );
+            }
+        }
+    }
+    // Without the peel and without probes, h0 (two-sided by rules) leads
+    // and is taken; with it, g outranks h0.
+    let p = loaded(&peel(18, 1, false));
+    let first = |ranking_peel| {
+        let options = Options {
+            ranking_peel,
+            ranking_probes: 0,
+            sweep_questions: None,
+            ..Options::default()
+        };
+        let (_, events) = built_with_events(&p, &options);
+        events
+            .iter()
+            .find(|e| e.what.starts_with("split on"))
+            .unwrap_or_else(|| panic!("{events:?}"))
+            .what
+            .split(':')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(first(false), "split on h0 at []");
+    assert_eq!(first(true), "split on g at []");
+    // Two candidates qualify: the first in the rules-only order wins.
+    let p = loaded(&peel(18, 1, true));
+    let (_, events) = built_with_events(&p, &Options::default());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what.starts_with("peel at []: g settles")),
+        "{events:?}"
+    );
+}
+
+/// Tests of input values for the trial cache (C9). ta and tb imply the same
+/// set (ct = v0, so not v1 or v2); tc false and td true both imply
+/// ct(v1) false; te implies values in two exclusive groups; tf's true arm
+/// requires two values of one group and implies nothing. Each test cuts
+/// its own pair knot, so the splits join. ev, an event behind a wait,
+/// reads tb and guards a result read.
+fn value_tests() -> String {
+    let mut text = String::from(
+        "sort V; const v0, v1, v2: V; sort W; const w0, w1: W;
+         input ct(v: V) at_most_one(group_by: ());
+         input pc(w: W) exactly_one(group_by: ());
+         input r() result;
+         relation ta(); ta() :- ct(v0); relation tb(); tb() :- ct(v0);
+         relation tc(); tc() :- ct(v1); relation td(); td() :- !ct(v1);
+         relation te(); te() :- pc(w0), ct(v2); relation tf(); tf() :- ct(v0), ct(v1);
+         relation rdy() precedence; rdy() :- ta(); rdy() :- !ta();
+         relation ev() event; ev() :- rdy(), tb();
+         relation out(); out() :- ev(), r();",
+    );
+    for t in ["ta", "tb", "tc", "td", "te", "tf"] {
+        text.push_str(&format!(
+            " relation a_{t}(); relation b_{t}(); a_{t}() :- {t}(), !b_{t}(); b_{t}() :- !{t}(), !a_{t}();"
+        ));
+    }
+    text.push_str(
+        " verification v { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    text
+}
+
+#[test]
+fn reused_input_effects_score_and_plan_as_recomputed_ones() {
+    // Debug builds also compare every cached trial with an uncached one on
+    // the same parent. Here the cache must be hit, and the scheduling
+    // events and the plan must not depend on it.
+    let p = loaded(&value_tests());
+    let run = |trial_cache| {
+        let options = Options {
+            trial_cache,
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let Build::Ready(plan) = build else {
+            panic!("{build:?}\n{events:?}")
+        };
+        validate_all(&p, &plan);
+        let scheduling: Vec<String> = events
+            .iter()
+            .map(|e| e.what.clone())
+            .filter(|w| {
+                [
+                    "split ",
+                    "peel ",
+                    "fixed ",
+                    "ranking probes ",
+                    "complete ",
+                    "rejected ",
+                    "joined",
+                ]
+                .iter()
+                .any(|k| w.starts_with(k))
+            })
+            .collect();
+        let closing = events
+            .iter()
+            .find(|e| e.what.starts_with("rules-only split trials"))
+            .unwrap()
+            .what
+            .clone();
+        (outline(plan.root()), scheduling, closing)
+    };
+    let (cached, cached_events, closing) = run(true);
+    let hits: usize = closing
+        .split("hits ")
+        .nth(1)
+        .and_then(|h| h.split(',').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(hits > 0, "{closing}");
+    let (plain, plain_events, closing) = run(false);
+    assert!(
+        closing.contains("cache entries 0 holding 0 rows, declined 0, hits 0"),
+        "{closing}"
+    );
+    assert_eq!(cached_events, plain_events);
+    assert_eq!(cached, plain);
+}
+
+#[test]
+fn a_trial_with_an_impossible_selector_matches_the_uncached_score() {
+    // Setting test=true requires a. Excluding its siblings makes other
+    // false and therefore test false. The trial still pins its selector
+    // true until reachability is asked. Its readers must see that pin.
+    let p = loaded(
+        "sort V; const a,b,c: V; input kind(v: V) at_most_one(group_by: ());
+         relation other(); other() :- kind(b); other() :- kind(c);
+         relation test(); test() :- kind(a), other();
+         relation alias(); alias() :- kind(a);
+         relation reader(); reader() :- !test();
+         relation latch(); latch() :- reader(), latch();
+         relation x(); x() :- test(), !y(); relation y(); y() :- !test(), !x();
+         relation u(); u() :- alias(), !v(); relation v(); v() :- !alias(), !u();
+         verification checks { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    for trial_cache in [false, true] {
+        let (_, events) = built_with_events(
+            &p,
+            &Options {
+                trial_cache,
+                question_work: Some(1),
+                ranking_probes: 0,
+                max_splits: Some(1),
+                ..Options::default()
+            },
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.what.starts_with("split candidates at []") && e.what.contains("test")),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn an_infeasible_full_trial_arm_fixes_the_selector_before_c5() {
+    // Only line fits the fixing shortlist and it varies. Its split credit
+    // passes to k, which is true throughout the input contract.
+    let p = loaded(
+        "sort V; const only: V; input kind(v: V) exactly_one(group_by: ());
+         input i(); relation k(); k() :- kind(only);
+         relation line(); line() :- k(), i();
+         relation p(); p() :- line(), p();
+         verification checks { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let (_, events) = built_with_events(
+        &p,
+        &Options {
+            max_split_candidates: 1,
+            ranking_probes: 0,
+            sweep_questions: None,
+            ..Options::default()
+        },
+    );
+    assert!(
+        events.iter().any(|e| e
+            .what
+            .starts_with("fixed k = true at []: the other outcome is unreachable")),
+        "{events:?}"
+    );
+}
+
+/// A counter from the closing event's trial summary.
+fn trial_count(events: &[denotate_plan::completion::Event], name: &str) -> usize {
+    events
+        .iter()
+        .find_map(|e| e.what.split(&format!("{name} ")).nth(1))
+        .and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or_else(|| panic!("{name}: {events:?}"))
+        .parse()
+        .unwrap()
+}
+
+/// The scheduling events of a build, without timings.
+fn scheduling(events: &[denotate_plan::completion::Event]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| e.what.clone())
+        .filter(|w| {
+            [
+                "split ",
+                "peel ",
+                "fixed ",
+                "ranking probes ",
+                "complete ",
+                "rejected ",
+                "blocked ",
+            ]
+            .iter()
+            .any(|k| w.starts_with(k))
+        })
+        .collect()
+}
+
+#[test]
+fn an_input_effect_against_the_candidate_is_not_used_when_built_or_reused() {
+    // test = kind(a) and (kind(b) or kind(c)): its true arm implies a, so
+    // not b or c, and those inputs alone make test false. alias implies
+    // the same set. Read by more rules, test comes first and the effect is
+    // built on its arm; with alias first, test meets it on reuse. Either
+    // way the trial falls back to pinning test first, and the scheduling
+    // matches the build without the cache.
+    for (test_readers, alias_readers) in [(3, 1), (1, 3)] {
+        let mut text = String::from(
+            "sort V; const a,b,c: V; input kind(v: V) at_most_one(group_by: ());
+             relation other(); other() :- kind(b); other() :- kind(c);
+             relation test(); test() :- kind(a), other();
+             relation alias(); alias() :- kind(a);
+             relation reader(); reader() :- !test();
+             relation latch(); latch() :- reader(), latch();",
+        );
+        for (fact, n) in [("test", test_readers), ("alias", alias_readers)] {
+            for i in 0..=n {
+                text.push_str(&format!(
+                    " relation x_{fact}{i}(); relation y_{fact}{i}();
+                     x_{fact}{i}() :- {fact}(), !y_{fact}{i}(); y_{fact}{i}() :- !{fact}(), !x_{fact}{i}();"
+                ));
+            }
+        }
+        text.push_str(
+            " verification checks { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+        );
+        let p = loaded(&text);
+        let run = |trial_cache| {
+            built_with_events(
+                &p,
+                &Options {
+                    trial_cache,
+                    question_work: Some(1),
+                    ranking_probes: 0,
+                    max_splits: Some(1),
+                    ..Options::default()
+                },
+            )
+            .1
+        };
+        let cached = run(true);
+        let first = if test_readers > alias_readers {
+            "test"
+        } else {
+            "alias"
+        };
+        assert!(
+            cached.iter().any(|e| e
+                .what
+                .starts_with(&format!("split candidates at []: {first},"))),
+            "{cached:?}"
+        );
+        assert_eq!(trial_count(&cached, "cache entries"), 1, "{cached:?}");
+        assert_eq!(trial_count(&cached, "hits"), 1, "{cached:?}");
+        assert_eq!(
+            trial_count(&cached, "not used against the candidate"),
+            1,
+            "{cached:?}"
+        );
+        assert_eq!(scheduling(&cached), scheduling(&run(false)));
+    }
+}
+
+#[test]
+fn input_effects_beyond_the_storage_bound_are_declined_once() {
+    // 48 values with two aliases each, whose true arms share one set and
+    // whose false arms share another: every shared effect refines nearly
+    // the whole program, so retaining them all would exceed 16 times the
+    // program's facts. Each declined set is built at most once, and the
+    // scores do not depend on what was retained.
+    let mut text = String::from("sort V; const ");
+    let n = 48;
+    text.push_str(
+        &(0..n)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    text.push_str(": V; input kind(v: V) at_most_one(group_by: ()); input z();");
+    for i in 0..n {
+        for a in 0..2 {
+            text.push_str(&format!(
+                " relation t{i}_{a}(); t{i}_{a}() :- kind(v{i});
+                 relation k{i}_{a}(); k{i}_{a}() :- t{i}_{a}(), k{i}_{a}(), z();
+                 relation m{i}_{a}(); m{i}_{a}() :- t{i}_{a}(), m{i}_{a}(), !z();"
+            ));
+        }
+    }
+    text.push_str(
+        " verification checks { semantics: completion; decisions: []; assumptions: []; obligations: []; }",
+    );
+    let p = loaded(&text);
+    let run = |trial_cache| {
+        built_with_events(
+            &p,
+            &Options {
+                trial_cache,
+                ranking_probes: 0,
+                ranking_peel: false,
+                max_splits: Some(1),
+                ..Options::default()
+            },
+        )
+        .1
+    };
+    let cached = run(true);
+    let (shared, built, declined, hits) = (
+        trial_count(&cached, "shared by several arms"),
+        trial_count(&cached, "cache entries"),
+        trial_count(&cached, "declined"),
+        trial_count(&cached, "hits"),
+    );
+    assert_eq!(shared, 2 * n, "{cached:?}");
+    assert!(declined > 0 && built > 0, "{cached:?}");
+    assert_eq!(built + declined, shared, "{cached:?}");
+    assert_eq!(hits, built, "{cached:?}");
+    assert_eq!(scheduling(&cached), scheduling(&run(false)));
 }

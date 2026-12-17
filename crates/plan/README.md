@@ -354,6 +354,20 @@ probed: on each arm, one forcing question over the frontier facts most read by
 frontier rules. Candidates that resolve weight on both arms come first, by the
 lowest average weight left open. A conclusive zero on one arm moves a candidate
 last, where it remains the fallback. An unanswered probe changes nothing.
+Unless a probe of the ranking found a candidate two-sided, the split is the
+first candidate, in ranked order, whose full trial makes progress on either
+arm; the rest are not tried. A candidate whose rules-only trial settles at least
+90% of the open facts on one arm (a peel) is ranked first, the first such in
+rules-only order, and that ranking asks no probes (`ranking_peel`). Within one
+ranking, the effect of an implied input set shared by several trial arms is
+computed once without a candidate and replayed (`trial_cache`), within a
+storage bound that counts keys, rows and retained formulas; a set whose effect
+does not fit is not built again in that ranking. Each trial still installs its
+own candidate and propagates it to the same fixed point, so the scores are
+unchanged. An effect that decides the candidate the other way is not used for
+that arm: the trial pins the candidate first, as without the cache. A peel that
+cannot be taken (both arms unreachable) leaves the rest of its turn ranked as
+usual, without it.
 
 **Choices under H are a last resort.** Split trials, speculative arms and the
 finishing of trial arms make no choices under H. When the actual path would

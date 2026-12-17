@@ -612,6 +612,74 @@ struct Probes {
     total: usize,
     results: Vec<(A, [Option<usize>; 2])>,
 }
+/// Rules-only trial work (C9): time spent deriving implied inputs,
+/// installing them (or replaying their cached effect), refining computed
+/// readers, settling open readers and undoing; implied input sets seen,
+/// distinct per ranking, shared by several arms; cache entries built, the
+/// facts they hold, and hits.
+#[derive(Default)]
+struct TrialWork {
+    derive: Duration,
+    install: Duration,
+    refine: Duration,
+    settle: Duration,
+    undo: Duration,
+    sets: usize,
+    distinct: usize,
+    shared: usize,
+    built: usize,
+    stored: usize,
+    hits: usize,
+    declined: usize,
+    incompatible: usize,
+}
+/// The effect of an implied input set on one ranking's parent state, with
+/// no candidate installed (C9): the facts it refined and those it settled,
+/// in order, and the counts after it. Replayed under another selector, its
+/// inputs are bound to that selector.
+struct InputEffect {
+    /// The input set, compared in full on a hash match.
+    key: Vec<(A, bool)>,
+    refined: Vec<(A, Option<Known>)>,
+    /// A settled fact keeps its formula only while computed.
+    settled: Vec<(A, Option<Known>, Option<Rc<F>>)>,
+    open: usize,
+    settled_by: [usize; 3],
+    /// Retained rows, as charged against the ranking's storage bound.
+    rows: usize,
+}
+/// A turn's shortlist and the rules-only gains of its candidates, best
+/// first, before peel or probes order them.
+struct Scored {
+    frontier: BTreeSet<A>,
+    candidates: Vec<A>,
+    rules: Vec<(A, [usize; 2])>,
+}
+impl Scored {
+    fn empty() -> Self {
+        Scored {
+            frontier: BTreeSet::new(),
+            candidates: vec![],
+            rules: vec![],
+        }
+    }
+    /// Leave out a candidate that cannot be taken, before it is probed.
+    fn without(mut self, c: A) -> Self {
+        self.candidates.retain(|x| *x != c);
+        self.rules.retain(|(x, _)| *x != c);
+        self
+    }
+}
+/// A ranking: candidates best first, each with its rules-only gains and
+/// whether a probe found it two-sided; whether any probe of this ranking
+/// did (C5); and a near-complete split taken without probes (C8).
+struct Ranking {
+    order: Vec<(A, [usize; 2], bool)>,
+    two_sided: bool,
+    peel: Option<A>,
+    /// What the order came from, for a retry without a failed peel.
+    scored: Scored,
+}
 /// A turn's candidates: splits, and fixes asked in one question.
 struct Shortlists {
     split: Vec<A>,
@@ -673,6 +741,10 @@ struct Flow<'e> {
     pending: Vec<Obligation>,
     /// Rules-only split trials run, and their time.
     trials: (usize, std::time::Duration),
+    /// Where rules-only trial time goes, and the input-set cache (C9).
+    trial_work: TrialWork,
+    /// Full trial arms run to choose a split (C5).
+    full_trials: usize,
     /// A confirmed lowering violation stopped the build.
     halted: bool,
     /// The last shortlist: frontier premises, and candidates before the cap.
@@ -1019,6 +1091,8 @@ impl Planner<'_> {
             frontier: String::new(),
             pending: vec![],
             trials: (0, std::time::Duration::ZERO),
+            trial_work: TrialWork::default(),
+            full_trials: 0,
             halted: false,
             shortlist: (0, 0),
             truncated: false,
@@ -2676,6 +2750,16 @@ impl Flow<'_> {
     /// requirements against a single snapshot: an inconsistent speculative
     /// arm supplies no input information and still owes reachability.
     fn apply_outcome(&mut self, s: &mut State, on: A, value: bool) -> Result<()> {
+        let inputs = self.implied_inputs(s, on, value)?;
+        s.make_constant(on, value);
+        self.install_inputs(s, on, &inputs);
+        Ok(())
+    }
+    /// The raw input literals `on = value` requires on every run, with the
+    /// siblings of a true member of an exclusive group false, that are not
+    /// yet constant here. Empty when the requirements conflict, with each
+    /// other or with the path.
+    fn implied_inputs(&mut self, s: &State, on: A, value: bool) -> Result<Vec<(A, bool)>> {
         let root = s.formula[on]
             .clone()
             .expect("a split candidate is computed");
@@ -2687,9 +2771,8 @@ impl Flow<'_> {
             |a| self.facts[a].input,
             |n| self.work.tick(n),
         )?;
-        s.make_constant(on, value);
         let Some(mut inputs) = inputs else {
-            return Ok(());
+            return Ok(vec![]);
         };
         let positive: Vec<A> = inputs
             .iter()
@@ -2700,7 +2783,7 @@ impl Flow<'_> {
                 self.work.tick(self.exclusive[group].len())?;
                 for &other in &self.exclusive[group] {
                     if other != a && inputs.insert(other, false) == Some(true) {
-                        return Ok(());
+                        return Ok(vec![]);
                     }
                 }
             }
@@ -2709,16 +2792,20 @@ impl Flow<'_> {
             .iter()
             .any(|(a, v)| s.known[*a] == Some(Known::Constant(!*v)))
         {
-            return Ok(());
+            return Ok(vec![]);
         }
-        for (a, v) in inputs {
-            if s.known[a] == Some(Known::Computed) {
-                s.make_constant(a, v);
-                s.refined.push(a);
-                s.input_source.insert(a, on);
-            }
+        Ok(inputs
+            .into_iter()
+            .filter(|(a, _)| s.known[*a] == Some(Known::Computed))
+            .collect())
+    }
+    /// Make implied raw inputs constant, established by the selector `on`.
+    fn install_inputs(&self, s: &mut State, on: A, inputs: &[(A, bool)]) {
+        for &(a, v) in inputs {
+            s.make_constant(a, v);
+            s.refined.push(a);
+            s.input_source.insert(a, on);
         }
-        Ok(())
     }
     /// Propagate the constants computed facts acquired on this path through
     /// the saved computations of their computed readers, to a fixed point.
@@ -3890,10 +3977,25 @@ impl Flow<'_> {
             "classification existence from earlier evidence: {:?}",
             self.reused
         ));
+        let w = &self.trial_work;
         self.event(format!(
-            "rules-only split trials: {} in {:.2}s",
+            "rules-only split trials: {} in {:.2}s (implied inputs {:.2}s, install {:.2}s, refine {:.2}s, settle {:.2}s, undo {:.2}s; input sets {}, distinct {}, shared by several arms {}, cache entries {} holding {} rows, declined {}, hits {}, not used against the candidate {}); full split trial arms: {}",
             self.trials.0,
-            self.trials.1.as_secs_f64()
+            self.trials.1.as_secs_f64(),
+            w.derive.as_secs_f64(),
+            w.install.as_secs_f64(),
+            w.refine.as_secs_f64(),
+            w.settle.as_secs_f64(),
+            w.undo.as_secs_f64(),
+            w.sets,
+            w.distinct,
+            w.shared,
+            w.built,
+            w.stored,
+            w.declined,
+            w.hits,
+            w.incompatible,
+            self.full_trials
         ));
     }
     fn call(&mut self, question: &'static str) -> Result<()> {
@@ -4220,13 +4322,20 @@ impl Flow<'_> {
     ) -> Result<std::result::Result<Option<(A, [Option<Arm>; 2])>, Inconclusive>> {
         // Cheap first: candidates ranked by what rules alone settle in their
         // arms, asking the checker nothing.
-        let ranked = self.ranked(s)?;
+        let mut ranking = self.ranked(s, self.options.ranking_peel)?;
+        // C5: unless a probe of this ranking found a two-sided candidate,
+        // the first candidate whose full trial makes progress is taken; the
+        // rest are not tried. This only stops the search sooner.
         let mut fallback = None;
-        for (c, _, _) in ranked {
+        let mut next = 0;
+        while next < ranking.order.len() {
+            let c = ranking.order[next].0;
+            next += 1;
             let mut arms = [None, None];
             let mut progress = [false, false];
             for (i, value) in [true, false].into_iter().enumerate() {
                 self.trial = true;
+                self.full_trials += 1;
                 let tried = self.arm(s, c, value);
                 self.trial = false;
                 if self.halted {
@@ -4242,6 +4351,13 @@ impl Flow<'_> {
                 }
             }
             if arms.iter().all(Option::is_none) {
+                // A peel that cannot be taken: the rest of its turn is
+                // ranked as usual, without it, before any probe.
+                if ranking.peel == Some(c) {
+                    let scored = std::mem::replace(&mut ranking.scored, Scored::empty());
+                    ranking = self.ordered(s, scored.without(c), false)?;
+                    next = 0;
+                }
                 continue;
             }
             // An unreachable outcome fixes the fact on this path, whatever
@@ -4250,6 +4366,9 @@ impl Flow<'_> {
                 return Ok(Ok(Some((c, arms))));
             }
             if progress.iter().all(|p| *p) {
+                return Ok(Ok(Some((c, arms))));
+            }
+            if !ranking.two_sided && progress.iter().any(|p| *p) {
                 return Ok(Ok(Some((c, arms))));
             }
             if fallback.is_none()
@@ -4501,7 +4620,11 @@ impl Flow<'_> {
     /// only whether each arm is reachable: one-sided progress suffices, and
     /// every feasible arm is planned.
     fn structural(&mut self, s: &State) -> Result<Option<(A, [Option<Arm>; 2])>> {
-        for (c, gains, probed) in self.ranked(s)? {
+        let mut ranking = self.ranked(s, self.options.ranking_peel)?;
+        let mut next = 0;
+        while next < ranking.order.len() {
+            let (c, gains, probed) = ranking.order[next];
+            next += 1;
             // The shared score decides eligibility: progress by rules on an
             // arm, or forcing on both arms in its probe (B1).
             if gains == [0, 0] && !probed {
@@ -4547,12 +4670,23 @@ impl Flow<'_> {
                     });
                 }
             }
-            // An unreachable outcome fixes the fact on this path; otherwise
-            // a split needs progress on a feasible arm, or its probe.
-            if probed
-                || arms.iter().any(Option::is_none)
-                || arms.iter().flatten().any(|a| a.state.open < s.open)
-            {
+            // Two unreachable outcomes supply no split; a peel that cannot be
+            // taken leaves the rest of its turn ranked as usual. One fixes
+            // the fact on this path; otherwise a split needs progress on a
+            // feasible arm, or its probe.
+            match arms.iter().flatten().count() {
+                0 => {
+                    if ranking.peel == Some(c) {
+                        let scored = std::mem::replace(&mut ranking.scored, Scored::empty());
+                        ranking = self.ordered(s, scored.without(c), false)?;
+                        next = 0;
+                    }
+                    continue;
+                }
+                1 => return Ok(Some((c, arms))),
+                _ => {}
+            }
+            if probed || arms.iter().flatten().any(|a| a.state.open < s.open) {
                 return Ok(Some((c, arms)));
             }
         }
@@ -4564,7 +4698,14 @@ impl Flow<'_> {
     /// either way follow, in candidate order.
     /// Each candidate with its score: the facts rules alone settle on each
     /// arm (the basis both decision paths share).
-    fn ranked(&mut self, s: &State) -> Result<Vec<(A, [usize; 2], bool)>> {
+    /// `peel`: a candidate whose rules-only trial settles at least 90% of
+    /// the open facts on one arm comes first, without ranking probes (C8).
+    fn ranked(&mut self, s: &State, peel: bool) -> Result<Ranking> {
+        let scored = self.scored(s)?;
+        self.ordered(s, scored, peel)
+    }
+    /// The shortlist of this turn and its rules-only trials.
+    fn scored(&mut self, s: &State) -> Result<Scored> {
         let started = Instant::now();
         // The parent's frontier knots, live self-loops included: a split is
         // ranked first by the frontier facts it settles in each arm.
@@ -4591,6 +4732,43 @@ impl Flow<'_> {
         let candidates = lists.split;
         let mut scored = vec![];
         let mut rest = vec![];
+        // C9: with the cache on, the input literals each trial arm implies
+        // are derived once on the parent and counted by a hash of the set;
+        // the sets themselves are derived again at each trial. The effect of
+        // a set several arms imply is computed once without a candidate and
+        // replayed: each trial still installs its own candidate and
+        // propagates its consequences to the same fixed point. An effect
+        // that makes the candidate constant the other way is not used for
+        // that arm: the plain trial pins the candidate first.
+        let caching = self.options.trial_cache;
+        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut hashes: Vec<[Option<u64>; 2]> = vec![];
+        if caching {
+            let derived = Instant::now();
+            for &c in &candidates {
+                let mut arm_hashes = [None, None];
+                for (slot, value) in arm_hashes.iter_mut().zip([true, false]) {
+                    let set = self.implied_inputs(s, c, value)?;
+                    if !set.is_empty() {
+                        let h = set_hash(&set);
+                        *counts.entry(h).or_default() += 1;
+                        *slot = Some(h);
+                    }
+                }
+                hashes.push(arm_hashes);
+            }
+            self.trial_work.derive += derived.elapsed();
+            self.trial_work.sets += counts.values().sum::<usize>();
+            self.trial_work.distinct += counts.len();
+            self.trial_work.shared += counts.values().filter(|n| **n > 1).count();
+        }
+        // Retained per ranking, in stored rows: each effect's key, refined
+        // and settled facts, and the rule size behind each formula it keeps.
+        // 16 times the program's facts, at most 2M (provisional).
+        let room = (16 * self.facts.len()).min(1 << 21);
+        let mut stored = 0;
+        let mut cache: BTreeMap<u64, InputEffect> = BTreeMap::new();
+        let mut declined: BTreeSet<u64> = BTreeSet::new();
         // The path is at a rules fixpoint here, so setting a candidate can
         // only settle its readers and what follows from them: each trial is
         // evaluated from those readers on one working copy, then undone.
@@ -4599,36 +4777,162 @@ impl Flow<'_> {
             self.trials.0 += 2;
             let mut gains = [0; 2];
             let mut cycle = [0; 2];
-            for ((gain, cycle), value) in gains.iter_mut().zip(cycle.iter_mut()).zip([true, false])
-            {
-                self.apply_outcome(&mut t, c, value)?;
+            for (arm, value) in [true, false].into_iter().enumerate() {
+                let derived = Instant::now();
+                let inputs = self.implied_inputs(s, c, value)?;
+                self.trial_work.derive += derived.elapsed();
+                let installed = Instant::now();
+                let shared = caching
+                    .then(|| hashes[order][arm])
+                    .flatten()
+                    .filter(|h| counts[h] > 1 && !declined.contains(h));
+                let mut placed = false;
+                if let Some(h) = shared {
+                    match cache.get(&h) {
+                        Some(effect) if effect.key == inputs => {
+                            self.work.tick(effect.rows)?;
+                            for &(a, k) in &effect.refined {
+                                t.known[a] = k;
+                                t.refined.push(a);
+                            }
+                            for (a, k, f) in &effect.settled {
+                                t.known[*a] = *k;
+                                // A constant's formula is its value, as settled.
+                                t.formula[*a] = match (k, f) {
+                                    (Some(Known::Constant(v)), _) => Some(Rc::new(F::Const(*v))),
+                                    (_, f) => f.clone(),
+                                };
+                                t.order.push(*a);
+                            }
+                            (t.open, t.settled_by) = (effect.open, effect.settled_by);
+                            placed = true;
+                            self.trial_work.hits += 1;
+                        }
+                        // A different set under the same hash: no reuse.
+                        Some(_) => {}
+                        None => {
+                            // The inputs alone, to their fixed point.
+                            self.install_inputs(&mut t, c, &inputs);
+                            self.evaluate_from(&mut t, vec![], &mut vec![], |work, n| {
+                                work.tick(n)
+                            })?;
+                            placed = true;
+                            let refined: Vec<(A, Option<Known>)> = t.refined[s.refined.len()..]
+                                .iter()
+                                .map(|a| (*a, t.known[*a]))
+                                .collect();
+                            // A constant needs no formula to fold its readers.
+                            let mut rows = inputs.len() + refined.len();
+                            let settled: Vec<(A, Option<Known>, Option<Rc<F>>)> = t.order
+                                [s.order.len()..]
+                                .iter()
+                                .map(|a| {
+                                    rows += 1;
+                                    let f = (t.known[*a] == Some(Known::Computed)).then(|| {
+                                        rows += self.facts[*a]
+                                            .rules
+                                            .iter()
+                                            .map(|(b, _)| b.len() + 1)
+                                            .sum::<usize>();
+                                        t.formula[*a].clone()
+                                    });
+                                    (*a, t.known[*a], f.flatten())
+                                })
+                                .collect();
+                            self.work.tick(rows)?;
+                            if stored + rows <= room {
+                                stored += rows;
+                                self.trial_work.built += 1;
+                                self.trial_work.stored += rows;
+                                cache.insert(
+                                    h,
+                                    InputEffect {
+                                        key: inputs.clone(),
+                                        refined,
+                                        settled,
+                                        open: t.open,
+                                        settled_by: t.settled_by,
+                                        rows,
+                                    },
+                                );
+                            } else {
+                                // Not retained: later arms with this set run plainly.
+                                declined.insert(h);
+                                self.trial_work.declined += 1;
+                            }
+                        }
+                    }
+                }
+                if placed {
+                    if t.known[c] == Some(Known::Constant(!value)) {
+                        // The inputs alone decide the candidate the other
+                        // way: back to the untouched parent.
+                        self.trial_work.incompatible += 1;
+                        undo(&mut t, s, c);
+                        placed = false;
+                    } else {
+                        for &(a, _) in &inputs {
+                            t.input_source.insert(a, c);
+                        }
+                        t.make_constant(c, value);
+                    }
+                }
+                if !placed {
+                    t.make_constant(c, value);
+                    self.install_inputs(&mut t, c, &inputs);
+                }
+                self.trial_work.install += installed.elapsed();
                 #[cfg(debug_assertions)]
                 let mut full = t.clone();
                 // The candidate's readers, and those of the computed facts
                 // it refines, are evaluated from that change.
+                let refined = Instant::now();
+                let mut pending = vec![];
+                self.refine(&mut t, &mut pending, &mut |work, n| work.tick(n))?;
+                self.trial_work.refine += refined.elapsed();
+                let settled = Instant::now();
                 let evaluated =
-                    self.evaluate_from(&mut t, vec![], &mut vec![], |work, n| work.tick(n));
-                *gain = s.open - t.open;
+                    self.evaluate_from(&mut t, pending, &mut vec![], |work, n| work.tick(n));
+                self.trial_work.settle += settled.elapsed();
+                let gain = s.open - t.open;
                 // A computed wait is progress, like a frontier fact.
-                *cycle = t.order[s.order.len()..]
+                let progress = t.order[s.order.len()..]
                     .iter()
                     .filter(|a| frontier.contains(a) || self.facts[**a].precedence)
                     .count();
+                (gains[arm], cycle[arm]) = (gain, progress);
                 #[cfg(debug_assertions)]
                 let seeded = t.known.clone();
+                #[cfg(debug_assertions)]
+                if evaluated.is_ok() {
+                    // An independent trial without the cache: the outcome
+                    // and its inputs installed on the parent, propagated.
+                    // Its work belongs to the assertion.
+                    let mut plain = s.clone();
+                    plain.make_constant(c, value);
+                    self.install_inputs(&mut plain, c, &inputs);
+                    self.evaluate_from(&mut plain, vec![], &mut vec![], |work, _| {
+                        work.limits.cancellation.check()
+                    })?;
+                    let plain_progress = plain.order[s.order.len()..]
+                        .iter()
+                        .filter(|a| frontier.contains(a) || self.facts[**a].precedence)
+                        .count();
+                    assert_eq!(
+                        (gain, progress),
+                        (s.open - plain.open, plain_progress),
+                        "a cached trial scores differently from an uncached one"
+                    );
+                    assert!(
+                        seeded == plain.known,
+                        "a cached trial's values differ from an uncached one"
+                    );
+                }
                 // Undo: t is s again, refinements of facts settled before
                 // the trial included.
-                for a in t.order.drain(s.order.len()..) {
-                    t.known[a] = s.known[a];
-                    t.formula[a] = s.formula[a].clone();
-                }
-                for a in t.refined.drain(s.refined.len()..) {
-                    t.input_source.remove(&a);
-                    t.known[a] = s.known[a];
-                }
-                t.unrefined.clear();
-                (t.open, t.settled_by) = (s.open, s.settled_by);
-                t.known[c] = s.known[c];
+                let undone = Instant::now();
+                undo(&mut t, s, c);
+                self.trial_work.undo += undone.elapsed();
                 evaluated?;
                 #[cfg(debug_assertions)]
                 {
@@ -4646,7 +4950,7 @@ impl Flow<'_> {
                         .filter(|a| frontier.contains(a) || self.facts[**a].precedence)
                         .count();
                     assert_eq!(
-                        (*gain, *cycle),
+                        (gain, progress),
                         (s.open - full.open, full_cycle),
                         "a reader-seeded trial differs from full evaluation"
                     );
@@ -4677,12 +4981,56 @@ impl Flow<'_> {
             .map(|(_, _, c, g)| (c, g))
             .chain(rest.into_iter().map(|(_, c, g)| (c, g)))
             .collect();
+        Ok(Scored {
+            frontier,
+            candidates,
+            rules,
+        })
+    }
+    /// Order a scored turn: a peel first without probes (C8), or B1.
+    fn ordered(&mut self, s: &State, scored: Scored, peel: bool) -> Result<Ranking> {
+        let Scored {
+            frontier,
+            candidates,
+            rules,
+        } = &scored;
+        // C8: a split whose arm settles nearly every open fact is a peel,
+        // taken first without probes; the first in rules-only order wins.
+        if peel {
+            let threshold = s.open - s.open / 10;
+            if let Some(&(c, g)) = rules
+                .iter()
+                .find(|(_, g)| s.open > 0 && g[0].max(g[1]) >= threshold)
+            {
+                self.event(format!(
+                    "peel at {}: {} settles {} / {} of {} open facts; ranking probes skipped",
+                    self.path_label(s),
+                    self.label(&self.facts[c].key),
+                    g[0],
+                    g[1],
+                    s.open
+                ));
+                let mut order = vec![(c, g, false)];
+                order.extend(
+                    rules
+                        .iter()
+                        .filter(|(r, _)| *r != c)
+                        .map(|(r, g)| (*r, *g, false)),
+                );
+                return Ok(Ranking {
+                    order,
+                    two_sided: false,
+                    peel: Some(c),
+                    scored,
+                });
+            }
+        }
         // B1: the first shortlisted candidates, probed on both arms. Those
         // resolving frontier weight on both come first, by the lowest
         // average weight left open. A conclusive zero on one arm only
         // demotes a candidate to the end; an unanswered probe leaves it in
         // the rules-only order.
-        let probes = self.ranking_probes(s, &frontier, &candidates)?;
+        let probes = self.ranking_probes(s, frontier, candidates)?;
         let total = probes.total;
         let mut two_sided: Vec<(usize, usize, A)> = vec![];
         let mut one_sided = BTreeSet::new();
@@ -4718,7 +5066,12 @@ impl Flow<'_> {
                 .filter(|(c, _)| one_sided.contains(c))
                 .map(|(c, g)| (*c, *g, false)),
         );
-        Ok(out)
+        Ok(Ranking {
+            order: out,
+            two_sided: !first.is_empty(),
+            peel: None,
+            scored,
+        })
     }
     /// The B1 probes of a ranking, cached for the path context: the first
     /// `ranking_probes` candidates, each arm propagated by rules and then
@@ -5046,6 +5399,33 @@ impl Flow<'_> {
         Ok(())
     }
 }
+/// A deterministic hash of an implied input set, for counting how many
+/// trial arms share it (FNV-1a); a match is confirmed on the full set.
+fn set_hash(set: &[(A, bool)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(a, v) in set {
+        for byte in (a as u64).to_le_bytes().into_iter().chain([v as u8]) {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+/// Undo a rules-only trial of `c` on the working copy `t` of `s`,
+/// refinements of facts settled before the trial included.
+fn undo(t: &mut State, s: &State, c: A) {
+    for a in t.order.drain(s.order.len()..) {
+        t.known[a] = s.known[a];
+        t.formula[a] = s.formula[a].clone();
+    }
+    for a in t.refined.drain(s.refined.len()..) {
+        t.input_source.remove(&a);
+        t.known[a] = s.known[a];
+    }
+    t.unrefined.clear();
+    (t.open, t.settled_by) = (s.open, s.settled_by);
+    t.known[c] = s.known[c];
+}
 /// Steps of the tree, arm steps and branch ends included.
 fn size(b: &Block) -> usize {
     fn steps(s: &[Step]) -> usize {
@@ -5358,6 +5738,18 @@ fn components(edges: &[Vec<usize>]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_peel_leaves_the_shortlist_and_rules_order_before_probing() {
+        let scored = Scored {
+            frontier: BTreeSet::new(),
+            candidates: vec![3, 1, 2],
+            rules: vec![(1, [5, 0]), (3, [1, 1]), (2, [0, 0])],
+        }
+        .without(1);
+        assert_eq!(scored.candidates, vec![3, 2]);
+        assert_eq!(scored.rules, vec![(3, [1, 1]), (2, [0, 0])]);
+    }
 
     #[test]
     fn dependency_collection_visits_shared_join_formulas_within_its_work_limit() {
