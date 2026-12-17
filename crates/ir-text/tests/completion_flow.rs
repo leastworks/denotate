@@ -3653,33 +3653,31 @@ fn a_split_settling_nine_tenths_of_the_open_facts_is_taken_without_probes() {
             let peel = format!(
                 "peel at []: g settles 0 / {r} of {open} open facts; ranking probes skipped"
             );
-            let probes = events
+            // Successive joins can rank again at the same path. Check the
+            // ranking that led to the first split, up to that split only.
+            let first_split = events
+                .iter()
+                .position(|e| e.what.starts_with("split on "))
+                .unwrap_or_else(|| panic!("{r}: {events:?}"));
+            let ranking = &events[..first_split];
+            let probes = ranking
                 .iter()
                 .any(|e| e.what.starts_with("ranking probes at []"));
             if peeled {
-                assert!(events.iter().any(|e| e.what == peel), "{r}: {events:?}");
+                assert!(ranking.iter().any(|e| e.what == peel), "{r}: {events:?}");
                 assert!(!probes, "{r}: {events:?}");
                 assert!(
-                    events
-                        .iter()
-                        .any(|e| e.what.starts_with("split on g at []")),
+                    events[first_split].what.starts_with("split on g at []"),
                     "{r}: {events:?}"
                 );
             } else {
-                // The first ranking probes; a later one, after the split on
-                // h0 has joined, may peel.
-                let first = events
-                    .iter()
-                    .find(|e| e.what.starts_with("peel") || e.what.starts_with("ranking probes"))
-                    .unwrap_or_else(|| panic!("{r}: {events:?}"));
+                assert!(probes, "{r}: {events:?}");
                 assert!(
-                    first.what.starts_with("ranking probes at []"),
+                    !ranking.iter().any(|e| e.what.starts_with("peel at []")),
                     "{r}: {events:?}"
                 );
                 assert!(
-                    events
-                        .iter()
-                        .any(|e| e.what.starts_with("split on h0 at []")),
+                    events[first_split].what.starts_with("split on h0 at []"),
                     "{r}: {events:?}"
                 );
             }
