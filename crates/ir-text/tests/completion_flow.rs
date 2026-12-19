@@ -62,7 +62,13 @@ fn a_cycle_is_closed_by_a_split_and_a_join() {
     let p = loaded(CYCLE);
     // Joined at every split (C7), r is settled on both arms and supplied by
     // the join too.
-    let joined = ready(&p, &Options::default());
+    let joined = ready(
+        &p,
+        &Options {
+            branch_complete_arms: false,
+            ..Default::default()
+        },
+    );
     assert!(steps_of(joined.root()).iter().any(|s| matches!(s,
         Step::Join { supplies, .. } if supplies.contains(&key(&p, "r", &[])))));
     assert_eq!(validate_all(&p, &joined), 4);
@@ -70,6 +76,7 @@ fn a_cycle_is_closed_by_a_split_and_a_join() {
     let plan = ready(
         &p,
         &Options {
+            branch_complete_arms: false,
             join_every_split: false,
             ..Options::default()
         },
@@ -1126,6 +1133,7 @@ fn the_node_budget_covers_every_step_of_the_tree() {
         build(
             &p,
             &Options {
+                branch_complete_arms: false,
                 max_nodes,
                 ..Default::default()
             },
@@ -1135,10 +1143,17 @@ fn the_node_budget_covers_every_step_of_the_tree() {
     assert!(matches!(budget(1), Build::Ready(_)));
     // The cycle control: a join with its arm steps, and the steps after it.
     let p = loaded(CYCLE);
-    let plan = ready(&p, &Options::default());
+    let plan = ready(
+        &p,
+        &Options {
+            branch_complete_arms: false,
+            ..Default::default()
+        },
+    );
     let size = steps_of(plan.root()).len();
     for (max_nodes, fits) in [(size - 1, false), (size, true)] {
         let options = Options {
+            branch_complete_arms: false,
             max_nodes,
             ..Default::default()
         };

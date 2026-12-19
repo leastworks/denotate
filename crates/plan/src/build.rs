@@ -91,6 +91,26 @@ pub struct Options {
     /// joins only when both arms settle facts of a stuck cycle, as before,
     /// for comparisons.
     pub join_every_split: bool,
+    /// Completion plans (ask 29): a split one of whose feasible arms is
+    /// complete branches instead of joining. `false` joins it.
+    pub branch_complete_arms: bool,
+    /// Completion plans: the join's parent proof pass offers the facts one
+    /// arm settled for a proof on the parent path. `false` owes them all.
+    pub join_parent_proofs: bool,
+    /// Completion plans (ask 30): the original-witness and validation
+    /// totality checks of a proof pass are asked once over the union of
+    /// its scopes, with individual questions only where that fails.
+    /// `false` asks every scope on its own.
+    pub batch_proof_checks: bool,
+    /// Completion plans (ask 31): a locked frontier (an owed frontier fact,
+    /// no independent splitter) branches on its owner first. `false`
+    /// leaves owners to the late demand once nothing else progresses.
+    pub locked_owner_first: bool,
+    /// Completion plans (ask 32): at a locked frontier, owners that test
+    /// values of one exclusive input are grouped by what their trials
+    /// settle on the knot; the split is at a class boundary, and a class
+    /// covering every remaining outcome is released without a split.
+    pub owner_classes: bool,
     /// Completion plans: checker work one question may use across all its
     /// searches. Counted, so where a question stops does not depend on the
     /// machine; `None` leaves each search to `meaning`'s work limit alone.
@@ -152,6 +172,11 @@ impl Default for Options {
             ranking_peel: true,
             trial_cache: true,
             join_every_split: true,
+            branch_complete_arms: true,
+            join_parent_proofs: true,
+            batch_proof_checks: true,
+            locked_owner_first: true,
+            owner_classes: true,
             question_work: Some(1_000_000_000),
             classification_probe_work: 100_000_000,
             ranking_probe_work: 20_000_000,

@@ -461,7 +461,7 @@ enum Known {
     Computed,
 }
 /// The plan's computation of a fact, over inputs and settled facts.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum F {
     Const(bool),
     Read(A),
@@ -496,6 +496,12 @@ impl State {
                     .iter()
                     .all(|o| self.known[*o] == Some(Known::Computed))
         });
+        self.set_owed(owed);
+    }
+    /// Replace the owed facts: recount the owners, reopen proof failures of
+    /// components whose open heads become eligible again, and bump the tag
+    /// epoch.
+    fn set_owed(&mut self, owed: BTreeMap<A, BTreeSet<A>>) {
         let mut counts = BTreeMap::new();
         for owners in owed.values() {
             for o in owners {
@@ -512,6 +518,34 @@ impl State {
         self.owed = Rc::new(owed);
         self.owners = Rc::new(counts);
         self.tags += 1;
+    }
+    /// Ask 32: release one class of owners together. Their facts stay open,
+    /// for rules and proofs; the owners are remembered with what they
+    /// released, so a real branch on one stays available if those facts
+    /// stay open and nothing else progresses.
+    fn release(&mut self, members: &BTreeSet<A>) {
+        let mut owed = (*self.owed).clone();
+        let mut freed: BTreeMap<A, Vec<A>> = BTreeMap::new();
+        owed.retain(|a, owners| {
+            for o in owners.iter().filter(|o| members.contains(o)) {
+                freed.entry(*o).or_default().push(*a);
+            }
+            owners.retain(|o| !members.contains(o));
+            !owners.is_empty()
+        });
+        Rc::make_mut(&mut self.released).extend(freed);
+        self.set_owed(owed);
+    }
+    /// A released owner whose released facts are still open, first released
+    /// first: the late demand's last real branch after a class release.
+    fn released_owner(&self) -> Option<A> {
+        self.released
+            .iter()
+            .find(|(o, facts)| {
+                self.known[*o] == Some(Known::Computed)
+                    && facts.iter().any(|a| self.known[*a].is_none())
+            })
+            .map(|(o, _)| *o)
     }
     /// Owners with open owed facts, in the order their selectors joined.
     fn owing(&self) -> Vec<A> {
@@ -561,6 +595,8 @@ struct State {
     joined: Rc<Vec<A>>,
     /// Bumped whenever owed facts or owners change.
     tags: usize,
+    /// Owners released by class (ask 32), with the facts they owed.
+    released: Rc<Vec<(A, Vec<A>)>>,
     known: Vec<Option<Known>>,
     formula: Vec<Option<Rc<F>>>,
     /// Computed split/fix (or join selector) that established a raw input.
@@ -738,6 +774,31 @@ impl Scored {
         self
     }
 }
+/// What a locked frontier asks for (asks 31 and 32).
+enum Unlock {
+    None,
+    Released,
+    Branch(A),
+}
+/// One frontier fact as a trial arm leaves it (ask 32): its live residual
+/// rules while open, its constant, or its computation and prerequisites.
+#[derive(PartialEq)]
+enum Observed {
+    Open(Vec<Vec<(A, bool)>>),
+    Constant(bool),
+    Computed(Option<Rc<F>>, BTreeSet<AtomKey>),
+}
+/// A component whose own forcing (or single-scope discovery) supplied
+/// literals, waiting for its original-witness and totality checks.
+struct Forced {
+    key: Vec<A>,
+    targets: Vec<GroundAtom>,
+    literals: Vec<(GroundAtom, bool)>,
+    /// Discovery's agreement alone supplied the literals.
+    direct_only: bool,
+}
+/// Forced components whose checks share one union question (ask 30).
+const BATCH: usize = 64;
 /// The parent proof pass of a join (C7): offered targets, their scopes,
 /// facts proved, and time in discovery, forcing, original-witness and
 /// totality questions.
@@ -783,6 +844,9 @@ struct Flow<'e> {
     index: BTreeMap<GroundAtom, A>,
     /// Only exclusive groups of raw inputs in this verification's contract.
     exclusive: Vec<Vec<A>>,
+    /// Whether some declaration or selected assumption also requires one
+    /// member of each exclusive group (at least one).
+    covered: Vec<bool>,
     memberships: BTreeMap<A, Vec<usize>>,
     sources: Vec<RuleKey>,
     hypothesis: Option<A>,
@@ -1090,6 +1154,9 @@ impl Planner<'_> {
         // Index each partition once. A declaration and a selected assumption
         // can both constrain the same input with different grouping columns.
         let mut partitions = BTreeMap::<_, BTreeSet<Vec<usize>>>::new();
+        // Partitions some declaration or assumption also covers (at least
+        // one member), for ask 32's accounting of outcomes.
+        let mut covering = BTreeSet::new();
         for r in self.corpus.relations() {
             if let Some(c) = &r.input_cardinality {
                 if c.kind.has_uniqueness() {
@@ -1097,6 +1164,9 @@ impl Planner<'_> {
                         .entry(r.id)
                         .or_default()
                         .insert(c.group_by.clone());
+                }
+                if c.kind.has_coverage() {
+                    covering.insert((r.id, c.group_by.clone()));
                 }
             }
         }
@@ -1108,6 +1178,9 @@ impl Planner<'_> {
                     .or_default()
                     .insert(r.group_by().to_vec());
             }
+            if r.kind().has_coverage() {
+                covering.insert((r.relation(), r.group_by().to_vec()));
+            }
         }
         let mut groups = BTreeMap::new();
         for (i, fact) in facts.iter().enumerate().filter(|(_, f)| f.input) {
@@ -1116,14 +1189,17 @@ impl Planner<'_> {
                 for (partition, columns) in keys.iter().enumerate() {
                     work.tick(columns.len() + 1)?;
                     let key: Vec<_> = columns.iter().map(|c| atom.arguments[*c]).collect();
+                    let covered = covering.contains(&(atom.relation, columns.clone()));
                     groups
                         .entry((atom.relation, partition, key))
-                        .or_insert_with(Vec::new)
+                        .or_insert_with(|| (Vec::new(), covered))
+                        .0
                         .push(i);
                 }
             }
         }
-        let exclusive: Vec<_> = groups.into_values().filter(|g| g.len() > 1).collect();
+        let (exclusive, covered): (Vec<_>, Vec<_>) =
+            groups.into_values().filter(|(g, _)| g.len() > 1).unzip();
         let mut memberships = BTreeMap::<_, Vec<usize>>::new();
         for (i, members) in exclusive.iter().enumerate() {
             work.tick(members.len())?;
@@ -1145,6 +1221,7 @@ impl Planner<'_> {
             facts,
             index,
             exclusive,
+            covered,
             memberships,
             sources,
             hypothesis,
@@ -1305,6 +1382,7 @@ impl Flow<'_> {
             owners: Rc::default(),
             joined: Rc::default(),
             tags: 0,
+            released: Rc::default(),
             order: vec![],
             unrefined: vec![],
             refined: vec![],
@@ -1416,6 +1494,40 @@ impl Flow<'_> {
             // branch and without depth, also at a split limit.
             if self.bulk_fixes(&mut s, false)? {
                 continue;
+            }
+            // Ask 31: a locked frontier (owed frontier facts, no independent
+            // splitter) branches on an owner before a paused structural
+            // turn, a downstream peel or a choice under H can decide; ask 32
+            // picks the owner at a class boundary, or releases one class
+            // that covers every remaining outcome.
+            if limit.is_none() && self.options.locked_owner_first && !s.owners.is_empty() {
+                match self.unlock(&mut s)? {
+                    Unlock::None => {}
+                    Unlock::Released => continue,
+                    Unlock::Branch(owner) => match self.demand(&s, owner)? {
+                        Ok(Some(split)) => match self.take(s, steps, split, depth)? {
+                            Taken::Continue(next, more) => {
+                                s = next;
+                                steps = more;
+                                continue;
+                            }
+                            Taken::Done(block) => return Ok(block),
+                        },
+                        Ok(None) => {}
+                        Err(cause) => {
+                            let cause = self.soft(cause)?;
+                            self.record(Problem::Undecided {
+                                path: self.path_facts(&s),
+                                question: "split trial",
+                                cause,
+                            });
+                            return Ok(None);
+                        }
+                    },
+                }
+                if self.halted {
+                    return Ok(None);
+                }
             }
             // A paused sweep: a split whose arm settles facts by rules alone
             // first; otherwise the proofs resume.
@@ -1562,37 +1674,31 @@ impl Flow<'_> {
             // fixed has been discharged and scheduling resumes with it.
             if chosen.is_none() && limit.is_none() {
                 s.discharge();
-                if let Some(owner) = s.owing().first().copied() {
-                    let mut arms = [None, None];
-                    for (slot, value) in arms.iter_mut().zip([true, false]) {
-                        self.trial = true;
-                        self.full_trials += 1;
-                        let tried = self.arm(&s, owner, value);
-                        self.trial = false;
-                        if self.halted {
+                let owing = s.owing().first().copied();
+                if let Some(owner) = owing.or_else(|| s.released_owner()) {
+                    self.event(format!(
+                        "split on {} again at {}: {}",
+                        self.label(&self.facts[owner].key),
+                        self.path_label(&s),
+                        match owing {
+                            Some(_) => format!("{} facts owed", s.owners[&owner]),
+                            None => "its released facts are still open".to_string(),
+                        }
+                    ));
+                    match self.demand(&s, owner)? {
+                        Ok(split) => chosen = split,
+                        Err(cause) => {
+                            let cause = self.soft(cause)?;
+                            self.record(Problem::Undecided {
+                                path: self.path_facts(&s),
+                                question: "split trial",
+                                cause,
+                            });
                             return Ok(None);
                         }
-                        match tried? {
-                            Ok(arm) => *slot = arm,
-                            Err(cause) => {
-                                let cause = self.soft(cause)?;
-                                self.record(Problem::Undecided {
-                                    path: self.path_facts(&s),
-                                    question: "split trial",
-                                    cause,
-                                });
-                                return Ok(None);
-                            }
-                        }
                     }
-                    if arms.iter().any(Option::is_some) {
-                        self.event(format!(
-                            "split on {} again at {}: {} facts owed",
-                            self.label(&self.facts[owner].key),
-                            self.path_label(&s),
-                            s.owners[&owner]
-                        ));
-                        chosen = Some((owner, arms));
+                    if self.halted {
+                        return Ok(None);
                     }
                 }
             }
@@ -1759,6 +1865,9 @@ impl Flow<'_> {
             None
         } else if rejects {
             Some("an arm rejects".to_string())
+        } else if self.options.branch_complete_arms && feasible.iter().any(|a| a.state.open == 0) {
+            // Ask 29: a complete arm is a leaf and has nothing to share.
+            Some("an arm is complete".to_string())
         } else if !self.options.join_every_split && both_cyclic.is_empty() {
             Some("no stuck cycle settled on both arms (joins of every split off)".to_string())
         } else {
@@ -1829,7 +1938,12 @@ impl Flow<'_> {
             let before = self.asked.clone();
             let started = Instant::now();
             let mut stats = JoinProofs::default();
-            let pass = self.prove_at_join(&parent, &mut s, &mut steps, &one_sided, &mut stats);
+            // With parent proofs off, every fact one arm settled is owed.
+            let pass = if self.options.join_parent_proofs {
+                self.prove_at_join(&parent, &mut s, &mut steps, &one_sided, &mut stats)
+            } else {
+                Ok(())
+            };
             let elapsed = started.elapsed();
             let JoinProofs {
                 eligible,
@@ -1841,14 +1955,16 @@ impl Flow<'_> {
                 self.asked.get(q).copied().unwrap_or(0) - before.get(q).copied().unwrap_or(0)
             };
             let questions = format!(
-                "discovery {} ({:.2}s), forcing {} ({:.2}s), original witness {} ({:.2}s), totality {} ({:.2}s)",
+                "discovery {} ({:.2}s), forcing {} ({:.2}s), original witness {} + {} union ({:.2}s), totality {} + {} union ({:.2}s)",
                 asked("plan_forced (discovery)"),
                 spent[0].as_secs_f64(),
                 asked("plan_forced"),
                 spent[1].as_secs_f64(),
                 asked("plan_exists (original witness)"),
+                asked("plan_exists (original witness, union)"),
                 spent[2].as_secs_f64(),
                 asked("plan_total"),
+                asked("plan_total (union)"),
                 spent[3].as_secs_f64()
             );
             // A limit, stop or lowering violation during the pass still
@@ -3797,6 +3913,11 @@ impl Flow<'_> {
         };
         let mut progress = false;
         let mut asked = vec![];
+        let mut pause = false;
+        // Components whose own forcing or single-scope discovery supplied
+        // literals; their witness and totality checks are asked together
+        // (ask 30) before anything is installed.
+        let mut pending: Vec<Forced> = vec![];
         for key in groups {
             if key.iter().any(|a| s.known[*a].is_some()) {
                 continue;
@@ -3807,7 +3928,7 @@ impl Flow<'_> {
                 continue;
             }
             if self.swept() {
-                s.paused = !progress;
+                pause = true;
                 break;
             }
             let (direct, open): (Vec<(GroundAtom, bool)>, Vec<A>) = match &discovered {
@@ -3851,6 +3972,7 @@ impl Flow<'_> {
                 continue;
             }
             let targets = self.grounds(&key);
+            let direct_only = open.is_empty();
             let mut forced = direct;
             if !open.is_empty() {
                 self.ask("plan_forced", s)?;
@@ -3886,81 +4008,40 @@ impl Flow<'_> {
                 s.failed.insert(key, Unsettled::Unforced);
                 continue;
             }
-            // Forcing and discovery on the substituted equations cover every
-            // original interpretation, but their models may be the reduced
-            // family's only: one original interpretation must exist.
-            if let Err(why) =
-                self.original_witness(s, &path, &targets, &assumed, PlanHypothesis::Omitted)?
-            {
-                s.failed.insert(key, why);
-                continue;
-            }
-            // Totality in the component's scope is the lowering's promise:
-            // trusted, or verified with lowering validation, where a
-            // counterexample stops the build.
-            let validated = self.options.validate_lowering;
-            if validated {
-                self.ask("plan_total", s)?;
-                self.asked_about("plan_total", key.iter().map(|a| (*a, None)).collect());
-                match self.questions().plan_total(
-                    &path,
-                    &targets,
-                    &assumed,
-                    PlanHypothesis::Omitted,
-                    &self.check_options(),
-                )? {
-                    Search::None => {}
-                    Search::Exists(w) => {
-                        let mut literals = vec![];
-                        for (atom, value) in &forced {
-                            literals.push((self.facts[self.index(atom)?].key.clone(), *value));
-                        }
-                        self.violated_promise(s, "ordinary totality", literals, w);
-                        return Ok(Ok(false));
-                    }
-                    // Unverified: the candidate is not installed.
-                    Search::Inconclusive(c) => {
-                        let c = self.soft(c)?;
-                        s.failed.insert(key, Unsettled::Inconclusive(c));
-                        continue;
-                    }
-                    Search::NotAnalysed => unreachable!(),
-                }
-            }
-            // Settled facts are implied by the path and its choices, so the
-            // other components' proofs in this pass stay valid.
-            if open.is_empty() {
-                let mut names: Vec<String> = forced
-                    .iter()
-                    .take(8)
-                    .map(|(atom, _)| match self.index.get(atom) {
-                        Some(i) => self.label(&self.facts[*i].key),
-                        None => format!("{atom:?}"),
-                    })
-                    .collect();
-                if forced.len() > 8 {
-                    names.push("…".into());
-                }
-                self.event(format!(
-                    "installed at {} over {}: {} facts agreed by discovery, no forcing question: {}",
-                    self.path_label(s),
-                    if focus { "the frontier" } else { "every open fact" },
-                    forced.len(),
-                    names.join(", ")
-                ));
-            }
-            for (atom, value) in forced {
-                let a = self.index(&atom)?;
-                if s.known[a].is_none() {
-                    self.settle_proved(s, a, value, false, !validated, steps);
-                }
-            }
-            progress = true;
+            pending.push(Forced {
+                key,
+                targets,
+                literals: forced,
+                direct_only,
+            });
             // A downstream turn ends at its first progress: rules settle
-            // what follows, and the frontier is scheduled again.
-            if frontier && !focus {
-                break;
+            // what follows, and the frontier is scheduled again. Without
+            // batching, each component is checked and installed at once.
+            let downstream = frontier && !focus;
+            if downstream || !self.options.batch_proof_checks || pending.len() >= BATCH {
+                let Some(installed) = self.flush(
+                    s,
+                    steps,
+                    &path,
+                    &assumed,
+                    std::mem::take(&mut pending),
+                    focus,
+                )?
+                else {
+                    return Ok(Ok(false));
+                };
+                progress |= installed;
+                if installed && downstream {
+                    break;
+                }
             }
+        }
+        let Some(installed) = self.flush(s, steps, &path, &assumed, pending, focus)? else {
+            return Ok(Ok(false));
+        };
+        progress |= installed;
+        if pause {
+            s.paused = !progress;
         }
         self.asked_event("proofs", focus, s, &asked);
         Ok(Ok(progress))
@@ -5574,6 +5655,194 @@ impl Flow<'_> {
             settled,
         })))
     }
+    /// Install the forced components of a proof sweep that pass their
+    /// checks, in stable order and in bounded batches; record why the
+    /// others stay open. `None`: a confirmed lowering violation stopped the
+    /// build. Forcing and discovery on the substituted equations cover every
+    /// original interpretation, but their models may be the reduced family's
+    /// only, so one original interpretation must exist; totality in each
+    /// component's scope is the lowering's promise, trusted or verified.
+    fn flush(
+        &mut self,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+        path: &PlanPath,
+        assumed: &[(GroundAtom, bool)],
+        pending: Vec<Forced>,
+        focus: bool,
+    ) -> Result<Option<bool>> {
+        let validated = self.options.validate_lowering;
+        let mut installed = false;
+        for chunk in pending.chunks(BATCH) {
+            let Some(checked) = self.confirm(s, path, assumed, chunk, &mut [Duration::ZERO; 4])?
+            else {
+                return Ok(None);
+            };
+            for (entry, why) in chunk.iter().zip(checked) {
+                if let Err(why) = why {
+                    s.failed.insert(entry.key.clone(), why);
+                    continue;
+                }
+                // Settled facts are implied by the path and its choices, so
+                // the other components' proofs in this pass stay valid.
+                if entry.direct_only {
+                    let mut names: Vec<String> = entry
+                        .literals
+                        .iter()
+                        .take(8)
+                        .map(|(atom, _)| match self.index.get(atom) {
+                            Some(i) => self.label(&self.facts[*i].key),
+                            None => format!("{atom:?}"),
+                        })
+                        .collect();
+                    if entry.literals.len() > 8 {
+                        names.push("…".into());
+                    }
+                    self.event(format!(
+                        "installed at {} over {}: {} facts agreed by discovery, no forcing question: {}",
+                        self.path_label(s),
+                        if focus { "the frontier" } else { "every open fact" },
+                        entry.literals.len(),
+                        names.join(", ")
+                    ));
+                }
+                for (atom, value) in &entry.literals {
+                    let a = self.index(atom)?;
+                    if s.known[a].is_none() {
+                        self.settle_proved(s, a, *value, false, !validated, steps);
+                    }
+                }
+                installed = true;
+            }
+        }
+        Ok(Some(installed))
+    }
+    /// Check forced components before installation: an original witness
+    /// (with precedence constants substituted) and, with lowering
+    /// validation, totality in each component's scope. With
+    /// `batch_proof_checks` (ask 30), each check is asked once over the
+    /// union of the scopes first. A model of the union restricts to a model
+    /// of every member scope, and union totality on an input gives each
+    /// member a model there; an empty union, a union gap or a cutoff only
+    /// sends the members to their own questions, since adding equations can
+    /// remove models. Forcing itself stays per scope. Returns each
+    /// component's result, or `None` once a confirmed individual totality
+    /// gap has stopped the build.
+    fn confirm(
+        &mut self,
+        s: &State,
+        path: &PlanPath,
+        assumed: &[(GroundAtom, bool)],
+        pending: &[Forced],
+        spent: &mut [Duration; 4],
+    ) -> Result<Option<Vec<std::result::Result<(), Unsettled>>>> {
+        let mut out: Vec<std::result::Result<(), Unsettled>> =
+            pending.iter().map(|_| Ok(())).collect();
+        let union = |members: &[&Forced]| {
+            let mut seen = BTreeSet::new();
+            members
+                .iter()
+                .flat_map(|f| f.targets.iter())
+                .filter(|t| seen.insert((*t).clone()))
+                .cloned()
+                .collect::<Vec<GroundAtom>>()
+        };
+        let batch = self.options.batch_proof_checks;
+        if self.values.is_some() {
+            let mut shared = false;
+            if batch && pending.len() > 1 {
+                let scope = union(&pending.iter().collect::<Vec<_>>());
+                self.ask("plan_exists (original witness, union)", s)?;
+                let clock = Instant::now();
+                let found =
+                    self.questions()
+                        .plan_exists(path, &scope, assumed, PlanHypothesis::Omitted);
+                spent[2] += clock.elapsed();
+                match found? {
+                    Search::Exists(_) => shared = true,
+                    Search::None => {}
+                    Search::Inconclusive(c) => {
+                        self.soft(c)?;
+                    }
+                    Search::NotAnalysed => unreachable!(),
+                }
+            }
+            if !shared {
+                for (entry, slot) in pending.iter().zip(out.iter_mut()) {
+                    let clock = Instant::now();
+                    let witnessed = self.original_witness(
+                        s,
+                        path,
+                        &entry.targets,
+                        assumed,
+                        PlanHypothesis::Omitted,
+                    );
+                    spent[2] += clock.elapsed();
+                    *slot = witnessed?;
+                }
+            }
+        }
+        if self.options.validate_lowering {
+            let alive: Vec<usize> = (0..pending.len()).filter(|i| out[*i].is_ok()).collect();
+            let mut shared = false;
+            if batch && alive.len() > 1 {
+                let scope = union(&alive.iter().map(|i| &pending[*i]).collect::<Vec<_>>());
+                self.ask("plan_total (union)", s)?;
+                let clock = Instant::now();
+                let total = self.questions().plan_total(
+                    path,
+                    &scope,
+                    assumed,
+                    PlanHypothesis::Omitted,
+                    &self.check_options(),
+                );
+                spent[3] += clock.elapsed();
+                let total = total?;
+                match total {
+                    Search::None => shared = true,
+                    Search::Exists(_) => {}
+                    Search::Inconclusive(c) => {
+                        self.soft(c)?;
+                    }
+                    Search::NotAnalysed => unreachable!(),
+                }
+            }
+            if !shared {
+                for i in alive {
+                    let entry = &pending[i];
+                    self.ask("plan_total", s)?;
+                    self.asked_about("plan_total", entry.key.iter().map(|a| (*a, None)).collect());
+                    let clock = Instant::now();
+                    let total = self.questions().plan_total(
+                        path,
+                        &entry.targets,
+                        assumed,
+                        PlanHypothesis::Omitted,
+                        &self.check_options(),
+                    );
+                    spent[3] += clock.elapsed();
+                    let total = total?;
+                    match total {
+                        Search::None => {}
+                        Search::Exists(w) => {
+                            let mut literals = vec![];
+                            for (atom, value) in &entry.literals {
+                                literals.push((self.facts[self.index(atom)?].key.clone(), *value));
+                            }
+                            self.violated_promise(s, "ordinary totality", literals, w);
+                            return Ok(None);
+                        }
+                        // Unverified: the candidate is not installed.
+                        Search::Inconclusive(c) => {
+                            out[i] = Err(Unsettled::Inconclusive(self.soft(c)?));
+                        }
+                        Search::NotAnalysed => unreachable!(),
+                    }
+                }
+            }
+        }
+        Ok(Some(out))
+    }
     /// C7: each fact settled on one arm of a join only is offered once for an
     /// ordinary proof on the parent path (`parent`, before the split: no value
     /// of the selector, no child choice, evidence or input refinement), in
@@ -5660,7 +5929,7 @@ impl Flow<'_> {
             )
         };
         let single = groups.len() == 1;
-        let validated = self.options.validate_lowering;
+        let mut pending: Vec<Forced> = vec![];
         for key in &groups {
             let open: Vec<A> = key
                 .iter()
@@ -5711,53 +5980,392 @@ impl Flow<'_> {
             if forced.is_empty() {
                 continue;
             }
-            let clock = Instant::now();
-            let witnessed =
-                self.original_witness(parent, &path, &targets, &assumed, PlanHypothesis::Omitted);
-            stats.spent[2] += clock.elapsed();
-            let witnessed = witnessed?;
-            if witnessed.is_err() {
-                continue;
-            }
-            if validated {
-                self.ask("plan_total", parent)?;
-                self.asked_about("plan_total", key.iter().map(|a| (*a, None)).collect());
-                let clock = Instant::now();
-                let total = self.questions().plan_total(
-                    &path,
-                    &targets,
-                    &assumed,
-                    PlanHypothesis::Omitted,
-                    &self.check_options(),
-                );
-                stats.spent[3] += clock.elapsed();
-                let total = total?;
-                match total {
-                    Search::None => {}
-                    Search::Exists(w) => {
-                        let mut literals = vec![];
-                        for (atom, value) in &forced {
-                            literals.push((self.facts[self.index(atom)?].key.clone(), *value));
-                        }
-                        self.violated_promise(parent, "ordinary totality", literals, w);
-                        return Ok(());
-                    }
-                    Search::Inconclusive(c) => {
-                        self.soft(c)?;
-                        continue;
-                    }
-                    Search::NotAnalysed => unreachable!(),
+            pending.push(Forced {
+                key: key.clone(),
+                targets,
+                literals: forced,
+                direct_only: false,
+            });
+            // Without batching, each scope is checked and installed at once;
+            // with it, each full batch as it fills.
+            if !self.options.batch_proof_checks || pending.len() >= BATCH {
+                if !self.install_at_join(parent, s, steps, &path, &assumed, &pending, stats)? {
+                    return Ok(());
                 }
+                pending.clear();
             }
-            for (atom, value) in forced {
-                let a = self.index(&atom)?;
-                if s.known[a].is_none() {
-                    self.settle_proved_from(s, Some(parent), a, value, false, !validated, steps);
-                    stats.proved += 1;
+        }
+        // The witness and totality checks of the forced scopes, batched
+        // (ask 30); installation in stable order with the parent's
+        // prerequisites.
+        self.install_at_join(parent, s, steps, &path, &assumed, &pending, stats)?;
+        Ok(())
+    }
+    /// Check forced scopes of a join's parent pass and install those that
+    /// pass, with the parent's prerequisites. `false`: a confirmed lowering
+    /// violation stopped the build.
+    #[allow(clippy::too_many_arguments)]
+    fn install_at_join(
+        &mut self,
+        parent: &State,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+        path: &PlanPath,
+        assumed: &[(GroundAtom, bool)],
+        pending: &[Forced],
+        stats: &mut JoinProofs,
+    ) -> Result<bool> {
+        let validated = self.options.validate_lowering;
+        for chunk in pending.chunks(BATCH) {
+            let Some(checked) = self.confirm(parent, path, assumed, chunk, &mut stats.spent)?
+            else {
+                return Ok(false);
+            };
+            for (entry, why) in chunk.iter().zip(checked) {
+                if why.is_err() {
+                    continue;
+                }
+                for (atom, value) in &entry.literals {
+                    let a = self.index(atom)?;
+                    if s.known[a].is_none() {
+                        self.settle_proved_from(
+                            s,
+                            Some(parent),
+                            a,
+                            *value,
+                            false,
+                            !validated,
+                            steps,
+                        );
+                        stats.proved += 1;
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(true)
+    }
+    /// An owner branched on again (C7): its full trial arms for an ordinary
+    /// branch, which `take` does not join on a selector joined before.
+    /// `Ok(None)`: no arm is reachable.
+    #[allow(clippy::type_complexity)]
+    fn demand(
+        &mut self,
+        s: &State,
+        owner: A,
+    ) -> Result<std::result::Result<Option<(A, [Option<Arm>; 2])>, Inconclusive>> {
+        let mut arms = [None, None];
+        for (slot, value) in arms.iter_mut().zip([true, false]) {
+            self.trial = true;
+            self.full_trials += 1;
+            let tried = self.arm(s, owner, value);
+            self.trial = false;
+            if self.halted {
+                return Ok(Ok(None));
+            }
+            match tried? {
+                Ok(arm) => *slot = arm,
+                Err(cause) => return Ok(Err(cause)),
+            }
+        }
+        Ok(Ok(arms
+            .iter()
+            .any(Option::is_some)
+            .then_some((owner, arms))))
+    }
+    /// Ask 31: a locked frontier has an open owed fact, an owner of one that
+    /// is still computed, and no independent eligible computed splitter on
+    /// its turn, before any cap (owners do not count). Its owners rank by
+    /// the distinct open owed frontier facts each owns, ties in join order.
+    /// Ask 32 then decides between them by class, or releases one.
+    fn unlock(&mut self, s: &mut State) -> Result<Unlock> {
+        s.discharge();
+        let frontier = self.frontier_facts(s)?;
+        let owed: Vec<A> = frontier
+            .iter()
+            .copied()
+            .filter(|a| s.known[*a].is_none() && s.owed.contains_key(a))
+            .collect();
+        if owed.is_empty() {
+            return Ok(Unlock::None);
+        }
+        let mut counts = BTreeMap::<A, usize>::new();
+        for a in &owed {
+            for o in &s.owed[a] {
+                if s.known[*o] == Some(Known::Computed) {
+                    *counts.entry(*o).or_default() += 1;
+                }
+            }
+        }
+        if counts.is_empty() {
+            return Ok(Unlock::None);
+        }
+        let heads: Vec<A> = frontier.iter().copied().collect();
+        let (splitters, _) = self.split_weights(s, &heads, &BTreeSet::new())?;
+        if !splitters.is_empty() {
+            return Ok(Unlock::None);
+        }
+        let order = |o: &A| s.joined.iter().position(|j| j == o).unwrap_or(usize::MAX);
+        let mut owners: Vec<(A, usize)> = counts.into_iter().collect();
+        owners.sort_by_key(|(o, n)| (std::cmp::Reverse(*n), order(o)));
+        let (first, n) = owners[0];
+        let names = |list: &mut dyn Iterator<Item = String>| {
+            let all: Vec<String> = list.collect();
+            let mut shown: Vec<String> = all.iter().take(8).cloned().collect();
+            if all.len() > 8 {
+                shown.push(format!("… {} more", all.len() - 8));
+            }
+            shown.join(", ")
+        };
+        let facts = names(&mut owed.iter().map(|a| self.label(&self.facts[*a].key)));
+        let by = names(
+            &mut owners
+                .iter()
+                .map(|(o, k)| format!("{} {k}", self.label(&self.facts[*o].key))),
+        );
+        self.event(format!(
+            "locked frontier at {}: {} facts, {} owed; {} owes {n} (owed: {facts}; owners: {by})",
+            self.path_label(s),
+            frontier.len(),
+            owed.len(),
+            self.label(&self.facts[first].key)
+        ));
+        if !self.options.owner_classes {
+            return Ok(Unlock::Branch(first));
+        }
+        let lock: Vec<A> = owners.iter().map(|(o, _)| *o).collect();
+        self.classes(s, &frontier, &lock)
+    }
+    /// The residual guard G when the live definition has the form
+    /// value(column) = input(column) AND G. The owner tests that same input.
+    fn value_projection_guard(
+        &self,
+        s: &State,
+        head: A,
+        owner: A,
+        input: A,
+    ) -> Option<BTreeSet<Vec<(A, bool)>>> {
+        let mut clauses = BTreeSet::new();
+        for (body, _) in &self.facts[head].rules {
+            if self.dead(s, body) {
+                continue;
+            }
+            let mut literals: BTreeSet<_> = body.iter().copied().collect();
+            if literals.iter().any(|(b, p)| literals.contains(&(*b, !*p))) {
+                continue;
+            }
+            if !literals.contains(&(owner, true)) && !literals.contains(&(input, true)) {
+                return None;
+            }
+            literals.remove(&(owner, true));
+            literals.remove(&(input, true));
+            literals.retain(|(b, _)| !matches!(s.known[*b], Some(Known::Constant(_))));
+            clauses.insert(literals.into_iter().collect());
+        }
+        (!clauses.is_empty()).then_some(clauses)
+    }
+    /// Ask 32: among the lock's owners (ranked, `lock[0]` first), those that
+    /// test values of the exclusive input `lock[0]` tests, each equivalent
+    /// to one value on this path. Every outcome still possible for that
+    /// input must be one of those values: otherwise (a value with no owner
+    /// at this lock, or no value at all on an uncovered input) `lock[0]` is
+    /// branched on as in ask 31. Each value owner's true arm is tried by
+    /// rules alone, and the arms are compared on the frontier's facts other
+    /// than the field's own value projections. Their common guards stay
+    /// in the comparison. Owners with equal rows
+    /// form a class. A single class is released together, with no branch;
+    /// otherwise the branch is at a class boundary: a singleton class
+    /// first, else the smallest class's first owner.
+    fn classes(&mut self, s: &mut State, frontier: &BTreeSet<A>, lock: &[A]) -> Result<Unlock> {
+        let first = lock[0];
+        // The owner's value: a raw input it requires when true and excludes
+        // when false, in an exclusive group.
+        let value = |this: &mut Self, o: A| -> Result<Option<(A, usize)>> {
+            let yes = this.implied_inputs(s, o, true)?;
+            let no = this.implied_inputs(s, o, false)?;
+            let mut found = vec![];
+            for (x, v) in &yes {
+                if *v && no.contains(&(*x, false)) {
+                    for g in this.memberships.get(x).into_iter().flatten() {
+                        found.push((*x, *g));
+                    }
+                }
+            }
+            Ok((found.len() == 1).then(|| found[0]))
+        };
+        let Some((_, group)) = value(self, first)? else {
+            return Ok(Unlock::Branch(first));
+        };
+        // The family: the lock's owners that are value tests of that group.
+        let mut family: Vec<(A, A)> = vec![];
+        for &o in lock {
+            if let Some((x, g)) = value(self, o)? {
+                if g == group {
+                    family.push((o, x));
+                }
+            }
+        }
+        // Every outcome still possible: each member value not yet false, and
+        // no value at all unless the group is covered.
+        let possible: Vec<A> = self.exclusive[group]
+            .iter()
+            .copied()
+            .filter(|x| s.known[*x] != Some(Known::Constant(false)))
+            .collect();
+        let accounted = self.covered[group]
+            && possible
+                .iter()
+                .all(|x| family.iter().any(|(_, fx)| fx == x));
+        if !accounted {
+            return Ok(Unlock::Branch(first));
+        }
+        // A value's distinguishing constants: its input's arguments where the
+        // family's inputs differ.
+        let arguments: Vec<_> = family
+            .iter()
+            .map(|(_, x)| self.facts[*x].ground.arguments.clone())
+            .collect();
+        let distinct: Vec<usize> = (0..arguments.first().map_or(0, |a| a.len()))
+            .filter(|i| arguments.iter().any(|a| a.get(*i) != arguments[0].get(*i)))
+            .collect();
+        // A matching tuple is only a candidate. Each counterpart must have
+        // the same complete guard after its own positive value test is removed.
+        let projection = |c: A, member: usize| {
+            let atom = &self.facts[c].ground;
+            let names = distinct
+                .iter()
+                .any(|i| atom.arguments.contains(&arguments[member][*i]));
+            if !names {
+                return None;
+            }
+            let (owner, input) = family[member];
+            let guard = self.value_projection_guard(s, c, owner, input)?;
+            for (w, &(other_owner, other_input)) in family.iter().enumerate() {
+                if w == member {
+                    continue;
+                }
+                let substituted = GroundAtom::new(
+                    atom.relation,
+                    atom.arguments.iter().map(|a| {
+                        distinct
+                            .iter()
+                            .find(|i| arguments[member][**i] == *a)
+                            .map_or(*a, |i| arguments[w][*i])
+                    }),
+                );
+                let counterpart = *self.index.get(&substituted)?;
+                if self.value_projection_guard(s, counterpart, other_owner, other_input)? != guard {
+                    return None;
+                }
+            }
+            Some(guard)
+        };
+        let mut columns = BTreeSet::new();
+        for &c in frontier {
+            if Some(c) != self.hypothesis && !self.facts[c].precedence && !self.facts[c].event {
+                if let Some(guard) = (0..family.len()).find_map(|m| projection(c, m)) {
+                    // A shared guard can itself distinguish two arms.
+                    columns.extend(guard.into_iter().flatten().map(|(b, _)| b));
+                    continue;
+                }
+            }
+            columns.insert(c);
+        }
+        let mut rows: Vec<(A, Vec<Observed>)> = vec![];
+        for (o, _) in &family {
+            let mut t = s.clone();
+            self.apply_outcome(&mut t, *o, true)?;
+            let mut pending = vec![];
+            self.refine(&mut t, &mut pending, &mut |work, n| work.tick(n))?;
+            let mut steps = vec![];
+            self.evaluate_from(&mut t, pending, &mut steps, |work, n| work.tick(n))?;
+            let prerequisites: BTreeMap<AtomKey, BTreeSet<AtomKey>> = steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Compute {
+                        fact,
+                        prerequisites,
+                        ..
+                    } => Some((fact.clone(), prerequisites.clone())),
+                    _ => None,
+                })
+                .collect();
+            self.work.tick(columns.len())?;
+            let row = columns
+                .iter()
+                .map(|c| match t.known[*c] {
+                    None => Observed::Open(
+                        self.facts[*c]
+                            .rules
+                            .iter()
+                            .filter(|(body, _)| !self.dead(&t, body))
+                            .map(|(body, _)| {
+                                body.iter()
+                                    .copied()
+                                    .filter(|(b, _)| {
+                                        !matches!(t.known[*b], Some(Known::Constant(_)))
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    ),
+                    Some(Known::Constant(v)) => Observed::Constant(v),
+                    Some(Known::Computed) => Observed::Computed(
+                        t.formula[*c].clone(),
+                        prerequisites
+                            .get(&self.facts[*c].key)
+                            .cloned()
+                            .unwrap_or_default(),
+                    ),
+                })
+                .collect();
+            rows.push((*o, row));
+        }
+        // Classes of equal rows, in owner order.
+        let mut classes: Vec<(Vec<A>, &Vec<Observed>)> = vec![];
+        for (o, row) in &rows {
+            match classes.iter_mut().find(|(_, r)| *r == row) {
+                Some((members, _)) => members.push(*o),
+                None => classes.push((vec![*o], row)),
+            }
+        }
+        let names = |this: &Self, members: &[A]| {
+            members
+                .iter()
+                .map(|o| this.label(&this.facts[*o].key))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let shown: Vec<String> = classes
+            .iter()
+            .map(|(m, _)| format!("{{{}}}", names(self, m)))
+            .collect();
+        if classes.len() == 1 {
+            let members: BTreeSet<A> = classes[0].0.iter().copied().collect();
+            self.event(format!(
+                "owner classes at {}: {}; one class covers every outcome: released",
+                self.path_label(s),
+                shown.join(" ")
+            ));
+            s.release(&members);
+            return Ok(Unlock::Released);
+        }
+        if classes.len() < 2 {
+            return Ok(Unlock::Branch(first));
+        }
+        let (owner, how) = match classes.iter().find(|(m, _)| m.len() == 1) {
+            Some((m, _)) => (m[0], "a singleton class"),
+            None => {
+                let smallest = classes.iter().min_by_key(|(m, _)| m.len()).unwrap();
+                (smallest.0[0], "the smallest class, one owner at a time")
+            }
+        };
+        self.event(format!(
+            "owner classes at {}: {}; branch on {} ({how})",
+            self.path_label(s),
+            shown.join(" "),
+            self.label(&self.facts[owner].key)
+        ));
+        Ok(Unlock::Branch(owner))
     }
     /// An arm's steps that the supplied heads need, in their order; arm
     /// private intermediates included.

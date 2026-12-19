@@ -499,6 +499,7 @@ fn a_limit_reports_the_branch_of_the_question_it_stopped() {
     let mut arms = vec![];
     for cap in 3..12 {
         let options = Options {
+            branch_complete_arms: false,
             classification_probe: Some(0),
             max_oracle_calls: Some(cap),
             ..Default::default()
@@ -693,6 +694,7 @@ fn join_with_one_certified_arm(extra: &str, h_false_arm: &str) -> String {
 fn a_join_owes_existence_for_its_arms_before_a_later_choice() {
     let p = loaded(&join_with_one_certified_arm("", ""));
     let options = Options {
+        branch_complete_arms: false,
         validate_lowering: true,
         hypothesis_settles: Some([key(&p, "d", &[]).relation].into()),
         ..deferred()
@@ -728,6 +730,7 @@ fn a_join_owes_existence_for_its_arms_before_a_later_choice() {
     // regions asked. Joining stuck cycles only, the trace covers one.
     let (x, z) = (ground(&p, "x", &[]), ground(&p, "z", &[]));
     let joined = Options {
+        branch_complete_arms: false,
         hypothesis_settles: Some([key(&p, "d", &[]).relation].into()),
         ..deferred()
     };
@@ -741,6 +744,7 @@ fn a_join_owes_existence_for_its_arms_before_a_later_choice() {
         "{problems:#?}\n{events:?}"
     );
     let options = Options {
+        branch_complete_arms: false,
         join_every_split: false,
         ..joined
     };
@@ -936,8 +940,8 @@ fn a_stop_reports_its_own_question_and_current_progress() {
             .unwrap_or_else(|| panic!("{events:?}"));
         assert!(incomplete.what.contains(at), "{cap}: {incomplete:?}");
     }
-    // Four facts proved one by one (forcing and validated totality): the
-    // stop counts every proof so far.
+    // Four facts proved one by one (forcing and validated totality, each on
+    // its own scope): the stop counts every proof so far.
     let mut source = format!("relation h(); h(); {V}");
     for i in 0..4 {
         source.push_str(&format!(
@@ -948,8 +952,29 @@ fn a_stop_reports_its_own_question_and_current_progress() {
     let options = Options {
         max_oracle_calls: Some(8),
         validate_lowering: true,
+        batch_proof_checks: false,
         ..deferred()
     };
+    // With totality asked once over the four scopes (ask 30), the same
+    // allowance finishes.
+    let batched = Options {
+        batch_proof_checks: true,
+        ..options.clone()
+    };
+    let (_, events) = built(&p, &batched, Default::default());
+    assert!(
+        !events.iter().any(|e| e.what.starts_with("stopped:")),
+        "{events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|e| e.what.strip_prefix("done: "))
+            .map(|d| d.contains("\"plan_total (union)\": 1"))
+            .collect::<Vec<_>>(),
+        [true],
+        "{events:?}"
+    );
     let (_, events) = built(&p, &options, Default::default());
     let stop = stop(&events);
     assert!(

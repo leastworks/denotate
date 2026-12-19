@@ -300,6 +300,28 @@ both arms and on one, the proof targets, scopes, proofs and owed facts, and the
 questions it asked with their time. `join_every_split = false` joins only when
 both arms settle facts of a stuck cycle, as before, for comparisons.
 
+A split one of whose feasible arms is complete branches instead (the arm is a
+leaf with nothing to share; `branch_complete_arms`). The parent proof pass can
+be turned off (`join_parent_proofs`), owing every one-sided fact. A proof
+pass, at a join or in an ordinary sweep, asks its original-witness and
+validation totality checks once over the union of the forced scopes: a model
+of the union restricts to a model of each scope, and union totality on an input
+gives each scope a model there. An empty union, a union gap or a cutoff sends
+each scope to its own question, so a violation is reported only on an
+individual gap; forcing stays per scope (`batch_proof_checks`). A frontier is
+locked when an open frontier fact is owed, its owner is still computed, and
+no other eligible computed premise of the frontier's live rules can be split
+on. A locked frontier branches on the owner owing the most owed frontier
+facts, ties in join order, before a paused turn, a downstream peel or a choice
+under H (`locked_owner_first`). When that owner tests a value of an exclusive
+input, the owners testing that input's values are tried by rules alone and
+compared on the frontier's facts. A family of value facts may be left out
+when every member's live definition requires its corresponding positive value
+test and the remaining rule bodies agree across the family. Their common
+guards, the hypothesis, events and precedence facts stay in the comparison. A class covering
+every outcome still possible is released together, with no branch; otherwise
+the branch is at a class boundary, a single owner first (`owner_classes`).
+
 **Constants reach computed facts.** A split outcome or a fix can make a fact
 that was already computed constant on its path. Its computed readers are then
 rechecked through their saved computations, to a fixed point. A reader whose

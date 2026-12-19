@@ -641,6 +641,7 @@ fn a_wait_private_to_one_join_arm_must_be_computed_in_the_continuation() {
         let plan = ready(
             &p,
             &Options {
+                branch_complete_arms: false,
                 validate_lowering,
                 join_every_split: false,
                 ..Default::default()
@@ -672,6 +673,7 @@ fn a_wait_private_to_one_join_arm_must_be_computed_in_the_continuation() {
         let plan = ready(
             &p,
             &Options {
+                branch_complete_arms: false,
                 validate_lowering,
                 ..Default::default()
             },
@@ -1441,12 +1443,14 @@ fn a_split_after_a_join_folds_the_joined_values_through_their_selector() {
     let joined = ready(
         &p,
         &Options {
+            branch_complete_arms: false,
             max_split_candidates: 1,
             ..Default::default()
         },
     );
     assert_eq!(validate_all(&p, &joined), 8);
     let options = Options {
+        branch_complete_arms: false,
         max_split_candidates: 1,
         join_every_split: false,
         ..Default::default()
@@ -1520,8 +1524,21 @@ fn a_value_every_arm_refines_alike_stays_constant_after_the_join() {
     // Joined at every split (C7) the plan replays too; t is then supplied
     // by the join. The assertions below follow the join of the stuck cycle
     // alone, whose continuation computes t.
-    assert_eq!(validate_all(&p, &ready(&p, &Options::default())), 8);
+    assert_eq!(
+        validate_all(
+            &p,
+            &ready(
+                &p,
+                &Options {
+                    branch_complete_arms: false,
+                    ..Default::default()
+                }
+            )
+        ),
+        8
+    );
     let branching = Options {
+        branch_complete_arms: false,
         join_every_split: false,
         ..Default::default()
     };
@@ -1899,6 +1916,7 @@ fn a_completion_plan_has_no_default_split_count() {
     // Without joins of every split, each arm splits on the next cycle.
     let p = eight_wait_cycles();
     let branching = Options {
+        branch_complete_arms: false,
         join_every_split: false,
         ..Default::default()
     };
@@ -1910,12 +1928,19 @@ fn a_completion_plan_has_no_default_split_count() {
     assert_eq!(validate_all(&p, &plan), 512);
     // A count equal to the bound on a finished build is success.
     let exact = Options {
+        branch_complete_arms: false,
         max_splits: Some(255),
         ..branching
     };
     assert!(matches!(build_with_events(&p, &exact).0, Build::Ready(_)));
     // Joined (C7), each cycle is planned once, one after the other.
-    let (build, events) = build_with_events(&p, &Options::default());
+    let (build, events) = build_with_events(
+        &p,
+        &Options {
+            branch_complete_arms: false,
+            ..Default::default()
+        },
+    );
     let Build::Ready(plan) = build else {
         panic!("{build:#?}\n{events:#?}")
     };
@@ -2189,9 +2214,11 @@ fn local_case_splits_are_joined_and_the_rest_is_planned_once() {
     let Build::Ready(joined) = build else {
         panic!("{build:#?}\n{events:#?}")
     };
-    assert_eq!(leaves(joined.root()), 1, "{}", outline(joined.root()));
+    // The last split's arms are complete (ask 29): it branches, so the
+    // joined plan ends in two leaves.
+    assert_eq!(leaves(joined.root()), 2, "{}", outline(joined.root()));
     let on = joins_on(joined.root());
-    for t in ["ss", "afd", "c10", "c11", "d13", "d51"] {
+    for t in ["ss", "afd", "c10", "c11", "d13"] {
         assert_eq!(
             on.iter().filter(|k| **k == key(&p, t, &[])).count(),
             1,
@@ -2304,7 +2331,14 @@ fn a_join_supplies_both_arm_facts_proves_parent_constants_and_owes_the_rest() {
 fn an_owing_selector_is_branched_on_once_the_independent_work_is_done() {
     // o is true on g's true arm. On the false arm it reads m2, open until
     // s2 is split, and is false only once that frontier is gone: o is owed
-    // by g. The join on s2 comes first; then g is branched on once.
+    // by g. The join on s2 comes first; then g is branched on once. This is
+    // the late demand alone: complete arms are joined and a locked
+    // frontier waits (asks 29 and 31 off).
+    let late = Options {
+        branch_complete_arms: false,
+        locked_owner_first: false,
+        ..Default::default()
+    };
     let p = loaded(
         "input x(); input y(); input w();
          relation g(); g() :- x(); relation s2(); s2() :- y();
@@ -2316,7 +2350,7 @@ fn an_owing_selector_is_branched_on_once_the_independent_work_is_done() {
     for sweep_questions in [Some(16), Some(1), None] {
         let options = Options {
             sweep_questions,
-            ..Default::default()
+            ..late.clone()
         };
         let (build, events) = build_with_events(&p, &options);
         let Build::Ready(plan) = build else {
@@ -2362,7 +2396,7 @@ fn an_owing_selector_is_branched_on_once_the_independent_work_is_done() {
         &p,
         &Options {
             max_splits: Some(2),
-            ..Default::default()
+            ..late
         },
     );
     let Build::Problems(problems) = build else {
@@ -2520,23 +2554,38 @@ fn owed_facts_are_no_discovery_targets_on_a_later_branch() {
          relation acc(); acc() :- !q();
          verification v { semantics: completion; hypothesis: acc; assumptions: []; obligations: []; }",
     );
-    let (build, events) = build_with_events(&p, &Options::default());
-    let Build::Ready(plan) = build else {
-        panic!("{build:#?}\n{events:#?}")
-    };
-    assert!(
-        events
+    // Under the defaults the owed fact meets a locked frontier after
+    // branches; with complete arms joined and the late demand alone, after
+    // the split on acc. Either way, no discovery is asked where it is the
+    // owed open fact before its owner is branched on.
+    for options in [
+        Options::default(),
+        Options {
+            branch_complete_arms: false,
+            locked_owner_first: false,
+            ..Default::default()
+        },
+    ] {
+        let (build, events) = build_with_events(&p, &options);
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        let owner = events
             .iter()
-            .any(|e| e.starts_with("split on s2 again at [acc = true]")),
-        "{events:#?}"
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|e| e.starts_with("discovery at [acc = true] ")),
-        "{events:#?}"
-    );
-    assert_eq!(validate_all(&p, &plan), 16);
+            .find_map(|e| {
+                e.strip_prefix("locked frontier at ")
+                    .or_else(|| e.split_once(" again at ").map(|(_, rest)| rest))
+            })
+            .unwrap_or_else(|| panic!("{events:#?}"));
+        let path = &owner[..owner.find("]:").unwrap() + 1];
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.starts_with(&format!("discovery at {path} "))),
+            "{path}: {events:#?}"
+        );
+        assert_eq!(validate_all(&p, &plan), 16);
+    }
 }
 
 #[test]
@@ -2553,6 +2602,7 @@ fn a_join_preserves_opposite_computation_orders_on_its_arms() {
         let plan = ready(
             &p,
             &Options {
+                branch_complete_arms: false,
                 full_trace,
                 ..Options::default()
             },
@@ -2600,4 +2650,592 @@ fn agreement_in_the_union_does_not_prove_a_one_arm_fact() {
         join.contains("on one 2 (eligible 2 in 2 scopes, proved 1, owed 1)"),
         "{events:#?}"
     );
+}
+
+#[test]
+fn a_split_with_a_complete_arm_branches_without_parent_proofs() {
+    // m2/n2 die on the side of g where `side` holds, so that arm is
+    // complete; on the other side they stay open. The split branches
+    // (ask 29) before any parent proof, and the complete arm is an
+    // ordinary checked leaf. With s2's knot independent of g, both arms
+    // stay open and the split joins.
+    for (side, label) in [("g()", "g = true"), ("!g()", "g = false")] {
+        let p = loaded(&format!(
+            "input x(); input y();
+             relation g(); g() :- x(); relation s2(); s2() :- y();
+             relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+             relation k(); k() :- {side};
+             relation m2(); relation n2();
+             m2() :- s2(), !n2(), !k(); n2() :- !s2(), !m2(), !k();
+             verification v {{ semantics: completion; assumptions: []; obligations: []; }}"
+        ));
+        let (build, events) = build_with_events(&p, &Options::default());
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        assert!(
+            events
+                .iter()
+                .any(|e| e.starts_with("join on g at [] (#1): branched, an arm is complete")),
+            "{events:#?}"
+        );
+        assert!(
+            !events.iter().any(|e| e.contains(": joined;")),
+            "{events:#?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.starts_with(&format!("complete [{label}]"))),
+            "{events:#?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.starts_with(&format!("trace check at [{label}]"))),
+            "{events:#?}"
+        );
+        assert_eq!(validate_all(&p, &plan), 4);
+    }
+    let p = join_outcomes();
+    let (_, events) = build_with_events(&p, &Options::default());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("join on g at [] (#1): joined;")),
+        "{events:#?}"
+    );
+}
+
+/// Questions of one kind from a build's closing event.
+fn asked_kind(events: &[String], question: &str) -> usize {
+    let done = events
+        .iter()
+        .find(|e| e.starts_with("done:") || e.starts_with("stopped:"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    done.split(&format!("\"{question}\": "))
+        .nth(1)
+        .map_or(0, |n| {
+            n.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+}
+
+#[test]
+fn proof_checks_are_shared_over_the_union_of_their_scopes() {
+    // Four independent self-loops p = p or !p, each forced true. With a
+    // precedence fact declared, every proof needs an original witness:
+    // one union question covers all four (ask 30), and validated totality
+    // likewise; the plan is the same either way.
+    let mut source =
+        String::from("input z(); relation rdy() precedence; rdy() :- z(); rdy() :- !z();");
+    for i in 0..4 {
+        source.push_str(&format!(
+            " relation p{i}(); p{i}() :- p{i}(); p{i}() :- !p{i}();"
+        ));
+    }
+    source.push_str(" verification v { semantics: completion; assumptions: []; obligations: []; }");
+    let p = loaded(&source);
+    for validate_lowering in [false, true] {
+        let run = |batch_proof_checks| {
+            let (build, events) = build_with_events(
+                &p,
+                &Options {
+                    validate_lowering,
+                    batch_proof_checks,
+                    ..Default::default()
+                },
+            );
+            let Build::Ready(plan) = build else {
+                panic!("{build:#?}\n{events:#?}")
+            };
+            assert_eq!(validate_all(&p, &plan), 2);
+            (outline(plan.root()), events)
+        };
+        let (batched, events) = run(true);
+        assert_eq!(
+            asked_kind(&events, "plan_exists (original witness, union)"),
+            1
+        );
+        assert_eq!(asked_kind(&events, "plan_exists (original witness)"), 0);
+        assert_eq!(
+            asked_kind(&events, "plan_total (union)"),
+            usize::from(validate_lowering)
+        );
+        assert_eq!(asked_kind(&events, "plan_total"), 0);
+        let (single, events) = run(false);
+        assert_eq!(asked_kind(&events, "plan_exists (original witness)"), 4);
+        assert_eq!(batched, single);
+    }
+}
+
+#[test]
+fn an_empty_union_still_leaves_each_scope_its_own_witness() {
+    // a = !u and !a has models only with u true, b = u and !b only with u
+    // false: each is forced false in its own scope, which has a witness,
+    // but the union has none. Both proofs are installed after the
+    // individual questions. Validated, a's scope has no interpretation at
+    // u = false: the union gap sends the scopes to their own questions,
+    // which find a's violation, as without batching.
+    let p = loaded(
+        "input u(); relation rdy() precedence; rdy() :- u(); rdy() :- !u();
+         relation a(); a() :- !u(), !a(); relation b(); b() :- u(), !b();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let (_, events) = build_with_events(&p, &Options::default());
+    assert_eq!(
+        asked_kind(&events, "plan_exists (original witness, union)"),
+        1
+    );
+    assert_eq!(asked_kind(&events, "plan_exists (original witness)"), 2);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("settled 3 of 3") && e.contains("proof 2")),
+        "{events:#?}"
+    );
+    for batch_proof_checks in [true, false] {
+        let (build, events) = build_with_events(
+            &p,
+            &Options {
+                validate_lowering: true,
+                batch_proof_checks,
+                ..Default::default()
+            },
+        );
+        let Build::Problems(problems) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        assert!(
+            matches!(problems.as_slice(), [Problem::LoweringViolation { promise: "ordinary totality", literals, .. }]
+                if literals.iter().any(|(k, _)| *k == key(&p, "a", &[]))),
+            "{problems:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_join_shares_the_witness_of_its_parent_proofs() {
+    // kd and kd2, true on g's true arm only and true on every run, are
+    // proved on the parent path in their own scopes; with a precedence
+    // fact declared each needs an original witness, and one union
+    // question covers both. Without batching, two are asked. One candidate
+    // per shortlist keeps g, first in fact order, the first split.
+    let p = loaded(
+        "input x(); input y(); input z();
+         relation rdy() precedence; rdy() :- z(); rdy() :- !z();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();
+         relation kd(); kd() :- g(); kd() :- !g(), m2(); kd() :- !g(), !m2();
+         relation kd2(); kd2() :- g(); kd2() :- !g(), n2(); kd2() :- !g(), !n2();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    for (batch_proof_checks, witness) in [
+        (true, "original witness 0 + 1 union"),
+        (false, "original witness 2 + 0 union"),
+    ] {
+        let (build, events) = build_with_events(
+            &p,
+            &Options {
+                batch_proof_checks,
+                max_split_candidates: 1,
+                ..Default::default()
+            },
+        );
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        let join = events
+            .iter()
+            .find(|e| e.starts_with("join on g at [] (#1): joined;"))
+            .unwrap_or_else(|| panic!("{events:#?}"));
+        assert!(
+            join.contains("proved 2") && join.contains(witness),
+            "{join}"
+        );
+        assert_eq!(validate_all(&p, &plan), 8);
+    }
+}
+
+#[test]
+fn a_locked_frontier_branches_on_its_owner_before_a_downstream_peel() {
+    // o is owed by g (as above). Once s2 has branched, o alone is open on
+    // the frontier and g owes it: the frontier is locked. z, downstream,
+    // could be cut by a split on q. With ask 31 the owner is taken first;
+    // without it, the peel on q comes before the late demand.
+    let p = loaded(
+        "input x(); input y(); input w(); input v();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();
+         relation o(); o() :- g(); o() :- !g(), o(), w(), !w(), m2();
+         relation q(); q() :- v(); relation z(); z() :- o(), q();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let at = |events: &[String], prefix: &str| {
+        events
+            .iter()
+            .position(|e| e.starts_with(prefix))
+            .unwrap_or_else(|| panic!("{prefix}: {events:#?}"))
+    };
+    let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    let locked = at(
+        &events,
+        "locked frontier at [s2 = true]: 1 facts, 1 owed; g owes 1",
+    );
+    assert!(
+        events[locked + 1..]
+            .iter()
+            .find(|e| e.starts_with("split on "))
+            .is_some_and(|e| e.starts_with("split on g at [s2 = true]")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+    let (build, events) = build_with_events(
+        &p,
+        &Options {
+            locked_owner_first: false,
+            ..Default::default()
+        },
+    );
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert!(
+        !events.iter().any(|e| e.starts_with("locked frontier")),
+        "{events:#?}"
+    );
+    assert!(
+        at(&events, "split on q at [s2 = true]") < at(&events, "split on g again at [s2 = true"),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+    // At a split limit the owner branch is a limit stop, not a block.
+    let (build, events) = build_with_events(
+        &p,
+        &Options {
+            max_splits: Some(2),
+            ..Default::default()
+        },
+    );
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    assert!(
+        problems.iter().all(|q| matches!(
+            q,
+            Problem::Blocked {
+                reason: denotate_plan::completion::Blocked::Splits { bound: 2 },
+                ..
+            }
+        )),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_class_trial_keeps_terms_that_read_a_value_owner() {
+    // Each term is true only for its own field value and y. The independent
+    // cycle on s2 keeps the first value split from having a complete arm.
+    // Once the selectors have joined, two term self-loops are owed. The
+    // three value trials distinguish those terms even on the same y input.
+    let mut source = String::from(
+        "sort M; const m0, m1, m2: M; input x(m: M) exactly_one(group_by: ());
+         input y(); input w();",
+    );
+    for i in 0..3 {
+        source.push_str(&format!(
+            " relation g{i}(); g{i}() :- x(m{i});
+              relation a{i}(); relation b{i}();
+              a{i}() :- g{i}(), !b{i}(); b{i}() :- !g{i}(), !a{i}();
+              relation term{i}(); term{i}() :- g{i}(), y();
+              term{i}() :- !g{i}(), term{i}(), w(), !w();"
+        ));
+    }
+    source.push_str(
+        " relation s2(); s2() :- y(); relation m2f(); relation n2();
+          m2f() :- s2(), !n2(); n2() :- !s2(), !m2f();
+          verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let p = loaded(&source);
+    for validate_lowering in [false, true] {
+        let (build, events) = build_with_events(
+            &p,
+            &Options {
+                join_parent_proofs: false,
+                max_split_candidates: 1,
+                validate_lowering,
+                ..Default::default()
+            },
+        );
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}\n{events:#?}")
+        };
+        assert_eq!(validate_all(&p, &plan), 12);
+        let decision = events
+            .iter()
+            .find(|e| e.starts_with("owner classes at []:"))
+            .unwrap_or_else(|| panic!("{events:#?}"));
+        assert!(
+            decision.contains("branch on")
+                && ["{g0}", "{g1}", "{g2}"]
+                    .iter()
+                    .all(|m| decision.contains(m)),
+            "{decision}"
+        );
+    }
+}
+
+#[test]
+fn a_completed_batch_is_confirmed_before_forcing_the_rest_of_a_sweep() {
+    let mut source =
+        String::from("input z(); relation rdy() precedence; rdy() :- z(); rdy() :- !z();");
+    for i in 0..150 {
+        source.push_str(&format!(
+            " relation p{i}(); p{i}() :- p{i}(); p{i}() :- !p{i}();"
+        ));
+    }
+    source.push_str(" verification v { semantics: completion; assumptions: []; obligations: []; }");
+    let p = loaded(&source);
+    let (_, events) = build_with_events(
+        &p,
+        &Options {
+            sweep_questions: None,
+            max_oracle_calls: Some(100),
+            ..Default::default()
+        },
+    );
+    assert!(
+        asked_kind(&events, "plan_exists (original witness, union)") > 0,
+        "{events:#?}"
+    );
+}
+
+/// Three values of one field, each cutting its own knot. val(v), owed by
+/// value tests, is the value fact (its atom names the value); term2, also
+/// owed, distinguishes m2 from the other values (ask 32). `card` is the
+/// field's cardinality. With `own`, each val(v) also waits on m2f, so only
+/// its own value's join owes it.
+fn value_family(card: &str, own: bool) -> denotate_ir_text::LoadedProgram {
+    value_family_with_term(
+        card,
+        own,
+        "relation term2(); term2() :- x(m2), y(); term2() :- !x(m2), term2(), w(), !w();",
+    )
+}
+
+fn value_family_with_term(card: &str, own: bool, term: &str) -> denotate_ir_text::LoadedProgram {
+    let wait = if own { " m2f()," } else { "" };
+    let mut source = format!(
+        "sort M; const m0, m1, m2: M; input x(m: M) {card}(group_by: ());
+         input y(); input w(); relation val(m: M); {term}"
+    );
+    for i in 0..3 {
+        source.push_str(&format!(
+            " relation g{i}(); g{i}() :- x(m{i});
+              relation a{i}(); relation b{i}();
+              a{i}() :- g{i}(), !b{i}(); b{i}() :- !g{i}(), !a{i}();
+              val(m{i}) :- g{i}(), y(); val(m{i}) :- !g{i}(), val(m{i}),{wait} w(), !w();"
+        ));
+    }
+    source.push_str(
+        " relation s2(); s2() :- y(); relation m2f(); relation n2();
+          m2f() :- s2(), !n2(); n2() :- !s2(), !m2f();
+          verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    loaded(&source)
+}
+
+/// One value family build, with parent proofs off and one candidate per
+/// shortlist so the value tests join in order.
+fn family_build(
+    p: &denotate_ir_text::LoadedProgram,
+    owner_classes: bool,
+) -> (denotate_plan::completion::Plan, Vec<String>) {
+    let (build, events) = build_with_events(
+        p,
+        &Options {
+            join_parent_proofs: false,
+            max_split_candidates: 1,
+            owner_classes,
+            ..Default::default()
+        },
+    );
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    (plan, events)
+}
+
+#[test]
+fn a_locked_value_family_branches_at_its_class_boundary() {
+    // At the lock, term2 and the other values' val facts are owed by all
+    // three value tests. Leaving out the value facts, term2 separates m2
+    // from the rest: the branch is on g2, not on g0, which owes as much and
+    // joined first (ask 31 alone). On an optional field, absence is an
+    // outcome no owner represents: ask 31's owner is taken.
+    let p = value_family("exactly_one", false);
+    let (plan, events) = family_build(&p, true);
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "owner classes at []: {g0, g1} {g2}; branch on g2 (a singleton class)"),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 12);
+    let (_, events) = family_build(&p, false);
+    let locked = events
+        .iter()
+        .position(|e| e.starts_with("locked frontier at []"))
+        .unwrap();
+    assert!(
+        events[locked + 1..]
+            .iter()
+            .find(|e| e.starts_with("split on "))
+            .is_some_and(|e| e.starts_with("split on g0 at []")),
+        "{events:#?}"
+    );
+    let p = value_family("at_most_one", false);
+    let (plan, events) = family_build(&p, true);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("locked frontier at []")),
+        "{events:#?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with("owner classes")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+}
+
+#[test]
+fn one_class_covering_every_remaining_value_is_released_together() {
+    // Each val(v) is owed by its own value test only. Once g2 is false the
+    // remaining owners agree on the knot and cover every outcome left, so
+    // they are released together; the branch on g0 that ask 31 would take
+    // is not needed where nothing else stays open. On an optional field no
+    // class is released.
+    let p = value_family("exactly_one", true);
+    let (plan, events) = family_build(&p, true);
+    assert!(
+        events.iter().any(|e| e
+            == "owner classes at [g2 = false, s2 = false]: {g0, g1}; one class covers every outcome: released"),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 12);
+    let (single, _) = family_build(&p, false);
+    assert!(
+        plan.splits() < single.splits(),
+        "{} {}",
+        plan.splits(),
+        single.splits()
+    );
+    assert_eq!(validate_all(&p, &single), 12);
+    let p = value_family("at_most_one", true);
+    let (plan, events) = family_build(&p, true);
+    assert!(
+        !events.iter().any(|e| e.contains("released")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+}
+
+#[test]
+fn a_term_with_a_field_value_argument_keeps_its_class_boundary() {
+    // With y false every val is false, but eligible(m2) still distinguishes
+    // the m2 input from m0 and m1. Its argument is the value it tests.
+    for (declaration, head) in [
+        ("eligible()", "eligible()"),
+        ("eligible(m: M)", "eligible(m2)"),
+    ] {
+        let term = format!(
+            "relation {declaration}; {head} :- x(m2), !y();
+             {head} :- !x(m2), {head}, w(), !w();"
+        );
+        let p = value_family_with_term("exactly_one", false, &term);
+        let (plan, events) = family_build(&p, true);
+        assert_eq!(validate_all(&p, &plan), 12);
+        let first = events
+            .iter()
+            .find(|e| e.starts_with("owner classes at []:"))
+            .unwrap_or_else(|| panic!("{events:#?}"));
+        assert!(first.contains("branch on g2"), "{head}: {first}");
+    }
+}
+
+#[test]
+fn a_value_family_with_different_guards_keeps_its_observer() {
+    // The first two heads are always false; only m2 is eligible when y
+    // is false. All three heads have a live rule reading their own input.
+    let p = value_family_with_term(
+        "exactly_one",
+        false,
+        "relation eligible(m: M);
+         eligible(m0) :- x(m0), y(), !y();
+         eligible(m1) :- x(m1), y(), !y();
+         eligible(m2) :- x(m2), !y();
+         eligible(m2) :- !x(m2), eligible(m2), w(), !w();",
+    );
+    let (plan, events) = family_build(&p, true);
+    assert_eq!(validate_all(&p, &plan), 12);
+    let first = events
+        .iter()
+        .find(|e| e.starts_with("owner classes at []:"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(first.contains("branch on g2"), "{first}");
+}
+
+#[test]
+fn a_stopped_join_reports_proofs_from_its_completed_batch() {
+    // Each one-arm fact is forced in its own scope. The call limit leaves
+    // room for a whole batch in the parent pass, but not for all scopes.
+    let mut source = String::from(
+        "input x(); input y(); input z();
+         relation rdy() precedence; rdy() :- z(); rdy() :- !z();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();",
+    );
+    for i in 0..150 {
+        source.push_str(&format!(
+            " relation k{i}(); k{i}() :- g(); k{i}() :- !g(), m2(); k{i}() :- !g(), !m2();"
+        ));
+    }
+    source.push_str(" verification v { semantics: completion; assumptions: []; obligations: []; }");
+    let p = loaded(&source);
+    let (_, events) = build_with_events(
+        &p,
+        &Options {
+            max_split_candidates: 1,
+            max_oracle_calls: Some(115),
+            ..Default::default()
+        },
+    );
+    let stop = events
+        .iter()
+        .find(|e| {
+            e.starts_with("join on g at []")
+                && e.contains("stopped by oracle calls during parent proofs")
+        })
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    let count = stop
+        .split_once(", proved ")
+        .unwrap()
+        .1
+        .split(')')
+        .next()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(count > 0 && count < 150, "{stop}");
+    assert!(asked_kind(&events, "plan_exists (original witness, union)") > 0);
 }
