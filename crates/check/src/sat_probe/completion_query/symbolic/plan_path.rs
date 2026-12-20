@@ -51,6 +51,26 @@ pub enum PathForced {
     Forced(Vec<(GroundAtom, bool)>),
     Inconclusive(Inconclusive),
 }
+/// One scope of a batched forcing question: its roots and the derived
+/// targets proposed there.
+#[derive(Debug, Clone, Default)]
+pub struct ScopeTargets {
+    pub scope: Vec<GroundAtom>,
+    pub targets: Vec<GroundAtom>,
+}
+/// What a batched forcing question concluded (see `plan_forced_batch`).
+#[derive(Debug, Clone, Default)]
+pub struct ForcedBatch {
+    /// Per scope, in order: the targets forced in that scope's own question,
+    /// or `None` when the batch left the scope for its own question.
+    pub scopes: Vec<Option<Vec<(GroundAtom, bool)>>>,
+    /// Solver calls.
+    pub solves: usize,
+    /// The batch was not asked: its context needs each scope's own encoding.
+    pub unsupported: bool,
+    /// The limit that stopped the question, if any.
+    pub cutoff: Option<Inconclusive>,
+}
 /// Which proposed facts are constant over the reachable assignments of a
 /// path, by their computation (see `plan_constants`).
 #[derive(Debug, Clone, Default)]
@@ -286,6 +306,192 @@ impl Engine {
                 .plan_forced_in(path, scope, literals, hypothesis, targets),
             PathForced::Inconclusive,
         )
+    }
+
+    /// `plan_forced` for several scopes of one path in one prepared encoding,
+    /// with no hypothesis: each answer is the one its scope's own question
+    /// gives. Each scope's equations hold only while it is selected, with
+    /// the path's own (outcomes, literals, carried choices) always, so a
+    /// model selecting one scope is an interpretation of that scope alone.
+    /// A model selecting every scope gives the reference values; the batch
+    /// then asks whether some selected scope has a model where one of its
+    /// remaining targets differs, and a difference counts for each scope
+    /// whose roots are all in force. When none is left the remaining
+    /// targets are forced. No reference (an empty union), retained
+    /// equations or a cutoff leave the scopes to their own questions.
+    pub fn plan_forced_batch(
+        &self,
+        path: &PlanPath,
+        literals: &[(GroundAtom, bool)],
+        scopes: &[ScopeTargets],
+    ) -> Result<ForcedBatch> {
+        let unresolved = |cutoff| ForcedBatch {
+            scopes: vec![None; scopes.len()],
+            cutoff,
+            ..Default::default()
+        };
+        let roots: Vec<GroundAtom> = scopes
+            .iter()
+            .flat_map(|t| t.scope.iter().chain(&t.targets))
+            .cloned()
+            .collect();
+        let scoped = self.scoped();
+        let (cone, assumed) = match prepared(
+            scoped
+                .plan_question(path, &roots, literals, PlanHypothesis::Omitted)
+                .map(Ok),
+            Err,
+        )? {
+            Ok(question) => question,
+            Err(c) => return Ok(unresolved(Some(c))),
+        };
+        if !cone.retained.is_empty() {
+            return Ok(ForcedBatch {
+                unsupported: true,
+                ..unresolved(None)
+            });
+        }
+        let index = |a: &GroundAtom| scoped.program.atom_index.get(a).copied();
+        let shared: Vec<usize> = path
+            .outcomes
+            .iter()
+            .chain(literals)
+            .map(|(a, _)| a)
+            .chain(path.guarded.iter().map(|(a, ..)| a))
+            .filter_map(index)
+            .collect();
+        let members: Vec<Vec<usize>> = scopes
+            .iter()
+            .map(|t| t.scope.iter().chain(&t.targets).filter_map(index).collect())
+            .collect();
+        let candidates: Vec<Vec<usize>> = scopes
+            .iter()
+            .map(|t| {
+                t.targets
+                    .iter()
+                    .filter(|a| !scoped.input_relations.contains(&a.relation))
+                    .filter_map(index)
+                    .collect()
+            })
+            .collect();
+        // Once every proposal in a scope has a countermodel, its empty
+        // forcing answer is final even if another scope exhausts the budget.
+        let mut completed = vec![None; scopes.len()];
+        let mut ledger = None;
+        let search =
+            scoped.symbolic_search_in(&path.inputs, "completion plan batched forcing", 1, |s| {
+                ledger = Some(s.run.ledger.clone());
+                let world = s.run.world.vars.clone();
+                let (vars, active) = encoding::encode_activated(
+                    &cone,
+                    &mut s.run.cnf,
+                    s.run.truth,
+                    &world,
+                    s.run.budget,
+                )?;
+                let mut pins = path_pins(s, path)?;
+                let falsity = !s.run.truth;
+                for (i, v) in &assumed {
+                    let l = i.map_or(falsity, |i| vars[i]);
+                    pins.push(if *v { l } else { !l });
+                }
+                pins.extend(guarded_pins(s, path, &vars, &scoped.program.atom_index)?);
+                pins.extend(shared.iter().filter_map(|i| active[*i]));
+                let mut selectors = vec![];
+                for roots in &members {
+                    let selector = s.run.cnf.var(s.run.budget)?;
+                    for r in roots {
+                        if let Some(a) = active[*r] {
+                            s.run.cnf.clause(vec![!selector, a], s.run.budget)?;
+                        }
+                    }
+                    selectors.push(selector);
+                }
+                let value = |s: &Solver<'_, '_, '_>, l: Lit| {
+                    s.run.cnf.solver.value_lit(l) == batsat::lbool::TRUE
+                };
+                // The reference: one model of every scope together, a model of
+                // each scope on its own.
+                let all: Vec<Lit> = pins.iter().chain(&selectors).copied().collect();
+                if !s.solve(&[], &all)? {
+                    return Ok(None);
+                }
+                let mut forced: Vec<Vec<(usize, bool)>> = candidates
+                    .iter()
+                    .map(|c| c.iter().map(|i| (*i, value(s, vars[*i]))).collect())
+                    .collect();
+                while forced.iter().any(|f| !f.is_empty()) {
+                    s.run.budget.charge(
+                        forced.iter().map(Vec::len).sum(),
+                        "completion plan batched forcing",
+                    )?;
+                    let differs = s.gate()?;
+                    s.run.cnf.gate = Some(differs);
+                    let mut some = vec![];
+                    for (k, f) in forced.iter().enumerate() {
+                        if f.is_empty() {
+                            continue;
+                        }
+                        let t = s.run.cnf.var(s.run.budget)?;
+                        s.run.cnf.clause(vec![!t, selectors[k]], s.run.budget)?;
+                        let clause = std::iter::once(!t)
+                            .chain(f.iter().map(|(i, v)| if *v { !vars[*i] } else { vars[*i] }))
+                            .collect();
+                        s.run.cnf.clause(clause, s.run.budget)?;
+                        some.push(t);
+                    }
+                    s.run.cnf.clause(some, s.run.budget)?;
+                    s.run.cnf.gate = None;
+                    let found = s.solve(&[differs], &pins)?;
+                    if found {
+                        for (k, f) in forced.iter_mut().enumerate() {
+                            let whole = members[k]
+                                .iter()
+                                .all(|r| active[*r].is_none_or(|a| value(s, a)));
+                            if whole {
+                                f.retain(|(i, v)| value(s, vars[*i]) == *v);
+                                if f.is_empty() {
+                                    completed[k] = Some(Vec::new());
+                                }
+                            }
+                        }
+                    }
+                    s.retire(differs)?;
+                    if !found {
+                        break;
+                    }
+                }
+                Ok(Some(forced))
+            });
+        let solves = ledger.map_or(0, |l| l.used().max_solves);
+        Ok(match search? {
+            Search::Exists(forced) => ForcedBatch {
+                scopes: forced
+                    .into_iter()
+                    .map(|f| {
+                        Some(
+                            f.into_iter()
+                                .map(|(i, v)| (cone.atoms[i].clone(), v))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                solves,
+                unsupported: false,
+                cutoff: None,
+            },
+            Search::None => ForcedBatch {
+                solves,
+                ..unresolved(None)
+            },
+            Search::Inconclusive(c) => ForcedBatch {
+                solves,
+                scopes: completed,
+                cutoff: Some(c),
+                unsupported: false,
+            },
+            Search::NotAnalysed => unreachable!(),
+        })
     }
 
     /// Like `plan_forced`, in chunks: each difference question covers at most
@@ -1000,7 +1206,12 @@ impl Engine {
             let mut pins = path_pins(s, path)?;
             let encoded = s.encode(&cone, hypothesis.holds())?;
             pins.extend(interpretation_pins(s, &encoded, &assumed));
-            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
+            pins.extend(guarded_pins(
+                s,
+                path,
+                &encoded.encoding.vars,
+                &self.program.atom_index,
+            )?);
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
             }
@@ -1031,7 +1242,12 @@ impl Engine {
             let reach = path_pins(s, path)?;
             let target = s.encode(&cone, false)?;
             let mut assumed = interpretation_pins(s, &target, &assumed);
-            assumed.extend(guarded_pins(s, path, &target, &self.program.atom_index)?);
+            assumed.extend(guarded_pins(
+                s,
+                path,
+                &target.encoding.vars,
+                &self.program.atom_index,
+            )?);
             let selector = s.gate()?;
             loop {
                 if !s.solve(&[selector], &reach)? {
@@ -1138,7 +1354,12 @@ impl Engine {
             let mut pins = path_pins(s, path)?;
             let encoded = s.encode(&cone, hypothesis.holds())?;
             pins.extend(interpretation_pins(s, &encoded, &assumed));
-            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
+            pins.extend(guarded_pins(
+                s,
+                path,
+                &encoded.encoding.vars,
+                &self.program.atom_index,
+            )?);
             let read: std::sync::Arc<[usize]> = match &encoded.encoding.validation {
                 Some(v) => {
                     let mut atoms = v.read.clone();
@@ -1326,7 +1547,12 @@ impl Engine {
             let mut pins = path_pins(s, path)?;
             let encoded = s.encode(&cone, hypothesis.holds())?;
             pins.extend(interpretation_pins(s, &encoded, &assumed));
-            pins.extend(guarded_pins(s, path, &encoded, &self.program.atom_index)?);
+            pins.extend(guarded_pins(
+                s,
+                path,
+                &encoded.encoding.vars,
+                &self.program.atom_index,
+            )?);
             if !s.solve(&[encoded.gate], &pins)? {
                 return Ok(None);
             }
@@ -1539,7 +1765,7 @@ fn path_defined<'p>(
 fn guarded_pins(
     s: &mut Solver<'_, '_, '_>,
     path: &PlanPath,
-    encoded: &Encoded,
+    vars: &[Lit],
     index: &BTreeMap<GroundAtom, usize>,
 ) -> Result<Vec<Lit>> {
     if path.guarded.is_empty() {
@@ -1554,7 +1780,7 @@ fn guarded_pins(
         ))?;
         let g = if *guard_value { g } else { !g };
         let l = match index.get(fact) {
-            Some(i) => encoded.encoding.vars[*i],
+            Some(i) => vars[*i],
             None => !s.run.truth,
         };
         let l = if *value { l } else { !l };

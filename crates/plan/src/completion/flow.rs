@@ -7,7 +7,7 @@
 use super::*;
 use crate::build::{Work, room};
 use denotate_check::completion_query::{
-    PathForced, PathFormula, PathTerm, PlanHypothesis, PlanPath, Search,
+    PathForced, PathFormula, PathTerm, PlanHypothesis, PlanPath, ScopeTargets, Search,
 };
 use denotate_check::{Inconclusive, Polarity};
 use denotate_ir::RuleKey;
@@ -649,6 +649,9 @@ struct State {
     paused: bool,
     /// Open facts when a split by rules alone was last sought and none found.
     structural_none: Option<usize>,
+    /// The path context in which a one-sided turn waited for the fallback
+    /// under H (ask 35), so that the turn is chosen again once it is spent.
+    one_sided: Option<Context>,
     /// Literals under H attempted since S last grew (`order.len()`): check 1
     /// disagreed or a check was cut off. Check 1's scope grows with S, so
     /// they are asked again once S does.
@@ -808,6 +811,13 @@ struct JoinProofs {
     scopes: usize,
     proved: usize,
     spent: [Duration; 4],
+    /// Ask 33: batched forcing questions, their solver calls, the scopes
+    /// they left to their own question, and batches not asked because their
+    /// context needs each scope's own encoding.
+    batches: usize,
+    batch_solves: usize,
+    alone: usize,
+    unsupported: usize,
 }
 /// A ranking: candidates best first, each with its rules-only gains and
 /// whether a probe found it two-sided; whether any probe of this ranking
@@ -895,6 +905,8 @@ struct Flow<'e> {
     shortlist: (usize, usize),
     /// A shortlist in the current path context dropped a split candidate.
     truncated: bool,
+    /// The rules-only gains of the last ranked turn, per arm (ask 35).
+    turn_gains: Vec<(A, [usize; 2])>,
     /// Facts read once (C3) left out of a split shortlist in the current
     /// path context: a wait cycle they feed was not searched exhaustively.
     passed: BTreeSet<A>,
@@ -1250,6 +1262,7 @@ impl Planner<'_> {
             halted: false,
             shortlist: (0, 0),
             truncated: false,
+            turn_gains: vec![],
             passed: BTreeSet::new(),
             limit_stops: BTreeMap::new(),
             probed: None,
@@ -1400,6 +1413,7 @@ impl Flow<'_> {
             existence: false,
             paused: false,
             structural_none: None,
+            one_sided: None,
             attempted: BTreeMap::new(),
             refusals: vec![],
             ordinary_discovery: None,
@@ -1425,6 +1439,7 @@ impl Flow<'_> {
     /// The loop on one path. `None`: a problem was recorded.
     fn plan(&mut self, mut s: State, mut steps: Vec<Step>, depth: usize) -> Result<Option<Block>> {
         let mut shortlist_context = None;
+        let mut waiting_split = None;
         loop {
             self.mark(&s);
             let propagated = self.propagate(&mut s, &mut steps, true)?;
@@ -1485,6 +1500,7 @@ impl Flow<'_> {
             // same decision until a fact or a path constraint changes.
             let context = s.context_key();
             if shortlist_context != Some(context) {
+                waiting_split = None;
                 self.truncated = false;
                 self.passed.clear();
                 shortlist_context = Some(context);
@@ -1536,6 +1552,13 @@ impl Flow<'_> {
                     continue;
                 }
                 match self.structural(&s)? {
+                    // Ask 35: a one-sided split waits; the proofs resume.
+                    Some(split) if self.defers(&s, &split)? => {
+                        self.deferred_event(&s, split.0, "the proofs");
+                        s.one_sided = Some(s.context_key());
+                        s.structural_none = Some(s.open);
+                        continue;
+                    }
                     Some(split) => match self.take(s, steps, split, depth)? {
                         Taken::Continue(next, more) => {
                             s = next;
@@ -1555,7 +1578,7 @@ impl Flow<'_> {
             let resuming = s.fallback_paused == Some(s.context_key());
             let chosen = match limit {
                 Some(_) => None,
-                None if resuming => None,
+                None if resuming || waiting_split.is_some() => None,
                 None => match self.choose(&s)? {
                     Ok(c) => c,
                     Err(cause) => {
@@ -1573,6 +1596,26 @@ impl Flow<'_> {
                 return Ok(None);
             }
             let mut chosen = chosen;
+            // Ask 35: a turn whose splits all settle nothing by rules on
+            // one arm keeps its best split while the downstream turn and the
+            // fallback under H get theirs.
+            let mut saved = waiting_split.take();
+            if let Some(split) = chosen.take() {
+                if self.defers(&s, &split)? {
+                    self.deferred_event(
+                        &s,
+                        split.0,
+                        "the downstream turn and the fallback under H",
+                    );
+                    s.one_sided = Some(s.context_key());
+                    saved = Some(split);
+                } else {
+                    chosen = Some(split);
+                }
+            }
+            if self.halted {
+                return Ok(None);
+            }
             if chosen.is_none() && !resuming && s.downstream_tried != Some(s.open) {
                 // Deferred downstream work gets a turn before the path
                 // blocks: the splits only downstream rules read, then the
@@ -1608,7 +1651,19 @@ impl Flow<'_> {
                     if self.halted {
                         return Ok(None);
                     }
+                    // A downstream turn of one-sided splits does not hold
+                    // off the fallback under H either.
+                    if let Some(split) = chosen.take() {
+                        if self.defers(&s, &split)? {
+                            self.deferred_event(&s, split.0, "the fallback under H");
+                            s.one_sided = Some(s.context_key());
+                            saved.get_or_insert(split);
+                        } else {
+                            chosen = Some(split);
+                        }
+                    }
                     if chosen.is_none() {
+                        waiting_split = saved;
                         continue;
                     }
                 }
@@ -1636,6 +1691,7 @@ impl Flow<'_> {
                     Ok(true) => continue,
                     Ok(false) if s.paused => {
                         s.fallback_paused = Some(key);
+                        waiting_split = saved;
                         continue;
                     }
                     Ok(false) => s.fallback_tried = Some(key),
@@ -1665,6 +1721,21 @@ impl Flow<'_> {
                     if self.halted {
                         return Ok(None);
                     }
+                }
+            }
+            // Ask 35: with no progress under H, the saved split is taken; a
+            // turn that waited in an earlier pass is chosen again once.
+            if chosen.is_none() && limit.is_none() {
+                if let Some(split) = saved.take() {
+                    self.event(format!(
+                        "one-sided split on {} at {}: nothing under H progressed",
+                        self.label(&self.facts[split.0].key),
+                        self.path_label(&s)
+                    ));
+                    chosen = Some(split);
+                } else if s.one_sided == Some(key) && s.fallback_tried == Some(key) {
+                    s.one_sided = None;
+                    continue;
                 }
             }
             // C7: once the independent work is done, a selector that still
@@ -1950,6 +2021,10 @@ impl Flow<'_> {
                 scopes,
                 proved,
                 spent,
+                batches,
+                batch_solves,
+                alone,
+                unsupported,
             } = stats;
             let asked = |q: &str| {
                 self.asked.get(q).copied().unwrap_or(0) - before.get(q).copied().unwrap_or(0)
@@ -1967,6 +2042,13 @@ impl Flow<'_> {
                 asked("plan_total (union)"),
                 spent[3].as_secs_f64()
             );
+            let questions = if batches + unsupported > 0 {
+                format!(
+                    "{questions}; forcing batches {batches} ({batch_solves} solves, {alone} scopes on their own, {unsupported} batches unsupported)"
+                )
+            } else {
+                questions
+            };
             // A limit, stop or lowering violation during the pass still
             // leaves its record.
             let stopped = match &pass {
@@ -4731,6 +4813,60 @@ impl Flow<'_> {
     /// The split: a settled derived fact whose arms settle open facts. Facts
     /// the open rules test come first, then H, then the rest of their cone.
     #[allow(clippy::type_complexity)]
+    /// Ask 35: whether a selected split waits for the fallback under H. Its
+    /// turn has no split that rules alone make progress with on both arms,
+    /// it is no split on H and fixes nothing, and a designated choice under
+    /// H is still untried in this path context.
+    fn defers(&mut self, s: &State, split: &(A, [Option<Arm>; 2])) -> Result<bool> {
+        let (c, arms) = split;
+        if !self.options.one_sided_after_hypothesis
+            || self.turn_gains.iter().any(|(_, g)| g[0] > 0 && g[1] > 0)
+            || Some(*c) == self.hypothesis
+            || arms.iter().any(Option::is_none)
+            || s.fallback_tried == Some(s.context_key())
+        {
+            return Ok(false);
+        }
+        self.choice_open(s)
+    }
+    /// A designated frontier fact the fallback under H may still settle.
+    fn choice_open(&mut self, s: &State) -> Result<bool> {
+        let Some(h) = self.hypothesis.filter(|_| !self.rejected(s)) else {
+            return Ok(false);
+        };
+        let open: Vec<A> = self
+            .frontier_facts(s)?
+            .into_iter()
+            .filter(|a| {
+                *a != h
+                    && self.facts[*a].designated
+                    && !self.facts[*a].precedence
+                    && !s.owed.contains_key(a)
+            })
+            .collect();
+        Ok(!open.is_empty() && !s.failed.contains_key(&[vec![h], open].concat()))
+    }
+    /// The event of a one-sided split that waits, with the turn's gains.
+    fn deferred_event(&mut self, s: &State, c: A, first: &str) {
+        let gains = |this: &Self, (a, g): &(A, [usize; 2])| {
+            format!("{} {} / {}", this.label(&this.facts[*a].key), g[0], g[1])
+        };
+        let mut shown: Vec<String> = self
+            .turn_gains
+            .iter()
+            .take(8)
+            .map(|x| gains(self, x))
+            .collect();
+        if self.turn_gains.len() > 8 {
+            shown.push(format!("… {} more", self.turn_gains.len() - 8));
+        }
+        self.event(format!(
+            "one-sided turn at {}: {} waits for {first} (rules-only gains: {})",
+            self.path_label(s),
+            self.label(&self.facts[c].key),
+            shown.join(", ")
+        ));
+    }
     fn choose(
         &mut self,
         s: &State,
@@ -4738,6 +4874,7 @@ impl Flow<'_> {
         // Cheap first: candidates ranked by what rules alone settle in their
         // arms, asking the checker nothing.
         let mut ranking = self.ranked(s, self.options.ranking_peel)?;
+        self.turn_gains = ranking.order.iter().map(|(c, g, _)| (*c, *g)).collect();
         // C5: unless a probe of this ranking found a two-sided candidate,
         // the first candidate whose full trial makes progress is taken; the
         // rest are not tried. This only stops the search sooner.
@@ -5041,6 +5178,7 @@ impl Flow<'_> {
     /// every feasible arm is planned.
     fn structural(&mut self, s: &State) -> Result<Option<(A, [Option<Arm>; 2])>> {
         let mut ranking = self.ranked(s, self.options.ranking_peel)?;
+        self.turn_gains = ranking.order.iter().map(|(c, g, _)| (*c, *g)).collect();
         let mut next = 0;
         while next < ranking.order.len() {
             let (c, gains, probed) = ranking.order[next];
@@ -5930,6 +6068,9 @@ impl Flow<'_> {
         };
         let single = groups.len() == 1;
         let mut pending: Vec<Forced> = vec![];
+        // Each scope's literals proposed by discovery and the targets left
+        // for forcing, in stable batches of scopes.
+        let mut planned: Vec<(&Vec<A>, Vec<(GroundAtom, bool)>, Vec<A>)> = vec![];
         for key in &groups {
             let open: Vec<A> = key
                 .iter()
@@ -5944,55 +6085,110 @@ impl Flow<'_> {
             } else {
                 (vec![], open)
             };
-            let mut forced: Vec<(GroundAtom, bool)> = direct
+            let forced: Vec<(GroundAtom, bool)> = direct
                 .iter()
                 .map(|a| (self.facts[*a].ground.clone(), agreed[a]))
                 .collect();
-            let targets = self.grounds(key);
-            if !rest.is_empty() {
-                self.ask("plan_forced", parent)?;
-                self.asked_about("plan_forced", rest.iter().map(|a| (*a, None)).collect());
-                let clock = Instant::now();
-                let answer = self.value_questions().plan_forced(
-                    &path,
-                    &targets,
-                    &assumed,
-                    PlanHypothesis::Omitted,
-                    &self.grounds(&rest),
+            planned.push((key, forced, rest));
+        }
+        for chunk in planned.chunks(BATCH) {
+            // Ask 33: one batched question whether some scope has a model of
+            // its own in which a proposed literal differs.
+            let asking: Vec<usize> = (0..chunk.len())
+                .filter(|k| !chunk[*k].2.is_empty())
+                .collect();
+            let mut batched: BTreeMap<usize, Vec<(GroundAtom, bool)>> = BTreeMap::new();
+            if self.options.batch_forcing && asking.len() > 1 {
+                let scopes: Vec<ScopeTargets> = asking
+                    .iter()
+                    .map(|k| ScopeTargets {
+                        scope: self.grounds(chunk[*k].0),
+                        targets: self.grounds(&chunk[*k].2),
+                    })
+                    .collect();
+                self.ask("plan_forced (batch)", parent)?;
+                self.asked_about(
+                    "plan_forced (batch)",
+                    asking
+                        .iter()
+                        .flat_map(|k| chunk[*k].2.iter().map(|a| (*a, None)))
+                        .collect(),
                 );
+                let clock = Instant::now();
+                let answer = self
+                    .value_questions()
+                    .plan_forced_batch(&path, &assumed, &scopes);
                 stats.spent[1] += clock.elapsed();
                 let answer = answer?;
-                match answer {
-                    PathForced::Forced(f) => forced.extend(f),
-                    PathForced::Empty => {}
-                    PathForced::Inconclusive(c) => {
-                        self.soft(c)?;
+                if let Some(c) = answer.cutoff {
+                    self.soft(c)?;
+                }
+                if answer.unsupported {
+                    stats.unsupported += 1;
+                } else {
+                    stats.batches += 1;
+                }
+                stats.batch_solves += answer.solves;
+                for (k, forced) in asking.iter().zip(answer.scopes) {
+                    if let Some(forced) = forced {
+                        batched.insert(*k, forced);
                     }
                 }
             }
-            // Only the offered facts, and a true event waits for its
-            // computation.
-            forced.retain(|(atom, value)| {
-                self.index
-                    .get(atom)
-                    .is_some_and(|a| eligible.contains(a) && self.may_prove(*a, *value))
-            });
-            if forced.is_empty() {
-                continue;
-            }
-            pending.push(Forced {
-                key: key.clone(),
-                targets,
-                literals: forced,
-                direct_only: false,
-            });
-            // Without batching, each scope is checked and installed at once;
-            // with it, each full batch as it fills.
-            if !self.options.batch_proof_checks || pending.len() >= BATCH {
-                if !self.install_at_join(parent, s, steps, &path, &assumed, &pending, stats)? {
-                    return Ok(());
+            for (k, (key, direct, rest)) in chunk.iter().enumerate() {
+                let key: &Vec<A> = key;
+                let mut forced = direct.clone();
+                let targets = self.grounds(key);
+                if let Some(found) = batched.remove(&k) {
+                    forced.extend(found);
+                } else if !rest.is_empty() {
+                    if self.options.batch_forcing && asking.len() > 1 {
+                        stats.alone += 1;
+                    }
+                    self.ask("plan_forced", parent)?;
+                    self.asked_about("plan_forced", rest.iter().map(|a| (*a, None)).collect());
+                    let clock = Instant::now();
+                    let answer = self.value_questions().plan_forced(
+                        &path,
+                        &targets,
+                        &assumed,
+                        PlanHypothesis::Omitted,
+                        &self.grounds(rest),
+                    );
+                    stats.spent[1] += clock.elapsed();
+                    let answer = answer?;
+                    match answer {
+                        PathForced::Forced(f) => forced.extend(f),
+                        PathForced::Empty => {}
+                        PathForced::Inconclusive(c) => {
+                            self.soft(c)?;
+                        }
+                    }
                 }
-                pending.clear();
+                // Only the offered facts, and a true event waits for its
+                // computation.
+                forced.retain(|(atom, value)| {
+                    self.index
+                        .get(atom)
+                        .is_some_and(|a| eligible.contains(a) && self.may_prove(*a, *value))
+                });
+                if forced.is_empty() {
+                    continue;
+                }
+                pending.push(Forced {
+                    key: key.clone(),
+                    targets,
+                    literals: forced,
+                    direct_only: false,
+                });
+                // Without batching, each scope is checked and installed at once;
+                // with it, each full batch as it fills.
+                if !self.options.batch_proof_checks || pending.len() >= BATCH {
+                    if !self.install_at_join(parent, s, steps, &path, &assumed, &pending, stats)? {
+                        return Ok(());
+                    }
+                    pending.clear();
+                }
             }
         }
         // The witness and totality checks of the forced scopes, batched
@@ -6211,11 +6407,17 @@ impl Flow<'_> {
             .copied()
             .filter(|x| s.known[*x] != Some(Known::Constant(false)))
             .collect();
-        let accounted = self.covered[group]
-            && possible
+        let values = possible
+            .iter()
+            .all(|x| family.iter().any(|(_, fx)| fx == x));
+        // Ask 34: on an uncovered group, absence (every member false) is one
+        // more outcome. A known true member excludes it; exclusivity alone
+        // never proves that some member holds.
+        let absent = !self.covered[group]
+            && !self.exclusive[group]
                 .iter()
-                .all(|x| family.iter().any(|(_, fx)| fx == x));
-        if !accounted {
+                .any(|x| s.known[*x] == Some(Known::Constant(true)));
+        if !values || (absent && !self.options.absence_classes) {
             return Ok(Unlock::Branch(first));
         }
         // A value's distinguishing constants: its input's arguments where the
@@ -6259,10 +6461,60 @@ impl Flow<'_> {
             }
             Some(guard)
         };
+        // Ask 34: the field's presence, `(v0 OR ... OR vn) AND G`: one live
+        // rule per possible value, each reading that value positively (its
+        // input, its owner or a verified value projection), with an equal
+        // signed residual guard for every value and no other live rule.
+        let member = |b: A| -> Option<(usize, Option<BTreeSet<Vec<(A, bool)>>>)> {
+            match family.iter().position(|(o, x)| *o == b || *x == b) {
+                Some(m) => Some((m, None)),
+                None => (0..family.len()).find_map(|m| projection(b, m).map(|g| (m, Some(g)))),
+            }
+        };
+        let presence = |c: A| -> Option<BTreeSet<Vec<(A, bool)>>> {
+            let mut guards: Vec<Option<BTreeSet<Vec<(A, bool)>>>> = vec![None; family.len()];
+            for (body, _) in &self.facts[c].rules {
+                if self.dead(s, body) {
+                    continue;
+                }
+                let mut literals: BTreeSet<(A, bool)> = body.iter().copied().collect();
+                if literals.iter().any(|(b, p)| literals.contains(&(*b, !*p))) {
+                    continue;
+                }
+                let hits: Vec<(A, (usize, Option<BTreeSet<Vec<(A, bool)>>>))> = literals
+                    .iter()
+                    .filter(|(_, p)| *p)
+                    .filter_map(|(b, _)| member(*b).map(|h| (*b, h)))
+                    .collect();
+                let [(b, (m, inner))] = <[_; 1]>::try_from(hits).ok()?;
+                literals.remove(&(b, true));
+                literals.retain(|(x, _)| !matches!(s.known[*x], Some(Known::Constant(_))));
+                let clauses: Vec<Vec<(A, bool)>> = match inner {
+                    None => vec![literals.into_iter().collect()],
+                    Some(inner) => inner
+                        .into_iter()
+                        .map(|g| {
+                            let mut all: BTreeSet<(A, bool)> = g.into_iter().collect();
+                            all.extend(literals.iter().copied());
+                            all.into_iter().collect()
+                        })
+                        .collect(),
+                };
+                guards[m].get_or_insert_with(BTreeSet::new).extend(clauses);
+            }
+            let guard = guards[0].clone()?;
+            guards
+                .iter()
+                .all(|g| g.as_ref() == Some(&guard))
+                .then_some(guard)
+        };
         let mut columns = BTreeSet::new();
         for &c in frontier {
             if Some(c) != self.hypothesis && !self.facts[c].precedence && !self.facts[c].event {
-                if let Some(guard) = (0..family.len()).find_map(|m| projection(c, m)) {
+                let guard = (0..family.len())
+                    .find_map(|m| projection(c, m))
+                    .or_else(|| absent.then(|| presence(c)).flatten());
+                if let Some(guard) = guard {
                     // A shared guard can itself distinguish two arms.
                     columns.extend(guard.into_iter().flatten().map(|(b, _)| b));
                     continue;
@@ -6270,10 +6522,26 @@ impl Flow<'_> {
             }
             columns.insert(c);
         }
-        let mut rows: Vec<(A, Vec<Observed>)> = vec![];
-        for (o, _) in &family {
+        let columns: Vec<A> = columns.into_iter().collect();
+        // One private rules-only trial per value owner, and for absence one
+        // with every member of the group false together.
+        let mut rows: Vec<(Option<A>, Vec<Observed>)> = vec![];
+        for o in family
+            .iter()
+            .map(|(o, _)| Some(*o))
+            .chain(absent.then_some(None))
+        {
             let mut t = s.clone();
-            self.apply_outcome(&mut t, *o, true)?;
+            if let Some(owner) = o {
+                self.apply_outcome(&mut t, owner, true)?;
+            } else {
+                for &x in &self.exclusive[group] {
+                    if t.known[x] == Some(Known::Computed) {
+                        t.make_constant(x, false);
+                        t.refined.push(x);
+                    }
+                }
+            }
             let mut pending = vec![];
             self.refine(&mut t, &mut pending, &mut |work, n| work.tick(n))?;
             let mut steps = vec![];
@@ -6318,39 +6586,94 @@ impl Flow<'_> {
                     ),
                 })
                 .collect();
-            rows.push((*o, row));
+            rows.push((o, row));
         }
-        // Classes of equal rows, in owner order.
+        let absence = absent.then(|| rows.pop().expect("the absence row").1);
+        // Classes of equal rows among the value owners, in owner order.
+        // Absence has no owner: it is compared, never branched on.
         let mut classes: Vec<(Vec<A>, &Vec<Observed>)> = vec![];
         for (o, row) in &rows {
+            let o = o.expect("a value row");
             match classes.iter_mut().find(|(_, r)| *r == row) {
-                Some((members, _)) => members.push(*o),
-                None => classes.push((vec![*o], row)),
+                Some((members, _)) => members.push(o),
+                None => classes.push((vec![o], row)),
             }
         }
         let names = |this: &Self, members: &[A]| {
-            members
+            let mut shown: Vec<String> = members
                 .iter()
+                .take(8)
                 .map(|o| this.label(&this.facts[*o].key))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .collect();
+            if members.len() > 8 {
+                shown.push(format!("… {} more", members.len() - 8));
+            }
+            shown.join(", ")
         };
-        let shown: Vec<String> = classes
+        let mut shown: Vec<String> = classes
             .iter()
             .map(|(m, _)| format!("{{{}}}", names(self, m)))
             .collect();
+        let absence_class = absence
+            .as_ref()
+            .map(|r| classes.iter().position(|(_, c)| *c == r));
+        if let Some(None) = absence_class {
+            shown.push("{absence}".into());
+        }
+        // The differing heads, one line per class: readable on a field with
+        // many values.
+        let differing = |this: &Self, a: &[Observed], b: &[Observed]| {
+            let heads: Vec<A> = columns
+                .iter()
+                .zip(a.iter().zip(b))
+                .filter(|(_, (x, y))| x != y)
+                .map(|(c, _)| *c)
+                .collect();
+            let mut text: Vec<String> = heads
+                .iter()
+                .take(8)
+                .map(|c| this.label(&this.facts[*c].key))
+                .collect();
+            if heads.len() > 8 {
+                text.push(format!("… {} more", heads.len() - 8));
+            }
+            text.join(", ")
+        };
+        let at = self.path_label(s);
+        let reference = classes[0].1;
+        let mut details = vec![];
+        for (m, row) in &classes[1..] {
+            details.push(format!(
+                "owner class of {} at {at}: differs from {} on {}",
+                self.label(&self.facts[m[0]].key),
+                self.label(&self.facts[classes[0].0[0]].key),
+                differing(self, row, reference)
+            ));
+        }
+        match (&absence, absence_class) {
+            (Some(row), Some(None)) => details.push(format!(
+                "absence at {at}: differs from {} on {}",
+                self.label(&self.facts[classes[0].0[0]].key),
+                differing(self, row, reference)
+            )),
+            (Some(_), Some(Some(i))) => details.push(format!(
+                "absence at {at}: equal to the class of {}",
+                self.label(&self.facts[classes[i].0[0]].key)
+            )),
+            _ => {}
+        }
         if classes.len() == 1 {
             let members: BTreeSet<A> = classes[0].0.iter().copied().collect();
-            self.event(format!(
-                "owner classes at {}: {}; one class covers every outcome: released",
-                self.path_label(s),
-                shown.join(" ")
-            ));
+            let how = match absence_class {
+                Some(None) => "the values form one class apart from absence: released",
+                _ => "one class covers every outcome: released",
+            };
+            self.event(format!("owner classes at {at}: {}; {how}", shown.join(" ")));
+            for d in details {
+                self.event(d);
+            }
             s.release(&members);
             return Ok(Unlock::Released);
-        }
-        if classes.len() < 2 {
-            return Ok(Unlock::Branch(first));
         }
         let (owner, how) = match classes.iter().find(|(m, _)| m.len() == 1) {
             Some((m, _)) => (m[0], "a singleton class"),
@@ -6360,11 +6683,13 @@ impl Flow<'_> {
             }
         };
         self.event(format!(
-            "owner classes at {}: {}; branch on {} ({how})",
-            self.path_label(s),
+            "owner classes at {at}: {}; branch on {} ({how})",
             shown.join(" "),
             self.label(&self.facts[owner].key)
         ));
+        for d in details {
+            self.event(d);
+        }
         Ok(Unlock::Branch(owner))
     }
     /// An arm's steps that the supplied heads need, in their order; arm

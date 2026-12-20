@@ -308,7 +308,16 @@ validation totality checks once over the union of the forced scopes: a model
 of the union restricts to a model of each scope, and union totality on an input
 gives each scope a model there. An empty union, a union gap or a cutoff sends
 each scope to its own question, so a violation is reported only on an
-individual gap; forcing stays per scope (`batch_proof_checks`). A frontier is
+individual gap (`batch_proof_checks`). A join's parent pass also batches its
+forcing questions (`batch_forcing`): in one encoding where each scope's
+equations hold only while it is selected, a model of every scope gives the
+reference values, and the batch asks whether some selected scope has a model
+of its own in which a proposed value differs. Union agreement alone would
+not do: a value can vary in its own scope while every model of the union
+agrees, even when the union is total. An empty union, retained equations or
+a cutoff send unresolved scopes to their own questions. A scope whose
+targets have all been witnessed at both values is already answered.
+Ordinary sweeps and choices under H keep their own questions. A frontier is
 locked when an open frontier fact is owed, its owner is still computed, and
 no other eligible computed premise of the frontier's live rules can be split
 on. A locked frontier branches on the owner owing the most owed frontier
@@ -320,7 +329,16 @@ when every member's live definition requires its corresponding positive value
 test and the remaining rule bodies agree across the family. Their common
 guards, the hypothesis, events and precedence facts stay in the comparison. A class covering
 every outcome still possible is released together, with no branch; otherwise
-the branch is at a class boundary, a single owner first (`owner_classes`).
+the branch is at a class boundary, a single owner first (`owner_classes`). On
+an optional input absence, every member false, is one more trial; it has no
+owner to branch on. The field's presence, one live rule per possible value
+with an equal guard, is left out like the value facts. Values that form one
+class are released together even when absence differs, and presence then
+decides absence once it is computed (`absence_classes`). When every split of
+a turn settles nothing by rules on one of its arms, the downstream turn and
+the fallback under H come first; the best of those splits is taken if neither
+progresses (`one_sided_after_hypothesis`, off by default: a choice under H
+whose check 2 holds only after such a split would be made too early).
 
 **Constants reach computed facts.** A split outcome or a fix can make a fact
 that was already computed constant on its path. Its computed readers are then

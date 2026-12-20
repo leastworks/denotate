@@ -300,7 +300,9 @@ fn funding_with_slotted_observations_splits_before_its_choice() {
     // Funding's expectation has no escape rule, so a choice of it at the
     // root would fail check 2 where funding does not hold. Read through
     // slots, the planner splits first, the choice is made on the arm where
-    // it holds, and both modes plan and replay.
+    // it holds, and both modes plan and replay. The slot split settles
+    // nothing by rules on one arm; ask 35 would choose at the root first
+    // (see the batch 6 handoff), so this keeps the earlier order.
     let text = FUNDING.replace(
         "leaf() :- funding();",
         "leaf() :- funding(), review_applies(), review_result();",

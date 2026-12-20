@@ -3053,19 +3053,72 @@ fn value_family_with_term(card: &str, own: bool, term: &str) -> denotate_ir_text
     loaded(&source)
 }
 
+/// An optional field (ask 34) whose values m0..m2 have value tests g0..g2
+/// (m1 stands for a declared "other" value); `values` > 3 adds values with
+/// no test. Each val(v) shares a knot with the field's presence `present`,
+/// defined by `presence`. `observers` are frontier terms reading the field.
+fn presence_family(
+    presence: &str,
+    values: usize,
+    observers: &str,
+) -> denotate_ir_text::LoadedProgram {
+    let constants: Vec<String> = (0..values).map(|i| format!("m{i}")).collect();
+    let mut source = format!(
+        "sort M; const {}: M; input x(m: M) at_most_one(group_by: ());
+         input y(); input w(); input z(); relation val(m: M); relation present(); {presence}
+         {observers}",
+        constants.join(", ")
+    );
+    for i in 0..3 {
+        source.push_str(&format!(
+            " relation g{i}(); g{i}() :- x(m{i});
+              relation a{i}(); relation b{i}();
+              a{i}() :- g{i}(), !b{i}(); b{i}() :- !g{i}(), !a{i}();
+              val(m{i}) :- g{i}(), y(); val(m{i}) :- g{i}(), val(m{i}), present(), w(), !w();"
+        ));
+    }
+    source.push_str(
+        " relation s2(); s2() :- y(); relation m2f(); relation n2();
+          m2f() :- s2(), !n2(); n2() :- !s2(), !m2f();
+          verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    loaded(&source)
+}
+
+/// pos, like a POS term, holds for a present value other than m2; term2
+/// for m2 only.
+const POS_TERM2: &str =
+    "relation pos(); pos() :- x(m0), y(); pos() :- x(m1), y(); pos() :- pos(), w(), !w();
+     relation term2(); term2() :- x(m2), y(); term2() :- !x(m2), term2(), w(), !w();";
+
+/// The value tests' presence through their value facts.
+const PRESENCE: &str = "present() :- val(m0); present() :- val(m1); present() :- val(m2);";
+
 /// One value family build, with parent proofs off and one candidate per
 /// shortlist so the value tests join in order.
 fn family_build(
     p: &denotate_ir_text::LoadedProgram,
     owner_classes: bool,
 ) -> (denotate_plan::completion::Plan, Vec<String>) {
+    family_build_with(
+        p,
+        Options {
+            owner_classes,
+            ..Default::default()
+        },
+    )
+}
+
+fn family_build_with(
+    p: &denotate_ir_text::LoadedProgram,
+    options: Options,
+) -> (denotate_plan::completion::Plan, Vec<String>) {
     let (build, events) = build_with_events(
         p,
         &Options {
             join_parent_proofs: false,
             max_split_candidates: 1,
-            owner_classes,
-            ..Default::default()
+            ..options
         },
     );
     let Build::Ready(plan) = build else {
@@ -3102,8 +3155,30 @@ fn a_locked_value_family_branches_at_its_class_boundary() {
             .is_some_and(|e| e.starts_with("split on g0 at []")),
         "{events:#?}"
     );
+    // On an optional field absence is compared too (ask 34); without it,
+    // ask 31's owner is taken.
     let p = value_family("at_most_one", false);
     let (plan, events) = family_build(&p, true);
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "owner classes at []: {g0, g1} {g2}; branch on g2 (a singleton class)"),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "absence at []: equal to the class of g0"),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+    let (plan, events) = family_build_with(
+        &p,
+        Options {
+            absence_classes: false,
+            ..Default::default()
+        },
+    );
     assert!(
         events
             .iter()
@@ -3122,8 +3197,8 @@ fn one_class_covering_every_remaining_value_is_released_together() {
     // Each val(v) is owed by its own value test only. Once g2 is false the
     // remaining owners agree on the knot and cover every outcome left, so
     // they are released together; the branch on g0 that ask 31 would take
-    // is not needed where nothing else stays open. On an optional field no
-    // class is released.
+    // is not needed where nothing else stays open. On an optional field
+    // they are released only with absence compared (ask 34).
     let p = value_family("exactly_one", true);
     let (plan, events) = family_build(&p, true);
     assert!(
@@ -3142,11 +3217,134 @@ fn one_class_covering_every_remaining_value_is_released_together() {
     assert_eq!(validate_all(&p, &single), 12);
     let p = value_family("at_most_one", true);
     let (plan, events) = family_build(&p, true);
+    assert!(events.iter().any(|e| e.contains("released")), "{events:#?}");
+    assert_eq!(validate_all(&p, &plan), 16);
+    let (plan, events) = family_build_with(
+        &p,
+        Options {
+            absence_classes: false,
+            ..Default::default()
+        },
+    );
     assert!(
         !events.iter().any(|e| e.contains("released")),
         "{events:#?}"
     );
     assert_eq!(validate_all(&p, &plan), 16);
+}
+
+#[test]
+fn an_optional_field_compares_absence_at_its_class_boundary() {
+    // present, one value fact per value under the same guard, is the
+    // field's presence: left out of the comparison, g0 and g1 agree. pos
+    // separates them from absence, term2 separates m2: the branch is on g2,
+    // and absence is a class of its own with no owner to branch on.
+    let p = presence_family(PRESENCE, 3, POS_TERM2);
+    for validate_lowering in [false, true] {
+        let (plan, events) = family_build_with(
+            &p,
+            Options {
+                validate_lowering,
+                ..Default::default()
+            },
+        );
+        assert!(
+            events.iter().any(|e| e
+                == "owner classes at []: {g2} {g0, g1} {absence}; branch on g2 (a singleton class)"),
+            "{events:#?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.starts_with("absence at []: differs from g2 on ")),
+            "{events:#?}"
+        );
+        // Every permitted input, absence and each value, in both orders.
+        assert_eq!(validate_all(&p, &plan), 32);
+    }
+    let (plan, events) = family_build_with(
+        &p,
+        Options {
+            absence_classes: false,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with("owner classes")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 32);
+}
+
+#[test]
+fn presence_stays_compared_unless_its_whole_definition_is_the_values() {
+    // An unequal guard or an extra live rule leaves present an ordinary
+    // observer, whose residual rule names each arm's own value; a value
+    // with no test at the lock falls back to ask 31.
+    for presence in [
+        "present() :- val(m0); present() :- val(m1); present() :- val(m2), w();",
+        "present() :- val(m0); present() :- val(m1); present() :- val(m2);
+         present() :- val(m0), val(m1);",
+    ] {
+        let p = presence_family(presence, 3, POS_TERM2);
+        let (plan, events) = family_build(&p, true);
+        let classes = events
+            .iter()
+            .find(|e| e.starts_with("owner classes at []:"))
+            .unwrap_or_else(|| panic!("{events:#?}"));
+        assert!(classes.contains("{g0} {g1}"), "{presence}: {classes}");
+        assert_eq!(validate_all(&p, &plan), 32);
+    }
+    let p = presence_family(PRESENCE, 4, POS_TERM2);
+    let (plan, events) = family_build(&p, true);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("locked frontier at []")),
+        "{events:#?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with("owner classes")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 40);
+}
+
+#[test]
+fn values_alike_apart_from_absence_are_released_together() {
+    // pos is present or zz: every value agrees on it, absence does not.
+    // The values are released together; absence has no owner to branch on.
+    let p = presence_family(
+        PRESENCE,
+        3,
+        "relation pos(); pos() :- x(m0), y(); pos() :- x(m1), y(); pos() :- x(m2), y();
+         pos() :- zz(), y(); pos() :- pos(), w(), !w(); relation zz(); zz() :- z();",
+    );
+    let (plan, events) = family_build(&p, true);
+    assert!(
+        events.iter().any(|e| e
+            == "owner classes at [s2 = true]: {g0, g1, g2} {absence}; the values form one class apart from absence: released"),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "absence at [s2 = true]: differs from g0 on pos"),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 32);
+    let (plan, events) = family_build_with(
+        &p,
+        Options {
+            absence_classes: false,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !events.iter().any(|e| e.contains("released")),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 32);
 }
 
 #[test]
@@ -3217,6 +3415,7 @@ fn a_stopped_join_reports_proofs_from_its_completed_batch() {
         &Options {
             max_split_candidates: 1,
             max_oracle_calls: Some(115),
+            batch_forcing: false,
             ..Default::default()
         },
     );
@@ -3238,4 +3437,44 @@ fn a_stopped_join_reports_proofs_from_its_completed_batch() {
         .unwrap();
     assert!(count > 0 && count < 150, "{stop}");
     assert!(asked_kind(&events, "plan_exists (original witness, union)") > 0);
+}
+
+#[test]
+fn a_join_batches_its_forcing_questions() {
+    // The same 150 one-arm facts, each forced in its own scope: with
+    // ask 33 a few batched questions prove them all, each scope on its own
+    // equations, within the call limit that stopped scope-by-scope forcing.
+    let mut source = String::from(
+        "input x(); input y(); input z();
+         relation rdy() precedence; rdy() :- z(); rdy() :- !z();
+         relation g(); g() :- x(); relation s2(); s2() :- y();
+         relation a(); relation bb(); a() :- g(), !bb(); bb() :- !g(), !a();
+         relation m2(); relation n2(); m2() :- s2(), !n2(); n2() :- !s2(), !m2();",
+    );
+    for i in 0..150 {
+        source.push_str(&format!(
+            " relation k{i}(); k{i}() :- g(); k{i}() :- !g(), m2(); k{i}() :- !g(), !m2();"
+        ));
+    }
+    source.push_str(" verification v { semantics: completion; assumptions: []; obligations: []; }");
+    let p = loaded(&source);
+    let (_, events) = build_with_events(
+        &p,
+        &Options {
+            max_split_candidates: 1,
+            max_oracle_calls: Some(115),
+            ..Default::default()
+        },
+    );
+    let join = events
+        .iter()
+        .find(|e| e.starts_with("join on g at [] (#1): joined;"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(join.contains("proved 150, owed 0"), "{join}");
+    assert!(join.contains("forcing 0 ("), "{join}");
+    assert!(
+        join.contains("forcing batches 3 (")
+            && join.contains(", 0 scopes on their own, 0 batches unsupported)"),
+        "{join}"
+    );
 }

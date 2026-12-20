@@ -487,6 +487,157 @@ fn admission(slot: bool) -> String {
     )
 }
 
+/// A raw toggle t behind k, read with the designated admission by line: a
+/// split on k settles line on its false arm only.
+const TOGGLED: &str = "input t(); input review_result();
+     relation k(); k() :- t();
+     relation admission(); admission() :- admission();
+     relation line(); line() :- k(), admission();
+     relation accepted(); accepted() :- admission(), review_result();
+     verification v { semantics: completion; hypothesis: accepted;
+                      decisions: []; assumptions: []; obligations: []; }";
+
+/// A toggled build's events, with admission designated and ask 35 on or
+/// off.
+fn toggled(
+    source: &str,
+    one_sided_after_hypothesis: bool,
+    max_splits: Option<usize>,
+) -> (LoadedProgram, Build, Vec<String>) {
+    let p = loaded(source);
+    let admission = key(&p, "admission", &[]);
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([admission.relation.clone()])),
+        one_sided_after_hypothesis,
+        max_splits,
+        ..Options::default()
+    };
+    let (build, events) = built_with_events(&p, &options);
+    (p, build, events.into_iter().map(|e| e.what).collect())
+}
+
+fn position(events: &[String], prefix: &str) -> Option<usize> {
+    events.iter().position(|e| e.starts_with(prefix))
+}
+
+#[test]
+fn a_one_sided_split_waits_for_the_choice_under_h() {
+    // Split on k settles line on its false arm only. With ask 35 the
+    // choice of admission under H comes first and settles line: no split.
+    let (p, build, events) = toggled(TOGGLED, true, None);
+    assert!(
+        events.iter().any(|e| e
+            == "one-sided turn at []: k waits for the fallback under H (rules-only gains: k 0 / 1)"),
+        "{events:#?}"
+    );
+    assert!(
+        position(&events, "fallback under H at []").is_some(),
+        "{events:#?}"
+    );
+    assert!(position(&events, "split on k ").is_none(), "{events:#?}");
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 4);
+    let (p, build, events) = toggled(TOGGLED, false, None);
+    let split = position(&events, "split on k at []").unwrap_or_else(|| panic!("{events:#?}"));
+    let fallback =
+        position(&events, "fallback under H at []").unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(split < fallback, "{events:#?}");
+    assert!(
+        !events.iter().any(|e| e.starts_with("one-sided")),
+        "{events:#?}"
+    );
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 4);
+    // Without a designation, or at a split limit, nothing waits.
+    let p = loaded(TOGGLED);
+    let options = Options {
+        one_sided_after_hypothesis: true,
+        ..Options::default()
+    };
+    let (_, events) = built_with_events(&p, &options);
+    assert!(
+        !events.iter().any(|e| e.what.starts_with("one-sided")),
+        "{events:#?}"
+    );
+    let (_, limited, events) = toggled(TOGGLED, true, Some(0));
+    assert!(
+        !events.iter().any(|e| e.starts_with("one-sided")),
+        "{events:#?}"
+    );
+    let (_, baseline, _) = toggled(TOGGLED, false, Some(0));
+    assert_eq!(format!("{limited:?}"), format!("{baseline:?}"));
+}
+
+#[test]
+fn a_deferred_one_sided_split_preserves_the_downstream_proof_turn() {
+    let source = TOGGLED.replace(
+        "relation line();",
+        "relation e(); e() :- admission(), !admission(); relation line();",
+    );
+    let (p, build, events) = toggled(&source, true, None);
+    let check = position(&events, "check 1 at []").unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(
+        events[..check]
+            .iter()
+            .any(|event| { event == "proofs at [] over every open fact: 1 targets asked: e" }),
+        "{events:#?}"
+    );
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 4);
+}
+
+#[test]
+fn a_two_sided_split_is_taken_before_the_choice_under_h() {
+    // k2 settles a reader on each arm: it is split on as before, and only
+    // a later turn of one-sided splits waits for H.
+    let source = TOGGLED.replace(
+        "relation line(); line() :- k(), admission();",
+        "relation line(); line() :- k(), admission();
+         input t2(); relation k2(); k2() :- t2();
+         relation l2(); l2() :- k2(), admission(); relation l3(); l3() :- !k2(), admission();",
+    );
+    let (p, build, events) = toggled(&source, true, None);
+    let split = position(&events, "split on k2 at []").unwrap_or_else(|| panic!("{events:#?}"));
+    let waits =
+        position(&events, "one-sided turn at []: k waits").unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(split < waits, "{events:#?}");
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 8);
+}
+
+#[test]
+fn a_one_sided_split_returns_when_nothing_under_h_progresses() {
+    // H does not read admission: no choice under H holds and no guided
+    // split exists, so the saved split on k is taken, as without ask 35.
+    let source = TOGGLED.replace(
+        "accepted() :- admission(), review_result();",
+        "accepted() :- review_result();",
+    );
+    let (_, build, events) = toggled(&source, true, None);
+    let waits = position(&events, "one-sided turn at [accepted = true]: k waits")
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    let taken = position(
+        &events,
+        "one-sided split on k at [accepted = true]: nothing under H progressed",
+    )
+    .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(waits < taken, "{events:#?}");
+    assert!(
+        position(&events, "split on k at [accepted = true]").is_some_and(|s| s > taken),
+        "{events:#?}"
+    );
+    let (_, baseline, _) = toggled(&source, false, None);
+    assert_eq!(format!("{build:?}"), format!("{baseline:?}"));
+}
+
 #[test]
 fn an_admission_check_2_rules_out_stops_validation_at_once() {
     // With nothing computed to split on, the fallback chooses admission at
@@ -515,7 +666,9 @@ fn a_computed_split_comes_before_a_designated_choice() {
     // Read through a slot, eligibility is a computed split: it is taken
     // first, with no check 1 at the root or in a trial arm, and admission is
     // chosen on the eligible arm, where its promise holds. Both modes plan
-    // and replay.
+    // and replay. The split settles nothing by rules on its true arm: with
+    // ask 35 the choice under H comes first, at the root, where check 2
+    // fails (see the batch 6 handoff); this keeps the earlier order.
     let p = loaded(&admission(true));
     let admission = key(&p, "admission", &[]);
     for validate_lowering in [true, false] {
@@ -817,6 +970,189 @@ fn an_unconditionally_true_hypothesis_is_proved_on_its_own_cone() {
         Step::Compute { fact, prerequisites, .. } if *fact == key(&p, "result", &[]) && prerequisites.contains(&key(&p, "h", &[]))
     )));
 }
+/// Each scope's own forcing answer, and the batched one (ask 33).
+fn forced_both_ways(source: &str, scopes: &[&[&str]]) -> (Vec<PathForced>, ForcedBatch) {
+    let p = loaded(source);
+    let e = prepared(&p);
+    let scopes: Vec<ScopeTargets> = scopes
+        .iter()
+        .map(|names| {
+            let atoms: Vec<GroundAtom> = names.iter().map(|n| ground(&p, n, &[])).collect();
+            ScopeTargets {
+                scope: atoms.clone(),
+                targets: atoms,
+            }
+        })
+        .collect();
+    let path = PlanPath::default();
+    let alone = scopes
+        .iter()
+        .map(|t| {
+            e.plan_forced(&path, &t.scope, &[], PlanHypothesis::Omitted, &t.targets)
+                .unwrap()
+        })
+        .collect();
+    let batch = e.plan_forced_batch(&path, &[], &scopes).unwrap();
+    (alone, batch)
+}
+
+fn sorted(mut forced: Vec<(GroundAtom, bool)>) -> Vec<(GroundAtom, bool)> {
+    forced.sort();
+    forced
+}
+
+#[test]
+fn batched_forcing_answers_each_scope_on_its_own_equations() {
+    // u = u, a = u, b = !u and !b: every model of the union has u and a
+    // true, yet in a's own cone u and a may both be false. Nested and
+    // overlapping scopes share an open ancestor s.
+    for (source, scopes) in [
+        (
+            "relation u(); u() :- u(); relation a(); a() :- u();
+             relation b(); b() :- !u(), !b();
+             verification v { semantics: completion; assumptions: []; obligations: []; }",
+            vec![&["a"][..], &["b"]],
+        ),
+        (
+            "input x(); relation s(); s() :- s();
+             relation p(); p() :- s(); p() :- !s();
+             relation q(); q() :- s(), x(); relation r(); r() :- p(), !q();
+             verification v { semantics: completion; assumptions: []; obligations: []; }",
+            vec![&["p"][..], &["q"], &["r"], &["p", "q"], &["r", "p"]],
+        ),
+    ] {
+        let (alone, batch) = forced_both_ways(source, &scopes);
+        assert!(!batch.unsupported && batch.cutoff.is_none(), "{batch:?}");
+        for (own, batched) in alone.into_iter().zip(batch.scopes) {
+            let PathForced::Forced(own) = own else {
+                panic!("{own:?}")
+            };
+            assert_eq!(Some(sorted(own)), batched.map(sorted), "{source}");
+        }
+    }
+    let (alone, batch) = forced_both_ways(
+        "relation u(); u() :- u(); relation a(); a() :- u();
+         relation b(); b() :- !u(), !b();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+        &[&["a"], &["b"]],
+    );
+    assert!(
+        matches!(&alone[0], PathForced::Forced(f) if f.is_empty()),
+        "{alone:?}"
+    );
+    assert_eq!(batch.scopes[0], Some(vec![]));
+}
+
+#[test]
+fn batched_forcing_keeps_completed_scopes_at_a_cutoff() {
+    let p = loaded(
+        "input x(); relation v(); v() :- x();
+        relation c(); c() :- x(); c() :- !x();
+        verification v0 { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let scopes = ["v", "c"].map(|name| {
+        let a = ground(&p, name, &[]);
+        ScopeTargets {
+            scope: vec![a.clone()],
+            targets: vec![a],
+        }
+    });
+    let path = PlanPath::default();
+    let prepare_cut = e
+        .with_work_pool(0)
+        .plan_forced_batch(&path, &[], &scopes)
+        .unwrap();
+    assert!(
+        prepare_cut.cutoff.is_some() && prepare_cut.scopes == [None, None],
+        "{prepare_cut:?}"
+    );
+    // The first solve witnesses both scopes. The second can only refute
+    // v; proving c would require the third (unsatisfiable) solve.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let batch = e
+        .planning_probe(2, until)
+        .plan_forced_batch(&path, &[], &scopes)
+        .unwrap();
+    assert!(batch.cutoff.is_some(), "{batch:?}");
+    assert_eq!(batch.scopes, [Some(vec![]), None], "{batch:?}");
+}
+
+#[test]
+fn batched_forcing_applies_a_carried_choice_on_its_own_arm() {
+    let p = loaded(
+        "input x(); relation g(); g() :- x();
+        relation u(); u() :- u(); relation a(); a() :- u();
+        relation b(); b() :- !u();
+        verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let [x, g, u, a, b] = ["x", "g", "u", "a", "b"].map(|n| ground(&p, n, &[]));
+    let scopes = [a, b].map(|a| ScopeTargets {
+        scope: vec![a.clone()],
+        targets: vec![a],
+    });
+    for v in [false, true] {
+        let path = PlanPath {
+            inputs: BTreeMap::from([(x.clone(), v)]),
+            computed: vec![(
+                g.clone(),
+                PathFormula {
+                    root: 0,
+                    nodes: vec![PathTerm::Read(x.clone())],
+                },
+            )],
+            guarded: vec![(u.clone(), true, g.clone(), true)],
+            ..Default::default()
+        };
+        let batch = e.plan_forced_batch(&path, &[], &scopes).unwrap();
+        for (k, t) in scopes.iter().enumerate() {
+            let PathForced::Forced(local) = e
+                .plan_forced(&path, &t.scope, &[], PlanHypothesis::Omitted, &t.targets)
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(local.len(), usize::from(v));
+            assert_eq!(batch.scopes[k], Some(local));
+        }
+    }
+}
+
+#[test]
+fn batched_forcing_discharges_independent_constants_together() {
+    let mut source = String::from("input x();");
+    for i in 0..12 {
+        source.push_str(&format!(" relation c{i}(); c{i}() :- x(); c{i}() :- !x();"));
+    }
+    source.push_str(" verification v { semantics: completion; assumptions: []; obligations: []; }");
+    let names: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
+    let scopes: Vec<Vec<&str>> = names.iter().map(|n| vec![n.as_str()]).collect();
+    let scopes: Vec<&[&str]> = scopes.iter().map(Vec::as_slice).collect();
+    let (_, batch) = forced_both_ways(&source, &scopes);
+    for forced in &batch.scopes {
+        assert!(
+            matches!(forced, Some(f) if f.len() == 1 && f[0].1),
+            "{batch:?}"
+        );
+    }
+    // One reference model and one unsatisfiable difference question.
+    assert!(batch.solves <= 2, "{batch:?}");
+}
+
+#[test]
+fn an_empty_scope_leaves_the_batch_to_each_scope() {
+    // e = !e has no interpretation: the union has no reference, nothing is
+    // installed from emptiness, and each scope asks on its own.
+    let (alone, batch) = forced_both_ways(
+        "input x(); relation e(); e() :- !e(); relation c(); c() :- x(); c() :- !x();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+        &[&["e"], &["c"]],
+    );
+    assert!(matches!(alone[0], PathForced::Empty), "{alone:?}");
+    assert!(batch.scopes.iter().all(Option::is_none), "{batch:?}");
+}
+
 #[test]
 fn forcing_keeps_the_definitions_of_its_targets() {
     let p = loaded(

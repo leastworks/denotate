@@ -111,6 +111,20 @@ pub struct Options {
     /// settle on the knot; the split is at a class boundary, and a class
     /// covering every remaining outcome is released without a split.
     pub owner_classes: bool,
+    /// Completion plans (ask 34): owner classes of an optional field also
+    /// compare absence, every member false, and release the values when
+    /// they form one class apart from it. `false` takes ask 31's owner.
+    pub absence_classes: bool,
+    /// Completion plans (ask 35): a turn whose splits all settle nothing by
+    /// rules on one arm gives the downstream turn and the fallback under H
+    /// their turn first, then takes its split. Off by default: a choice under
+    /// H whose check 2 holds only after such a split would be made too early.
+    /// `false` takes the split at once.
+    pub one_sided_after_hypothesis: bool,
+    /// Completion plans (ask 33): a join's parent proofs ask one batched
+    /// question whether any scope has a counterexample to its own forced
+    /// literals, each under its own equations. `false` asks each scope.
+    pub batch_forcing: bool,
     /// Completion plans: checker work one question may use across all its
     /// searches. Counted, so where a question stops does not depend on the
     /// machine; `None` leaves each search to `meaning`'s work limit alone.
@@ -177,6 +191,9 @@ impl Default for Options {
             batch_proof_checks: true,
             locked_owner_first: true,
             owner_classes: true,
+            absence_classes: true,
+            one_sided_after_hypothesis: false,
+            batch_forcing: true,
             question_work: Some(1_000_000_000),
             classification_probe_work: 100_000_000,
             ranking_probe_work: 20_000_000,

@@ -11,7 +11,7 @@ use denotate_plan::{Build, Options, Planner, Problem};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
 
-const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none] [--discovery-width N] [--discovery-patience N|none] [--discovery-directed-phase] [--ranking-probes N] [--no-ranking-peel] [--no-trial-cache] [--no-join-every-split] [--no-branch-complete-arms] [--no-join-parent-proofs] [--no-batch-proof-checks] [--no-locked-owner-first] [--no-owner-classes] [--validate-lowering]\n\
+const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION ...] [--hypothesis-settles RELATION ...] [--sweep-questions N|none] [--discovery-width N] [--discovery-patience N|none] [--discovery-directed-phase] [--ranking-probes N] [--no-ranking-peel] [--no-trial-cache] [--no-join-every-split] [--no-branch-complete-arms] [--no-join-parent-proofs] [--no-batch-proof-checks] [--no-locked-owner-first] [--no-owner-classes] [--no-absence-classes] [--one-sided-after-hypothesis] [--no-batch-forcing] [--validate-lowering]\n\
   --engine sat (optional; planning always uses SAT)\n\
   --max-atoms N --max-rules N --max-dependencies N --max-work N --timeout-ms N\n\
   --sat-max-solves N --sat-max-refinements N --sat-max-polls N\n\
@@ -22,7 +22,7 @@ const USAGE: &str = "just plan-den ROOT --verification NAME [--output RELATION .
   --compact (one-line JSON)\n\
 SAT defaults: shared cooperative 120000 ms after loading (a completion plan has no deadline unless --timeout-ms is passed, and then the deadline only stops the build; its counted allowances do not depend on it); 5M atoms, 7M rules, 50M dependencies, 2B work. Explicit flags override.\n\
 Exports a conditional plan for permitted inputs, not executable code or input validation.\n\
-A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --discovery-directed-phase (completion only, an experiment) sets the solver's saved phases before each difference round so that it tries to flip the whole chunk. Completed discoveries agree; a cutoff can leave different targets unanswered. --question-work N|none (completion only; default 1000000000) is the checker work one question may use across all its searches; --classification-probe N (solves; 0 skips) and --classification-probe-work N (default 100000000) bound the root classification probes together; --ranking-probe-work N (default 20000000) bounds each ranking probe. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --no-ranking-peel (completion only) keeps the probes when a rules-only trial settles at least 90% of the open facts on one arm; by default such a split is taken without them. --no-trial-cache (completion only, for measurement) recomputes every rules-only trial instead of reusing the effect of an input set shared by several trials; the scores are the same. --no-join-every-split (completion only, for comparisons) joins the arms of a split only when both settle facts of a stuck cycle, as before; by default every split whose two arms are feasible and do not reject is joined, and the facts one arm settled wait for the selector to be split on again. Each of these is on by default; for comparisons, --no-branch-complete-arms joins a split with a complete arm, --no-join-parent-proofs owes every fact one arm settled instead of offering it for a proof on the parent path, --no-batch-proof-checks asks every proof's original-witness and totality checks on its own scope instead of once over the union first, --no-locked-owner-first leaves a locked frontier's owner to the late demand, and --no-owner-classes branches on owners one at a time instead of by class. --max-splits N bounds the two-arm splits of a build: by default 128 for a stable plan and no bound for a completion plan, whose counted allowances bound it; an explicit value applies to both, 0 included. A completion path stopped by --max-splits or --max-split-depth (default 64) is reported inconclusive (plan-split-limit), not blocked. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
+A stable plan needs at least one --output. A completion plan (v8) takes none: it settles every derived fact of the program on each path that a proven rejection does not end. --hypothesis-settles (completion only, repeatable) names a relation whose facts may be settled directly under the hypothesis. --sweep-questions N|none (completion only, an experiment; default 16) sets the checker questions a sweep of proofs asks before a split by rules alone gets a turn; none settles first. --discovery-width N (completion only; default 256) sets the targets per difference clause of the shared ordinary discovery, and --discovery-patience N|none (default none) the consecutive rounds without a confirmed chunk after which it yields its conclusions so far; none never yields. --discovery-directed-phase (completion only, an experiment) sets the solver's saved phases before each difference round so that it tries to flip the whole chunk. Completed discoveries agree; a cutoff can leave different targets unanswered. --question-work N|none (completion only; default 1000000000) is the checker work one question may use across all its searches; --classification-probe N (solves; 0 skips) and --classification-probe-work N (default 100000000) bound the root classification probes together; --ranking-probe-work N (default 20000000) bounds each ranking probe. --ranking-probes N (completion only; default 8) probes the first N shortlisted split candidates with one forcing question per arm over the heaviest frontier facts; 0 ranks by rules alone. --no-ranking-peel (completion only) keeps the probes when a rules-only trial settles at least 90% of the open facts on one arm; by default such a split is taken without them. --no-trial-cache (completion only, for measurement) recomputes every rules-only trial instead of reusing the effect of an input set shared by several trials; the scores are the same. --no-join-every-split (completion only, for comparisons) joins the arms of a split only when both settle facts of a stuck cycle, as before; by default every split whose two arms are feasible and do not reject is joined, and the facts one arm settled wait for the selector to be split on again. Each of these is on by default; for comparisons, --no-branch-complete-arms joins a split with a complete arm, --no-join-parent-proofs owes every fact one arm settled instead of offering it for a proof on the parent path, --no-batch-proof-checks asks every proof's original-witness and totality checks on its own scope instead of once over the union first, --no-locked-owner-first leaves a locked frontier's owner to the late demand, --no-owner-classes branches on owners one at a time instead of by class, --no-absence-classes takes a locked optional field's first owner instead of comparing absence with its values, and --no-batch-forcing asks a join's parent forcing questions one scope at a time. --one-sided-after-hypothesis (off by default) lets a turn whose splits all settle nothing by rules on one arm give the downstream turn and the fallback under H their turn first; a choice under H whose check 2 holds only after such a split is then made too early. --max-splits N bounds the two-arm splits of a build: by default 128 for a stable plan and no bound for a completion plan, whose counted allowances bound it; an explicit value applies to both, 0 included. A completion path stopped by --max-splits or --max-split-depth (default 64) is reported inconclusive (plan-split-limit), not blocked. --validate-lowering (completion only) verifies the lowering's two promises instead of trusting them: ordinary totality (every input reaching a path has an interpretation of a settled component's scope) and check 2 for each designated choice under the hypothesis. Forcing and check 1 are proved in both modes. The first confirmed violation of either stops the build with its input, path, earlier choices and literal; a cutoff leaves the candidate unverified.";
 #[derive(Clone)]
 struct Args {
     root: PathBuf,
@@ -80,6 +80,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             result.sweeps = true;
             continue;
         }
+        if arg == "--one-sided-after-hypothesis" {
+            result.options.one_sided_after_hypothesis = true;
+            continue;
+        }
         if arg == "--no-ranking-peel" {
             result.options.ranking_peel = false;
             result.sweeps = true;
@@ -91,6 +95,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--no-batch-proof-checks" => Some(&mut result.options.batch_proof_checks),
             "--no-locked-owner-first" => Some(&mut result.options.locked_owner_first),
             "--no-owner-classes" => Some(&mut result.options.owner_classes),
+            "--no-absence-classes" => Some(&mut result.options.absence_classes),
+            "--no-batch-forcing" => Some(&mut result.options.batch_forcing),
             _ => None,
         };
         if let Some(switch) = switch {
@@ -1550,6 +1556,8 @@ mod completion_tests {
             "--no-batch-proof-checks",
             "--no-locked-owner-first",
             "--no-owner-classes",
+            "--no-absence-classes",
+            "--no-batch-forcing",
         ])
         .unwrap()
         .options;
@@ -1559,6 +1567,8 @@ mod completion_tests {
                 && !o.batch_proof_checks
                 && !o.locked_owner_first
                 && !o.owner_classes
+                && !o.absence_classes
+                && !o.batch_forcing
         );
         let d = &default.options;
         assert!(
@@ -1567,6 +1577,15 @@ mod completion_tests {
                 && d.batch_proof_checks
                 && d.locked_owner_first
                 && d.owner_classes
+                && d.absence_classes
+                && d.batch_forcing
+        );
+        assert!(
+            !d.one_sided_after_hypothesis
+                && args(&["--one-sided-after-hypothesis"])
+                    .unwrap()
+                    .options
+                    .one_sided_after_hypothesis
         );
         assert!(
             args(&["--discovery-directed-phase"])
