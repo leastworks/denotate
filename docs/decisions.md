@@ -77,7 +77,7 @@ Consumers explicitly refuse completion declarations until their preparation and
 checking paths implement that meaning; they never silently fall back to stable
 checking. The experimental Rust completion API and SAT CLI support this meaning;
 the BDD CLI, editor and scorecard still refuse it. The separate completion planner
-exports whole-program v8 plans. The stable planner exports v4 output-cone plans.
+exports whole-program v9 plans. The stable planner exports v4 output-cone plans.
 
 `no_rejections(H)` is a selectable obligation, with the same hypothesis as its
 completion verification. It is not an assumption: restricting inputs to the ones

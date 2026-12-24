@@ -67,7 +67,7 @@ direction for such programs separates meaning from schedule:
   (no phase-local deadlines for linear passes, deterministic limits enforced in the
   solver, one owner per allowance) and one encoding per scope with pins as assumptions.
   Whole-program completion plans have derived-fact branches, joins, rejection
-  terminals, a level-1 reference interpreter and v8 export. Definition islands
+  terminals, a level-1 reference interpreter and v9 export. Definition islands
   inside otherwise stable programs remain later work.
 - **Staged execution plans.** A generic driver builds what a DSL compiler's dataflow
   phase builds: a DAG of branches on facts settled earlier, nodes that compute values

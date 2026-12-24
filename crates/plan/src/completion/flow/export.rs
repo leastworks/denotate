@@ -19,6 +19,7 @@ fn steps(steps: &[Step]) -> Value {
                     prerequisites,
                     definition,
                     sources,
+                    covered,
                 } => object([
                     ("kind", json!("compute")),
                     ("fact", atom(fact)),
@@ -26,6 +27,7 @@ fn steps(steps: &[Step]) -> Value {
                     ("prerequisites", atoms(prerequisites)),
                     ("definition", expression(definition)),
                     ("sources", rules(sources)),
+                    ("covered", rules(covered)),
                 ]),
                 Step::Settle {
                     fact,
@@ -92,13 +94,14 @@ fn block(b: &Block) -> Value {
 }
 impl Plan {
     pub fn to_json(&self) -> Value {
-        let mut j = json!({"version":8,"state":"ready","semantics":"completion",
+        let mut j = json!({"version":9,"state":"ready","semantics":"completion",
             "verification":qualified(&self.verification.0),
             "hypothesis":self.hypothesis.as_ref().map(atom),
-            "contract":"caller-certified W; one run per permitted input assignment follows one path of the tree; a step runs once its prerequisites are settled; compute evaluates the fact's rules on the path from its prerequisites and inputs alone, which decide its definition (a settled literal that eliminates a sibling rule is a prerequisite); settle gives a value proved for every run reaching it (under the hypothesis for designated facts); a join runs the arm for the computed value of its fact and supplies the listed facts to the rest of its block, keeping the arm's other values private; complete settles every derived fact; rejected ends a run whose path has no interpretation of the hypothesis's cone with the hypothesis, recording it false, and later facts may stay unset; the run accepts exactly when the hypothesis is true",
+            "contract":"caller-certified W; one run per permitted input assignment follows one path of the tree; a step runs once its prerequisites are settled; compute evaluates the fact's rules on the path from its prerequisites and inputs alone, which decide its definition (a settled literal that eliminates a sibling rule is a prerequisite); settle gives a value proved for every run reaching it (under the hypothesis for designated facts); a join runs the arm for the computed value of its fact and supplies the listed facts to the rest of its block, keeping the arm's other values private; a designated fact's rules listed under leftOut are not part of its definition: each reads the hypothesis negatively and the fact itself positively, so it is dead on every accepted run and supports only a value the other rules give; a compute step's covered rules are left out of its definition on that path because each is covered under the hypothesis there; a run that rejects may carry values that contradict rules left out under the hypothesis (leftOut or covered), directly or through facts proved on the whole program, while every compute step still agrees with its own definition; complete settles every derived fact; rejected ends a run whose path has no interpretation of the hypothesis's cone with the hypothesis, recording it false, and later facts may stay unset; the run accepts exactly when the hypothesis is true",
             "assumptions":self.assumptions.iter().map(|a|qualified(&a.0)).collect::<Vec<_>>(),
             "inputs":self.inputs.iter().map(atom).collect::<Vec<_>>(),
             "facts":self.facts.len(),
+            "leftOut":self.left_out.iter().map(|(f, r)| json!({"fact":atom(f),"rules":rules(r)})).collect::<Vec<_>>(),
             "size":{"splits":self.splits()}
         });
         j["plan"] = block(&self.root);

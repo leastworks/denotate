@@ -30,6 +30,14 @@ pub struct Execution {
     /// fact its own step settles. Proofs and the check of a step against its
     /// definition consume nothing.
     pub reads: Vec<(usize, AtomKey)>,
+    /// Facts whose values on this run rest on a rule left out under H (asks
+    /// 39a, 39b), in order, arm values included: computed with an escape or
+    /// covered rule left out, or computed from such a value. On a run that
+    /// rejects, a value may contradict its rules only through these.
+    pub omissions: Vec<AtomKey>,
+    /// The values still in scope at the terminal that depend on an omission.
+    /// A private join-arm value and a later value of its fact are distinct.
+    pub tainted_values: BTreeSet<AtomKey>,
 }
 /// A proof step as it ran: its claim and the values of its prerequisites
 /// (the path's outcomes and earlier choices under H) before the step.
@@ -59,6 +67,14 @@ struct Runner<'p> {
     proofs: Vec<Proof>,
     reads: Vec<(usize, AtomKey)>,
     region: Vec<(usize, bool)>,
+    /// Designated facts whose escapes the plan leaves out (ask 39a).
+    escapes: &'p BTreeMap<AtomKey, BTreeSet<RuleKey>>,
+    /// Facts whose values on this run rest on an omission, in order.
+    omissions: Vec<AtomKey>,
+    tainted: BTreeSet<AtomKey>,
+    /// A proof whose definition contradicts it only through tainted values:
+    /// an error unless the run rejects.
+    held: Option<AtomKey>,
 }
 impl Plan {
     /// The caller certifies that `inputs` is permitted. Steps run once their
@@ -66,7 +82,11 @@ impl Plan {
     /// sees only its prerequisites and the inputs, which must decide the
     /// fact's definition with the computed value. A proof step whose
     /// definition the values before it decide otherwise is also
-    /// `DefinitionMismatch`: an internal error of the planner. A proof's
+    /// `DefinitionMismatch`: an internal error of the planner. A computation
+    /// always decides its retained definition. A proof that contradicts its
+    /// definition after rules were left out on this run (an escape, or a
+    /// covered rule of a step run) is an error only if the run does not
+    /// reject. A proof's
     /// conditions need a checker; `proofs` lists them for a validator.
     pub fn execute(
         &self,
@@ -87,6 +107,10 @@ impl Plan {
             proofs: vec![],
             reads: vec![],
             region: vec![],
+            escapes: &self.left_out,
+            omissions: vec![],
+            tainted: BTreeSet::new(),
+            held: None,
         };
         for k in &self.inputs {
             r.work.tick()?;
@@ -137,6 +161,10 @@ impl Plan {
                 }
             }
         };
+        // A held mismatch stands unless the run rejects.
+        if let (Some(fact), false) = (r.held.take(), outcome == Outcome::Rejected) {
+            return Err(ExecutionError::DefinitionMismatch(fact));
+        }
         Ok(Execution {
             outcome,
             values: r.values,
@@ -145,6 +173,8 @@ impl Plan {
             branches: r.branches,
             proofs: r.proofs,
             reads: r.reads,
+            omissions: r.omissions,
+            tainted_values: r.tainted,
         })
     }
 }
@@ -183,6 +213,7 @@ impl<'p> Runner<'p> {
                 expression,
                 prerequisites,
                 definition,
+                covered,
                 ..
             } => {
                 let visible = self.visible(prerequisites)?;
@@ -197,8 +228,20 @@ impl<'p> Runner<'p> {
                 let at = self.trace.len();
                 self.reads
                     .extend(consumed.into_iter().map(|k| (at, k.clone())));
-                if partial(definition, &visible, &mut self.work)? != Some(v) {
+                // A computation always decides its retained definition.
+                if partial(definition, &visible, None, &mut self.work)? != Some(v) {
                     return Err(ExecutionError::DefinitionMismatch(fact.clone()));
+                }
+                // Hide affected prerequisites to check whether the remaining
+                // inputs and prerequisites already decide the retained rules.
+                if !covered.is_empty()
+                    || self.escapes.contains_key(fact)
+                    || (prerequisites.iter().any(|k| self.tainted.contains(k))
+                        && partial(definition, &visible, Some(&self.tainted), &mut self.work)?
+                            != Some(v))
+                {
+                    self.tainted.insert(fact.clone());
+                    self.omissions.push(fact.clone());
                 }
                 self.set(fact, v)?;
                 if v {
@@ -215,8 +258,10 @@ impl<'p> Runner<'p> {
                 definition,
                 ..
             } => {
-                if partial(definition, &self.values, &mut self.work)?.is_some_and(|v| v != *value) {
-                    return Err(ExecutionError::DefinitionMismatch(fact.clone()));
+                if partial(definition, &self.values, None, &mut self.work)?
+                    .is_some_and(|v| v != *value)
+                {
+                    self.mismatch(fact, definition, *value)?;
                 }
                 // Only computation, after the wait, gives these values.
                 if self.precedence.contains(fact) || *value && self.events.contains(fact) {
@@ -260,9 +305,34 @@ impl<'p> Runner<'p> {
                 }
                 self.values
                     .retain(|k, _| before.contains(k) || supplies.contains(k));
+                self.tainted.retain(|k| self.values.contains_key(k));
                 Ok(())
             }
         }
+    }
+    /// A proof whose definition the values so far decide otherwise: an
+    /// error at once, unless the contrary decision rests on a tainted value
+    /// (it disappears without them), in which case it stands unless the run
+    /// rejects.
+    fn mismatch(
+        &mut self,
+        fact: &AtomKey,
+        definition: &Expression,
+        value: bool,
+    ) -> std::result::Result<(), ExecutionError> {
+        if self.tainted.is_empty()
+            || partial(
+                definition,
+                &self.values,
+                Some(&self.tainted),
+                &mut self.work,
+            )?
+            .is_some_and(|v| v != value)
+        {
+            return Err(ExecutionError::DefinitionMismatch(fact.clone()));
+        }
+        self.held.get_or_insert_with(|| fact.clone());
+        Ok(())
     }
     fn set(&mut self, fact: &AtomKey, v: bool) -> std::result::Result<(), ExecutionError> {
         if self.values.insert(fact.clone(), v).is_some() {
@@ -381,15 +451,23 @@ fn consume<'e>(
 fn partial(
     e: &Expression,
     values: &BTreeMap<AtomKey, bool>,
+    hidden: Option<&BTreeSet<AtomKey>>,
     work: &mut crate::run::Work,
 ) -> std::result::Result<Option<bool>, ExecutionError> {
+    let read = |k: &AtomKey| {
+        if hidden.is_some_and(|keys| keys.contains(k)) {
+            None
+        } else {
+            values.get(k).copied()
+        }
+    };
     let mut v: Vec<Option<bool>> = Vec::with_capacity(e.nodes.len());
     for (i, t) in e.nodes.iter().enumerate() {
         work.tick()?;
         let child = |c: &usize| (*c < i).then(|| v[*c]).ok_or(ExecutionError::InvalidPlan);
         let x = match t {
             Term::Constant(b) => Some(*b),
-            Term::Read(k) => values.get(k).copied(),
+            Term::Read(k) => read(k),
             Term::Not(c) => child(c)?.map(|b| !b),
             Term::And(xs) => {
                 let xs = xs
@@ -421,7 +499,7 @@ fn partial(
                 atom,
                 when_true,
                 when_false,
-            } => match values.get(atom) {
+            } => match read(atom) {
                 Some(true) => child(when_true)?,
                 Some(false) => child(when_false)?,
                 None => None,

@@ -37,6 +37,10 @@ pub enum Step {
         /// The fact's original rules; the prerequisites and inputs decide them.
         definition: Expression,
         sources: BTreeSet<RuleKey>,
+        /// Rules left out on this path as covered under H (ask 39b): not in
+        /// `definition`; the value may contradict them only on a run that
+        /// rejects.
+        covered: BTreeSet<RuleKey>,
     },
     /// A value proved for every run reaching this step: on its own cone, or
     /// directly under H for a designated fact (`hypothesis`).
@@ -93,10 +97,17 @@ pub struct Plan {
     precedence: BTreeSet<AtomKey>,
     /// Facts of event relations: settled true only by computation.
     events: BTreeSet<AtomKey>,
+    /// Ask 39a: rules left out of designated facts' definitions.
+    left_out: BTreeMap<AtomKey, BTreeSet<RuleKey>>,
     root: Block,
     oracle_calls: usize,
 }
 impl Plan {
+    /// Rules left out of designated facts' definitions (ask 39a): each reads
+    /// the hypothesis negatively and its own head positively.
+    pub fn left_out(&self) -> &BTreeMap<AtomKey, BTreeSet<RuleKey>> {
+        &self.left_out
+    }
     pub fn hypothesis(&self) -> Option<&AtomKey> {
         self.hypothesis.as_ref()
     }
@@ -206,6 +217,13 @@ pub enum Problem {
         /// A processing question about this input that was cut off; with
         /// no diagnosis, neither processing fault holds there.
         diagnosis: Option<(&'static str, Inconclusive)>,
+    },
+    /// An assignment this complete path computes as rejected has an
+    /// interpretation of H's classification equations with H: rules left
+    /// out under H (ask 39) may have affected the computed verdict.
+    RejectionViolation {
+        path: PathFacts,
+        observation: denotate_check::Observation,
     },
     /// Lowering validation: a promise the lowering makes failed on an input
     /// before a proposed installation, which stops the build. `promise` is
@@ -449,6 +467,11 @@ struct Fact {
     /// An input declared a call's result.
     result: bool,
     rules: Vec<(Vec<(A, bool)>, usize)>,
+    /// Ask 39a: rules left out of a designated fact's definition: each
+    /// reads H negatively and the fact itself positively. A settle step
+    /// keeps them in its definition: a value chosen under H may rest on one
+    /// on a run that rejects.
+    left_out: Vec<(Vec<(A, bool)>, usize)>,
     readers: Vec<A>,
     /// Mentioned by exactly one ground rule instance of the program, and
     /// only positively (C3). Ranking can pass its weight to its premises.
@@ -652,6 +675,9 @@ struct State {
     /// The path context in which a one-sided turn waited for the fallback
     /// under H (ask 35), so that the turn is chosen again once it is spent.
     one_sided: Option<Context>,
+    /// Ask 39b: rules left out on this path and below as covered under H,
+    /// as (fact, rule position).
+    covered: Rc<BTreeSet<(A, usize)>>,
     /// Literals under H attempted since S last grew (`order.len()`): check 1
     /// disagreed or a check was cut off. Check 1's scope grows with S, so
     /// they are asked again once S does.
@@ -850,6 +876,8 @@ struct Flow<'e> {
     engine: &'e q::Engine,
     options: &'e Options,
     work: Work<'e>,
+    /// At least one designated escape was removed from the planner's rules.
+    has_omitted_escape: bool,
     facts: Vec<Fact>,
     index: BTreeMap<GroundAtom, A>,
     /// Only exclusive groups of raw inputs in this verification's contract.
@@ -1103,6 +1131,7 @@ impl Planner<'_> {
                 event: !input && self.corpus.relation(a.relation).is_some_and(|r| r.event),
                 result: input && self.corpus.relation(a.relation).is_some_and(|r| r.result),
                 rules: vec![],
+                left_out: vec![],
                 readers: vec![],
                 read_once: false,
             });
@@ -1134,6 +1163,28 @@ impl Planner<'_> {
                 sources.len() - 1
             });
             facts[head].rules.push((body, source));
+        }
+        // Ask 39a: an escape of a designated fact, a rule reading H
+        // negatively and the fact positively, is dead on every accepted run
+        // and supports only a value the other rules give: left out.
+        let mut has_omitted_escape = false;
+        if let (true, Some(h)) = (
+            options.escape_under_hypothesis,
+            hypothesis.as_ref().and_then(|h| index.get(h).copied()),
+        ) {
+            for (a, fact) in facts.iter_mut().enumerate() {
+                work.tick(fact.rules.len())?;
+                if !fact.designated {
+                    continue;
+                }
+                let (escapes, retained): (Vec<_>, Vec<_>) = fact
+                    .rules
+                    .drain(..)
+                    .partition(|(body, _)| body.contains(&(h, false)) && body.contains(&(a, true)));
+                fact.rules = retained;
+                has_omitted_escape |= !escapes.is_empty();
+                fact.left_out = escapes;
+            }
         }
         // Ground rule instances mentioning each fact, and whether any
         // mentions it negatively; repeats within one body count once.
@@ -1228,6 +1279,7 @@ impl Planner<'_> {
             expired,
             timeout: self.limits.timeout,
             engine: &engine,
+            has_omitted_escape,
             options,
             work,
             facts,
@@ -1354,6 +1406,20 @@ impl Planner<'_> {
                 .map(|a| Ok(self.keys.assumption(*a)?.clone()))
                 .collect::<Result<_>>()?,
             hypothesis: flow.hypothesis.map(|h| flow.facts[h].key.clone()),
+            left_out: flow
+                .facts
+                .iter()
+                .filter(|f| !f.left_out.is_empty())
+                .map(|f| {
+                    (
+                        f.key.clone(),
+                        f.left_out
+                            .iter()
+                            .map(|(_, r)| flow.sources[*r].clone())
+                            .collect(),
+                    )
+                })
+                .collect(),
             inputs: flow
                 .facts
                 .iter()
@@ -1414,6 +1480,7 @@ impl Flow<'_> {
             paused: false,
             structural_none: None,
             one_sided: None,
+            covered: Rc::new(BTreeSet::new()),
             attempted: BTreeMap::new(),
             refusals: vec![],
             ordinary_discovery: None,
@@ -1469,6 +1536,23 @@ impl Flow<'_> {
                         return Ok(None);
                     }
                 };
+                // Ask 39: omitted rules must not turn an accepted input into
+                // a rejection the classification equations do not make.
+                if self.has_omitted_escape || !s.covered.is_empty() {
+                    match self.rejection_kept(&s)? {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(None),
+                        Err(cause) => {
+                            let cause = self.soft(cause)?;
+                            self.record(Problem::Undecided {
+                                path: self.path_facts(&s),
+                                question: "rejection verdict",
+                                cause,
+                            });
+                            return Ok(None);
+                        }
+                    }
+                }
                 let done = format!("complete {}: {}", self.path_label(&s), self.progress(&s));
                 self.event(done);
                 self.owe(&s, traced)?;
@@ -1516,7 +1600,11 @@ impl Flow<'_> {
             // turn, a downstream peel or a choice under H can decide; ask 32
             // picks the owner at a class boundary, or releases one class
             // that covers every remaining outcome.
-            if limit.is_none() && self.options.locked_owner_first && !s.owners.is_empty() {
+            if limit.is_none()
+                && self.options.locked_owner_first
+                && !self.options.owner_after_turns
+                && !s.owners.is_empty()
+            {
                 match self.unlock(&mut s)? {
                     Unlock::None => {}
                     Unlock::Released => continue,
@@ -1605,7 +1693,11 @@ impl Flow<'_> {
                     self.deferred_event(
                         &s,
                         split.0,
-                        "the downstream turn and the fallback under H",
+                        if self.options.hypothesis_before_downstream {
+                            "the fallback under H"
+                        } else {
+                            "the downstream turn and the fallback under H"
+                        },
                     );
                     s.one_sided = Some(s.context_key());
                     saved = Some(split);
@@ -1616,7 +1708,14 @@ impl Flow<'_> {
             if self.halted {
                 return Ok(None);
             }
-            if chosen.is_none() && !resuming && s.downstream_tried != Some(s.open) {
+            // Ask 37: a split that waits as one-sided goes to the fallback
+            // under H first; downstream splits cannot cut its knot.
+            let skip_downstream = saved.is_some() && self.options.hypothesis_before_downstream;
+            if chosen.is_none()
+                && !resuming
+                && !skip_downstream
+                && s.downstream_tried != Some(s.open)
+            {
                 // Deferred downstream work gets a turn before the path
                 // blocks: the splits only downstream rules read, then the
                 // deferred proofs. Frontier scheduling resumes on progress.
@@ -1683,6 +1782,25 @@ impl Flow<'_> {
                     self.sweep = self.calls;
                 }
                 s.fallback_paused = None;
+                // Ask 39b: rules covered under H leave their facts to rules.
+                if !resuming {
+                    match self.cover_under_hypothesis(&mut s, &mut steps)? {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(cause) => {
+                            let cause = self.soft(cause)?;
+                            self.record(Problem::Undecided {
+                                path: self.path_facts(&s),
+                                question: "coverage",
+                                cause,
+                            });
+                            return Ok(None);
+                        }
+                    }
+                    if self.halted {
+                        return Ok(None);
+                    }
+                }
                 let settled = self.settle_under_hypothesis(&mut s, &mut steps)?;
                 if self.halted {
                     return Ok(None);
@@ -1736,6 +1854,34 @@ impl Flow<'_> {
                 } else if s.one_sided == Some(key) && s.fallback_tried == Some(key) {
                     s.one_sided = None;
                     continue;
+                }
+            }
+            // Ask 38: a locked frontier's owner branch, with ask 32's classes,
+            // once the downstream turn and the fallback under H found nothing.
+            if chosen.is_none()
+                && limit.is_none()
+                && self.options.locked_owner_first
+                && self.options.owner_after_turns
+                && !s.owners.is_empty()
+            {
+                match self.unlock(&mut s)? {
+                    Unlock::None => {}
+                    Unlock::Released => continue,
+                    Unlock::Branch(owner) => match self.demand(&s, owner)? {
+                        Ok(split) => chosen = split,
+                        Err(cause) => {
+                            let cause = self.soft(cause)?;
+                            self.record(Problem::Undecided {
+                                path: self.path_facts(&s),
+                                question: "split trial",
+                                cause,
+                            });
+                            return Ok(None);
+                        }
+                    },
+                }
+                if self.halted {
+                    return Ok(None);
                 }
             }
             // C7: once the independent work is done, a selector that still
@@ -2132,6 +2278,47 @@ impl Flow<'_> {
     fn rejected(&self, s: &State) -> bool {
         s.rejected
     }
+    /// On a complete path with rules left out under H: no assignment the
+    /// plan computes as rejected has an interpretation of H's original
+    /// classification equations with H. The path's branch outcomes and the
+    /// computed H = false restrict only which assignments reach the leaf;
+    /// the classification interpretation stays open (no outcome or carried
+    /// choice is pinned in it). A free H is its assignment's own value, so
+    /// the plan never rejects an assignment H accepts. `false`: recorded.
+    fn rejection_kept(&mut self, s: &State) -> Result<std::result::Result<bool, Inconclusive>> {
+        let Some(h) = self.hypothesis else {
+            return Ok(Ok(true));
+        };
+        if self.facts[h].input || s.known[h] == Some(Known::Constant(true)) {
+            return Ok(Ok(true));
+        }
+        let mut path = self.path_with(s, &[h])?;
+        path.outcomes.push((self.facts[h].ground.clone(), false));
+        path.guarded.clear();
+        self.ask("plan_hypothesis (rejection verdict)", s)?;
+        let answer = self.questions().plan_hypothesis(&path, true)?;
+        self.event(format!(
+            "rejection verdict at {}: {}",
+            self.path_label(s),
+            match &answer {
+                Search::None => "holds",
+                Search::Exists(_) => "an accepted input is rejected",
+                _ => "cut off",
+            }
+        ));
+        match answer {
+            Search::None => Ok(Ok(true)),
+            Search::Exists(observation) => {
+                self.record(Problem::RejectionViolation {
+                    path: self.path_facts(s),
+                    observation,
+                });
+                Ok(Ok(false))
+            }
+            Search::Inconclusive(c) => Ok(Err(c)),
+            Search::NotAnalysed => unreachable!(),
+        }
+    }
     /// On a complete path, every run the plan accepts (every run without a
     /// hypothesis) must satisfy the whole program's equations with the values
     /// it computes.
@@ -2150,8 +2337,10 @@ impl Flow<'_> {
             .collect();
         let mut needed = BTreeSet::new();
         let mut pending: Vec<A> = heads.clone();
+        // Every operand of the authored equation, rules left out under H
+        // (ask 39a) included: the checker encodes the whole equation.
         for &a in &heads {
-            for (body, _) in &self.facts[a].rules {
+            for (body, _) in self.facts[a].rules.iter().chain(&self.facts[a].left_out) {
                 pending.extend(body.iter().map(|(b, _)| *b));
             }
         }
@@ -3348,7 +3537,12 @@ impl Flow<'_> {
         let mut killed = BTreeSet::new();
         let mut waiting = false;
         let mut holds = None;
-        for (body, source) in &self.facts[a].rules {
+        for (i, (body, source)) in self.facts[a].rules.iter().enumerate() {
+            // Covered under H on this path (ask 39b): not part of the
+            // definition the computation decides.
+            if s.covered.contains(&(a, i)) {
+                continue;
+            }
             if self.dead(s, body) {
                 // The settled literals that eliminate this rule.
                 killed.extend(body.iter().filter_map(|(b, p)| match s.known[*b] {
@@ -3380,7 +3574,13 @@ impl Flow<'_> {
             return false;
         }
         if live.is_empty() {
-            let sources = self.facts[a].rules.iter().map(|(_, r)| *r).collect();
+            let sources = self.facts[a]
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !s.covered.contains(&(a, *i)))
+                .map(|(_, (_, r))| *r)
+                .collect();
             self.settle_constant(s, a, false, killed, sources, steps);
             return true;
         }
@@ -3421,19 +3621,42 @@ impl Flow<'_> {
         }
         terms.push(Term::Or(alternatives));
         let root = terms.len() - 1;
+        let (definition, covered) = self.path_definition(s, a);
         s.known[a] = Some(Known::Computed);
         s.formula[a] = Some(Rc::new(F::Or(formula)));
         s.order.push(a);
         s.open -= 1;
         s.settled_by[0] += 1;
+        if !covered.is_empty() {
+            // Its whole equation is compared on accepted runs.
+            s.checked.insert(a);
+        }
         steps.push(Step::Compute {
             fact: self.facts[a].key.clone(),
             expression: Expression { nodes: terms, root },
             prerequisites: self.keys(&prerequisites),
-            definition: self.definition(a),
+            definition,
             sources: live.iter().map(|(_, r)| self.sources[*r].clone()).collect(),
+            covered,
         });
         true
+    }
+    /// The definition a computation of `a` decides on this path, without
+    /// the rules covered under H there (ask 39b), and those rules' sources.
+    fn path_definition(&self, s: &State, a: A) -> (Expression, BTreeSet<RuleKey>) {
+        let rules = &self.facts[a].rules;
+        let covered: BTreeSet<RuleKey> = (0..rules.len())
+            .filter(|i| s.covered.contains(&(a, *i)))
+            .map(|i| self.sources[rules[i].1].clone())
+            .collect();
+        let definition = self.disjunction(
+            rules
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !s.covered.contains(&(a, *i)))
+                .map(|(_, r)| r),
+        );
+        (definition, covered)
     }
     fn keys(&self, atoms: &BTreeSet<A>) -> BTreeSet<AtomKey> {
         atoms.iter().map(|a| self.facts[*a].key.clone()).collect()
@@ -3448,11 +3671,15 @@ impl Flow<'_> {
         sources: BTreeSet<usize>,
         steps: &mut Vec<Step>,
     ) {
+        let (definition, covered) = self.path_definition(s, a);
         s.known[a] = Some(Known::Constant(value));
         s.formula[a] = Some(Rc::new(F::Const(value)));
         s.order.push(a);
         s.open -= 1;
         s.settled_by[0] += 1;
+        if !covered.is_empty() {
+            s.checked.insert(a);
+        }
         steps.push(Step::Compute {
             fact: self.facts[a].key.clone(),
             expression: Expression {
@@ -3460,8 +3687,9 @@ impl Flow<'_> {
                 root: 0,
             },
             prerequisites: self.keys(&prerequisites),
-            definition: self.definition(a),
+            definition,
             sources: sources.iter().map(|r| self.sources[*r].clone()).collect(),
+            covered,
         });
     }
     /// A constant proved by the checker on this path.
@@ -3515,20 +3743,27 @@ impl Flow<'_> {
             hypothesis,
             promised,
             prerequisites: self.keys(&prerequisites),
-            definition: self.definition(a),
+            definition: self.full_definition(a),
             sources: self.facts[a]
                 .rules
                 .iter()
+                .chain(&self.facts[a].left_out)
                 .map(|(_, r)| self.sources[*r].clone())
                 .collect(),
         });
     }
 
-    /// The fact's original rules as one disjunction.
-    fn definition(&self, a: A) -> Expression {
+    /// All the fact's original rules, those left out under H included.
+    fn full_definition(&self, a: A) -> Expression {
+        self.disjunction(self.facts[a].rules.iter().chain(&self.facts[a].left_out))
+    }
+    fn disjunction<'r>(
+        &self,
+        rules: impl Iterator<Item = &'r (Vec<(A, bool)>, usize)>,
+    ) -> Expression {
         let mut terms = vec![];
         let mut alternatives = vec![];
-        for (body, _) in &self.facts[a].rules {
+        for (body, _) in rules {
             let mut conjunction = vec![];
             for (b, p) in body {
                 terms.push(Term::Read(self.facts[*b].key.clone()));
@@ -3568,8 +3803,8 @@ impl Flow<'_> {
         let mut edges = vec![vec![]; open.len()];
         for (i, a) in open.iter().enumerate() {
             self.work.tick(self.facts[*a].rules.len() + 1)?;
-            for (body, _) in &self.facts[*a].rules {
-                if self.dead(s, body) {
+            for (n, (body, _)) in self.facts[*a].rules.iter().enumerate() {
+                if self.dead(s, body) || s.covered.contains(&(*a, n)) {
                     continue;
                 }
                 let escape = self.escape(*a, body);
@@ -3647,8 +3882,8 @@ impl Flow<'_> {
         for (g, members) in groups.iter().enumerate() {
             for &a in members {
                 self.work.tick(self.facts[a].rules.len() + 1)?;
-                for (body, _) in &self.facts[a].rules {
-                    if self.dead(s, body) {
+                for (n, (body, _)) in self.facts[a].rules.iter().enumerate() {
+                    if self.dead(s, body) || s.covered.contains(&(a, n)) {
                         continue;
                     }
                     for (b, _) in body {
@@ -3836,15 +4071,20 @@ impl Flow<'_> {
     fn is_cycle(&self, s: &State, group: &[A]) -> bool {
         let a = group[0];
         group.len() > 1
-            || self.facts[a].rules.iter().any(|(b, _)| {
-                !self.dead(s, b) && !self.escape(a, b) && b.iter().any(|(x, _)| *x == a)
+            || self.facts[a].rules.iter().enumerate().any(|(n, (b, _))| {
+                !self.dead(s, b)
+                    && !s.covered.contains(&(a, n))
+                    && !self.escape(a, b)
+                    && b.iter().any(|(x, _)| *x == a)
             })
     }
     /// An escape rule of `a`: its body supports `a` by `a` itself and needs
     /// the hypothesis false. It permits `a` without other support on runs H
     /// rejects and is dead under H, so its self-edge makes no cycle. While it
-    /// is live, `a` stays open (its value on rejected runs is not the rules'
-    /// to pick); once H is known true it is dead and rules compute `a`.
+    /// is live, `a` stays open; once H is known true it is dead and rules
+    /// compute `a`. A designated fact's escape is left out of its rules
+    /// altogether (ask 39a): its other rules' value is one the escape
+    /// permits on every run.
     fn escape(&self, a: A, body: &[(A, bool)]) -> bool {
         self.hypothesis
             .is_some_and(|h| h != a && body.contains(&(a, true)) && body.contains(&(h, false)))
@@ -4155,6 +4395,124 @@ impl Flow<'_> {
         ));
     }
     /// Checks 1 and 2 of the design for the open designated facts.
+    /// Ask 39b: for an open frontier fact whose live rules each have one
+    /// premise left, rules whose premise is open are asked against its
+    /// decided ones: is there an H-model on this path with the premise true
+    /// and every decided rule false? None: the rule is covered and is left
+    /// out on this path and below, and the fact follows its other rules.
+    /// `true` when a fact was computed.
+    fn cover_under_hypothesis(
+        &mut self,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+    ) -> Result<std::result::Result<bool, Inconclusive>> {
+        let Some(h) = self
+            .hypothesis
+            .filter(|_| self.options.covered_under_hypothesis && !self.rejected(s))
+        else {
+            return Ok(Ok(false));
+        };
+        let frontier = self.frontier_facts(s)?;
+        // (fact, rule position, the open premise, the decided premises).
+        let mut asks: Vec<(A, usize, (A, bool), Vec<(A, bool)>)> = vec![];
+        for &f in &frontier {
+            if f == h || s.known[f].is_some() || self.facts[f].precedence || self.facts[f].event {
+                continue;
+            }
+            let mut decided = vec![];
+            let mut open = vec![];
+            let mut other = false;
+            for (i, (body, _)) in self.facts[f].rules.iter().enumerate() {
+                self.work.tick(body.len() + 1)?;
+                if s.covered.contains(&(f, i)) || self.dead(s, body) {
+                    continue;
+                }
+                let rest: Vec<(A, bool)> = body
+                    .iter()
+                    .copied()
+                    .filter(|(b, _)| !matches!(s.known[*b], Some(Known::Constant(_))))
+                    .collect();
+                match rest.as_slice() {
+                    [(x, p)] if s.known[*x] == Some(Known::Computed) => decided.push((*x, *p)),
+                    [(x, p)] if s.known[*x].is_none() && *x != f => open.push((i, (*x, *p))),
+                    _ => other = true,
+                }
+            }
+            if other || open.is_empty() {
+                continue;
+            }
+            for (i, g) in open {
+                asks.push((f, i, g, decided.clone()));
+            }
+        }
+        if asks.is_empty() {
+            return Ok(Ok(false));
+        }
+        // One batch per fact: each question over that fact's own cone and
+        // H's, never over another fact's, so a component with no
+        // interpretation elsewhere cannot make a rule look covered.
+        let assumed = self.literals(&s.assumed);
+        let path = self.path(s)?;
+        let mut facts = BTreeSet::new();
+        let mut left = 0;
+        let mut solves = 0;
+        let mut start = 0;
+        while start < asks.len() {
+            let f = asks[start].0;
+            let end = start + asks[start..].iter().take_while(|(g, ..)| *g == f).count();
+            let questions: Vec<Vec<(GroundAtom, bool)>> = asks[start..end]
+                .iter()
+                .map(|(_, _, (g, p), decided)| {
+                    std::iter::once((self.facts[*g].ground.clone(), *p))
+                        .chain(
+                            decided
+                                .iter()
+                                .map(|(d, q)| (self.facts[*d].ground.clone(), !*q)),
+                        )
+                        .chain(assumed.iter().cloned())
+                        .collect()
+                })
+                .collect();
+            self.ask("plan_exists (coverage)", s)?;
+            let answer = self.value_questions().plan_exists_batch(
+                &path,
+                std::slice::from_ref(&self.facts[f].ground),
+                &questions,
+                PlanHypothesis::Holds,
+            )?;
+            if let Some(c) = answer.cutoff.clone() {
+                self.soft(c)?;
+            }
+            solves += answer.solves;
+            for ((_, i, ..), found) in asks[start..end].iter().zip(&answer.answers) {
+                if *found == Some(false) {
+                    Rc::make_mut(&mut s.covered).insert((f, *i));
+                    facts.insert(f);
+                    left += 1;
+                }
+            }
+            start = end;
+        }
+        self.event(format!(
+            "coverage under H at {}: {left} of {} rules covered in {} facts, {} solves",
+            self.path_label(s),
+            asks.len(),
+            facts.len(),
+            solves
+        ));
+        if facts.is_empty() {
+            return Ok(Ok(false));
+        }
+        // A newly covered rule is progress even while its fact stays open:
+        // it can break a cycle, so scheduling starts again in a new context.
+        s.tags += 1;
+        let mut done = vec![];
+        self.evaluate_from(s, facts.into_iter().collect(), &mut done, |work, n| {
+            work.tick(n)
+        })?;
+        steps.extend(done);
+        Ok(Ok(true))
+    }
     fn settle_under_hypothesis(
         &mut self,
         s: &mut State,
@@ -5006,8 +5364,8 @@ impl Flow<'_> {
             let mut direct = vec![];
             let mut seen = exhausted.clone();
             for &a in &open {
-                for (body, _) in &self.facts[a].rules {
-                    if self.dead(s, body) {
+                for (n, (body, _)) in self.facts[a].rules.iter().enumerate() {
+                    if self.dead(s, body) || s.covered.contains(&(a, n)) {
                         continue;
                     }
                     for (b, _) in body {
@@ -5033,8 +5391,8 @@ impl Flow<'_> {
         let mut pending = open.clone();
         let mut visited: BTreeSet<A> = open.iter().copied().collect();
         while let Some(a) = pending.pop() {
-            for (body, _) in &self.facts[a].rules {
-                if self.dead(s, body) {
+            for (n, (body, _)) in self.facts[a].rules.iter().enumerate() {
+                if self.dead(s, body) || s.covered.contains(&(a, n)) {
                     continue;
                 }
                 for (b, _) in body {
@@ -5085,9 +5443,15 @@ impl Flow<'_> {
         self.facts[a].read_once
             && Some(a) != self.hypothesis
             && self.eligible(s, a)
-            && self.facts[a].rules.iter().any(|(body, _)| {
-                !self.dead(s, body) && body.iter().any(|(b, _)| self.eligible(s, *b))
-            })
+            && self.facts[a]
+                .rules
+                .iter()
+                .enumerate()
+                .any(|(n, (body, _))| {
+                    !self.dead(s, body)
+                        && !s.covered.contains(&(a, n))
+                        && body.iter().any(|(b, _)| self.eligible(s, *b))
+                })
     }
     /// The eligible premises the live rules of `heads` read, outside `skip`,
     /// by the number of those rules reading each (a rule counts once per
@@ -5097,8 +5461,8 @@ impl Flow<'_> {
         let mut at = BTreeMap::new();
         for &a in heads {
             self.work.tick(self.facts[a].rules.len() + 1)?;
-            for (body, _) in &self.facts[a].rules {
-                if self.dead(s, body) {
+            for (n, (body, _)) in self.facts[a].rules.iter().enumerate() {
+                if self.dead(s, body) || s.covered.contains(&(a, n)) {
                     continue;
                 }
                 let mut counted = BTreeSet::new();
@@ -5133,8 +5497,8 @@ impl Flow<'_> {
         let mut through = vec![];
         let mut passed = BTreeSet::new();
         for &a in heads {
-            for (body, _) in &self.facts[a].rules {
-                if self.dead(s, body) {
+            for (n, (body, _)) in self.facts[a].rules.iter().enumerate() {
+                if self.dead(s, body) || s.covered.contains(&(a, n)) {
                     continue;
                 }
                 // Facts this rule reached, so it credits each once.

@@ -58,6 +58,17 @@ pub struct ScopeTargets {
     pub scope: Vec<GroundAtom>,
     pub targets: Vec<GroundAtom>,
 }
+/// What a batch of existence questions concluded (see `plan_exists_batch`).
+#[derive(Debug, Clone, Default)]
+pub struct ExistsBatch {
+    /// Per question, in order: whether an interpretation exists, or `None`
+    /// when the batch stopped before it.
+    pub answers: Vec<Option<bool>>,
+    /// Solver calls.
+    pub solves: usize,
+    /// The limit that stopped the batch, if any.
+    pub cutoff: Option<Inconclusive>,
+}
 /// What a batched forcing question concluded (see `plan_forced_batch`).
 #[derive(Debug, Clone, Default)]
 pub struct ForcedBatch {
@@ -266,6 +277,77 @@ impl Engine {
                 .plan_exists_in(path, scope, literals, hypothesis),
             Search::Inconclusive,
         )
+    }
+    /// `plan_exists` for many literal sets on one path, over one common
+    /// scope: `scope` and the atoms of every question's literals. One
+    /// encoding serves the batch; each question's literals are assumptions.
+    /// Answers found before a cutoff are retained.
+    pub fn plan_exists_batch(
+        &self,
+        path: &PlanPath,
+        scope: &[GroundAtom],
+        questions: &[Vec<(GroundAtom, bool)>],
+        hypothesis: PlanHypothesis,
+    ) -> Result<ExistsBatch> {
+        let mut out = ExistsBatch {
+            answers: vec![None; questions.len()],
+            ..Default::default()
+        };
+        if questions.is_empty() {
+            return Ok(out);
+        }
+        let roots: Vec<GroundAtom> = scope
+            .iter()
+            .cloned()
+            .chain(questions.iter().flatten().map(|(a, _)| a.clone()))
+            .collect();
+        let scoped = self.scoped();
+        let prepared = prepared(
+            scoped
+                .plan_question(path, &roots, &[], hypothesis)
+                .map(Some),
+            |cut| {
+                out.cutoff = Some(cut);
+                None
+            },
+        )?;
+        let Some((cone, assumed)) = prepared else {
+            return Ok(out);
+        };
+        let at: Vec<Vec<(Option<usize>, bool)>> = questions
+            .iter()
+            .map(|q| {
+                q.iter()
+                    .map(|(a, v)| (scoped.program.atom_index.get(a).copied(), *v))
+                    .collect()
+            })
+            .collect();
+        let mut ledger = None;
+        let answers = &mut out.answers;
+        let search =
+            scoped.symbolic_search_in(&path.inputs, "completion plan existence batch", 1, |s| {
+                ledger = Some(s.run.ledger.clone());
+                let mut pins = path_pins(s, path)?;
+                let encoded = s.encode(&cone, hypothesis.holds())?;
+                pins.extend(interpretation_pins(s, &encoded, &assumed));
+                pins.extend(guarded_pins(
+                    s,
+                    path,
+                    &encoded.encoding.vars,
+                    &scoped.program.atom_index,
+                )?);
+                for (k, literals) in at.iter().enumerate() {
+                    let mut assumptions = pins.clone();
+                    assumptions.extend(interpretation_pins(s, &encoded, literals));
+                    answers[k] = Some(s.solve(&[encoded.gate], &assumptions)?);
+                }
+                Ok(Some(()))
+            });
+        out.solves = ledger.map_or(0, |l| l.used().max_solves);
+        if let Search::Inconclusive(c) = search? {
+            out.cutoff = Some(c);
+        }
+        Ok(out)
     }
     /// An assignment of W(P) with no such interpretation, H's truth left
     /// open: `None` proves every assignment of the path has one. `hypothesis`

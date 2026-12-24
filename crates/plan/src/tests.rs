@@ -1337,6 +1337,13 @@ fn completion_outcome_invariant(
                             "{label}: false whole-program failure, rules {rules:?}"
                         )
                     }
+                    // Covered rules would reject an input classification
+                    // accepts: only where that input has no whole-program
+                    // interpretation under H.
+                    CProblem::RejectionViolation { .. } => assert!(
+                        no_whole,
+                        "{label}: false rejection violation, rules {rules:?}"
+                    ),
                     // A broken totality promise: some input has no
                     // interpretation of a component's scope, so none of the
                     // whole program.

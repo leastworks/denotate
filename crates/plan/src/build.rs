@@ -125,6 +125,23 @@ pub struct Options {
     /// question whether any scope has a counterexample to its own forced
     /// literals, each under its own equations. `false` asks each scope.
     pub batch_forcing: bool,
+    /// Completion plans (ask 37): with `one_sided_after_hypothesis`, a turn
+    /// whose split waits as one-sided tries the fallback under H before
+    /// the downstream turn, which then does not run for it.
+    pub hypothesis_before_downstream: bool,
+    /// Completion plans (ask 38): a locked frontier's owner branch (asks 31
+    /// and 32) comes after the downstream turn and the fallback under H, in
+    /// place of the plain late demand. `false` branches before them.
+    pub owner_after_turns: bool,
+    /// Completion plans (ask 39a): a designated fact's rule that reads the
+    /// hypothesis negatively and the fact itself positively is left out of
+    /// its definition; it can only support a value the other rules give.
+    pub escape_under_hypothesis: bool,
+    /// Completion plans (ask 39b): at the fallback under H, a frontier
+    /// fact's rule whose one open premise implies, in every H-model on the
+    /// path, one of its decided rules is left out on this path. The value
+    /// may contradict such a rule only on runs that reject.
+    pub covered_under_hypothesis: bool,
     /// Completion plans: checker work one question may use across all its
     /// searches. Counted, so where a question stops does not depend on the
     /// machine; `None` leaves each search to `meaning`'s work limit alone.
@@ -194,6 +211,10 @@ impl Default for Options {
             absence_classes: true,
             one_sided_after_hypothesis: false,
             batch_forcing: true,
+            hypothesis_before_downstream: true,
+            owner_after_turns: true,
+            escape_under_hypothesis: true,
+            covered_under_hypothesis: true,
             question_work: Some(1_000_000_000),
             classification_probe_work: 100_000_000,
             ranking_probe_work: 20_000_000,

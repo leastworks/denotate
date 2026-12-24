@@ -1251,7 +1251,9 @@ fn a_proved_field_value_is_no_early_read() {
 #[test]
 fn a_choice_after_a_wait_cuts_a_self_admission_knot() {
     // readable guards a later read and follows the wait w. Under H it must
-    // hold; with events declared it stays eligible for proof.
+    // hold; with events declared it stays eligible for proof. With covered
+    // rules left out under H (ask 39b), blocked :- !readable is covered (no
+    // H-model has readable false), so readable follows w with no choice.
     let p = loaded(
         "input i(); input r() result;
          relation w() precedence; w() :- i(); w() :- !i();
@@ -1262,12 +1264,15 @@ fn a_choice_after_a_wait_cuts_a_self_admission_knot() {
          relation h(); h() :- readable();
          verification v { semantics: completion; hypothesis: h; assumptions: []; obligations: []; }",
     );
-    for validate_lowering in [false, true] {
+    for (validate_lowering, covered_under_hypothesis) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let (build, warnings) = build_with_warnings(
             &p,
             &Options {
                 validate_lowering,
                 hypothesis_settles: Some(BTreeSet::from([key(&p, "readable", &[]).relation])),
+                covered_under_hypothesis,
                 ..Default::default()
             },
         );
@@ -1275,7 +1280,12 @@ fn a_choice_after_a_wait_cuts_a_self_admission_knot() {
             panic!("{build:?}")
         };
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(proved(&plan, &key(&p, "readable", &[])), vec![true]);
+        let readable = proved(&plan, &key(&p, "readable", &[]));
+        if covered_under_hypothesis {
+            assert!(readable.is_empty(), "{readable:?}");
+        } else {
+            assert_eq!(readable, vec![true]);
+        }
         assert!(proved(&plan, &key(&p, "ev", &[])).is_empty());
         assert_eq!(validate_all(&p, &plan), 4);
     }
@@ -2034,12 +2044,14 @@ fn a_designated_fact_can_break_a_frontier_cycle_closed_by_a_wait() {
                     ..Default::default()
                 },
             );
-            assert!(
-                events
-                    .iter()
-                    .any(|e| e == "frontier at []: 0 value-knot facts, 6 wait-knot facts"),
-                "{events:#?}"
-            );
+            // Designated, expected's escape is left out (ask 39a): the knot
+            // closed by the wait loses its self-loop.
+            let knot = if designate {
+                "frontier at []: 0 value-knot facts, 5 wait-knot facts"
+            } else {
+                "frontier at []: 0 value-knot facts, 6 wait-knot facts"
+            };
+            assert!(events.iter().any(|e| e == knot), "{events:#?}");
             if designate {
                 let Build::Ready(plan) = result else {
                     panic!("{result:#?}\n{events:#?}")
@@ -2865,8 +2877,10 @@ fn a_join_shares_the_witness_of_its_parent_proofs() {
 fn a_locked_frontier_branches_on_its_owner_before_a_downstream_peel() {
     // o is owed by g (as above). Once s2 has branched, o alone is open on
     // the frontier and g owes it: the frontier is locked. z, downstream,
-    // could be cut by a split on q. With ask 31 the owner is taken first;
-    // without it, the peel on q comes before the late demand.
+    // could be cut by a split on q. With ask 31 at its early position the
+    // owner is taken first; with ask 38 (the default) the peel on q comes
+    // first and the owner branch after it; without ask 31, the peel on q
+    // comes before the late demand.
     let p = loaded(
         "input x(); input y(); input w(); input v();
          relation g(); g() :- x(); relation s2(); s2() :- y();
@@ -2883,6 +2897,25 @@ fn a_locked_frontier_branches_on_its_owner_before_a_downstream_peel() {
             .unwrap_or_else(|| panic!("{prefix}: {events:#?}"))
     };
     let (build, events) = build_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}\n{events:#?}")
+    };
+    let locked = at(
+        &events,
+        "locked frontier at [s2 = true]: 1 facts, 1 owed; g owes 1",
+    );
+    assert!(
+        at(&events, "split on q at [s2 = true]") < locked,
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 16);
+    let (build, events) = build_with_events(
+        &p,
+        &Options {
+            owner_after_turns: false,
+            ..Default::default()
+        },
+    );
     let Build::Ready(plan) = build else {
         panic!("{build:#?}\n{events:#?}")
     };

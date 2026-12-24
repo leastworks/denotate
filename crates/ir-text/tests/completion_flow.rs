@@ -118,7 +118,7 @@ fn a_cycle_is_closed_by_a_split_and_a_join() {
         .collect();
     assert_eq!(rs.len(), 1);
     assert_eq!(validate_all(&p, &plan), 4);
-    assert_eq!(plan.to_json()["version"], 8);
+    assert_eq!(plan.to_json()["version"], 9);
 }
 
 #[test]
@@ -518,6 +518,204 @@ fn toggled(
 
 fn position(events: &[String], prefix: &str) -> Option<usize> {
     events.iter().position(|e| e.starts_with(prefix))
+}
+
+/// line shares admission's knot and reads k: a split on k is one-sided on
+/// the frontier turn. d1 and d2, downstream of admission, make m a
+/// two-sided downstream split that cannot cut the knot.
+const DOWNSTREAM: &str = "input t(); input u(); input review_result();
+     relation k(); k() :- t(); relation m(); m() :- u();
+     relation admission(); admission() :- admission();
+     admission() :- line(), review_result(), !review_result();
+     relation line(); line() :- k(), admission();
+     relation d1(); d1() :- m(), admission(); relation d2(); d2() :- !m(), admission();
+     relation accepted(); accepted() :- admission(), review_result();
+     verification v { semantics: completion; hypothesis: accepted;
+                      decisions: []; assumptions: []; obligations: []; }";
+
+/// readable's escape reads H negatively and readable itself positively;
+/// note's has the same shape but note is not designated.
+const SELF_ESCAPE: &str = "input x(); input r();
+     relation offered(); offered() :- x();
+     relation readable(); readable() :- offered(); readable() :- readable(), !accepted();
+     relation note(); note() :- offered(); note() :- note(), !accepted();
+     relation accepted(); accepted() :- readable(), r();
+     verification v { semantics: completion; hypothesis: accepted;
+                      decisions: []; assumptions: []; obligations: []; }";
+
+#[test]
+fn a_designated_escape_is_left_out_under_h() {
+    // Ask 39a: readable follows offered at the root, before any split; note's
+    // escape stays, since note is not designated. Both modes replay.
+    let p = loaded(SELF_ESCAPE);
+    let readable = key(&p, "readable", &[]);
+    for validate_lowering in [false, true] {
+        let options = Options {
+            hypothesis_settles: Some(BTreeSet::from([readable.relation.clone()])),
+            validate_lowering,
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let events: Vec<String> = events.into_iter().map(|e| e.what).collect();
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}")
+        };
+        assert_eq!(validate_all(&p, &plan), 4);
+        assert_eq!(
+            plan.left_out().keys().cloned().collect::<Vec<_>>(),
+            vec![readable.clone()]
+        );
+        assert_eq!(plan.left_out()[&readable].len(), 1);
+        assert_eq!(plan.to_json()["leftOut"].as_array().map(Vec::len), Some(1));
+        assert!(
+            events
+                .iter()
+                .any(|e| e == "frontier at []: 0 value-knot facts, 0 wait-knot facts"),
+            "{events:#?}"
+        );
+        assert!(
+            steps_of(plan.root())
+                .iter()
+                .any(|step| matches!(step, Step::Compute { fact, .. } if *fact == readable)),
+            "{}",
+            outline(plan.root())
+        );
+    }
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([readable.relation.clone()])),
+        escape_under_hypothesis: false,
+        ..Options::default()
+    };
+    let (build, events) = built_with_events(&p, &options);
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}")
+    };
+    assert!(plan.left_out().is_empty());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.what == "frontier at []: 2 value-knot facts, 0 wait-knot facts"),
+        "{events:#?}"
+    );
+    assert_eq!(validate_all(&p, &plan), 4);
+}
+
+/// H needs special to imply auth (ok). offered has the input auth and the
+/// open block b2, in a knot with readable: under H, b2 implies auth.
+const COVERED: &str = "input auth(); input special(); input w();
+     relation offered(); offered() :- auth(); offered() :- b2();
+     relation readable(); readable() :- offered(); readable() :- readable(), !h();
+     relation b2(); b2() :- special(), w(), readable();
+     relation ok(); ok() :- !special(); ok() :- auth();
+     relation h(); h() :- ok(), readable();
+     verification v { semantics: completion; hypothesis: h;
+                      decisions: []; assumptions: []; obligations: []; }";
+
+#[test]
+fn a_rule_covered_under_h_is_left_out_on_its_path() {
+    // Ask 39b: on ok's true arm, offered :- b2 is covered (no H-model has b2
+    // without auth), so offered, readable and b2 are computed. Without it
+    // the choice of readable under H fails there.
+    let p = loaded(COVERED);
+    let readable = key(&p, "readable", &[]);
+    let offered = key(&p, "offered", &[]);
+    for validate_lowering in [false, true] {
+        let options = Options {
+            hypothesis_settles: Some(BTreeSet::from([readable.relation.clone()])),
+            validate_lowering,
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let events: Vec<String> = events.into_iter().map(|e| e.what).collect();
+        assert!(
+            events.iter().any(|e| e
+                .starts_with("coverage under H at [ok = true]: 1 of 2 rules covered in 1 facts")),
+            "{events:#?}"
+        );
+        // A mixed leaf: H is computed there, so its rejected inputs are
+        // checked against H's classification equations.
+        assert!(
+            events
+                .iter()
+                .any(|e| e == "rejection verdict at [ok = true]: holds"),
+            "{events:#?}"
+        );
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}")
+        };
+        assert_eq!(validate_all(&p, &plan), 8);
+        assert!(
+            steps_of(plan.root()).iter().any(|step| matches!(step,
+                Step::Compute { fact, covered, .. } if *fact == offered && covered.len() == 1)),
+            "{}",
+            outline(plan.root())
+        );
+        let (off, _) = built_with_events(
+            &p,
+            &Options {
+                covered_under_hypothesis: false,
+                ..options
+            },
+        );
+        assert!(!matches!(off, Build::Ready(_)), "{off:#?}");
+    }
+}
+
+#[test]
+fn a_rejecting_run_may_rest_on_a_left_out_escape() {
+    // b2 = false is proved on the whole program, where on the rejecting run
+    // (special, not auth) only the escape supports readable = true. 39a
+    // computes readable = false there, so b2's rule disagrees on that run
+    // alone: the replay compares such values on accepted runs.
+    let p = loaded(&COVERED.replace(
+        "b2() :- special(), w(), readable();",
+        "b2() :- special(), !readable();",
+    ));
+    let readable = key(&p, "readable", &[]);
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([readable.relation.clone()])),
+        ..Options::default()
+    };
+    let (build, _) = built_with_events(&p, &options);
+    let Build::Ready(plan) = build else {
+        panic!("{build:#?}")
+    };
+    assert_eq!(validate_all(&p, &plan), 8);
+}
+
+#[test]
+fn a_waiting_split_tries_h_before_the_downstream_turn() {
+    // Ask 37: k waits as one-sided; the fallback under H comes before the
+    // downstream turn, whose split on m gains nothing on the frontier.
+    let p = loaded(DOWNSTREAM);
+    let admission = key(&p, "admission", &[]);
+    for hypothesis_before_downstream in [true, false] {
+        let options = Options {
+            hypothesis_settles: Some(BTreeSet::from([admission.relation.clone()])),
+            one_sided_after_hypothesis: true,
+            hypothesis_before_downstream,
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let events: Vec<String> = events.into_iter().map(|e| e.what).collect();
+        let fallback =
+            position(&events, "fallback under H at []").unwrap_or_else(|| panic!("{events:#?}"));
+        let downstream = position(&events, "split on m at []");
+        if hypothesis_before_downstream {
+            assert!(
+                events.iter().any(|e| e
+                    == "one-sided turn at []: k waits for the fallback under H (rules-only gains: k 0 / 1)"),
+                "{events:#?}"
+            );
+            assert!(downstream.is_none(), "{events:#?}");
+        } else {
+            assert!(downstream.is_some_and(|d| d < fallback), "{events:#?}");
+        }
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}")
+        };
+        assert_eq!(validate_all(&p, &plan), 8);
+    }
 }
 
 #[test]
@@ -1138,6 +1336,51 @@ fn batched_forcing_discharges_independent_constants_together() {
     }
     // One reference model and one unsatisfiable difference question.
     assert!(batch.solves <= 2, "{batch:?}");
+}
+
+#[test]
+fn batched_existence_answers_like_each_question() {
+    // Ask 40: one encoding for many literal sets, each answered as
+    // plan_exists answers it over the batch's common scope.
+    let p = loaded(
+        "input x(); input y();
+         relation g1(); g1() :- x(); relation g2(); g2() :- y();
+         relation offered(); offered() :- g1(); offered() :- g2();
+         relation h(); h() :- offered(), !g2();
+         verification v { semantics: completion; hypothesis: h;
+                          decisions: []; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let atom = |n: &str| ground(&p, n, &[]);
+    let questions: Vec<Vec<(GroundAtom, bool)>> = vec![
+        vec![(atom("g2"), true)],
+        vec![(atom("g1"), true), (atom("g2"), false)],
+        vec![(atom("offered"), true), (atom("g1"), false)],
+        vec![(atom("offered"), false), (atom("g1"), true)],
+        vec![],
+    ];
+    let scope = vec![atom("offered"), atom("h")];
+    let common: Vec<GroundAtom> = scope
+        .iter()
+        .cloned()
+        .chain(questions.iter().flatten().map(|(a, _)| a.clone()))
+        .collect();
+    let path = PlanPath::default();
+    for hypothesis in [PlanHypothesis::Omitted, PlanHypothesis::Holds] {
+        let batch = e
+            .plan_exists_batch(&path, &scope, &questions, hypothesis)
+            .unwrap();
+        assert!(batch.cutoff.is_none(), "{batch:?}");
+        for (q, answer) in questions.iter().zip(&batch.answers) {
+            let own = e.plan_exists(&path, &common, q, hypothesis).unwrap();
+            assert_eq!(*answer, Some(own.decided()), "{hypothesis:?} {q:?}");
+        }
+    }
+    // Under H, g2 is impossible: the rule offered :- g2 is covered.
+    let batch = e
+        .plan_exists_batch(&path, &scope, &questions[..1], PlanHypothesis::Holds)
+        .unwrap();
+    assert_eq!(batch.answers, vec![Some(false)]);
 }
 
 #[test]
@@ -3488,13 +3731,18 @@ fn the_schedule_does_not_depend_on_the_time_left() {
     }
 }
 
-/// An event with its elapsed-time figures blanked.
+/// An event with its elapsed-time figures blanked: " in 1.23s" and "(1.23s)".
 fn untimed(what: &str) -> String {
     let mut out = String::new();
     let mut rest = what;
-    while let Some(i) = rest.find(" in ") {
-        out.push_str(&rest[..i + 4]);
-        rest = &rest[i + 4..];
+    while let Some(i) = [rest.find(" in "), rest.find('(')]
+        .into_iter()
+        .flatten()
+        .min()
+    {
+        let skip = if rest[i..].starts_with('(') { 1 } else { 4 };
+        out.push_str(&rest[..i + skip]);
+        rest = &rest[i + skip..];
         let end = rest
             .find(|c: char| !(c.is_ascii_digit() || c == '.'))
             .unwrap_or(rest.len());
@@ -4372,4 +4620,552 @@ fn input_effects_beyond_the_storage_bound_are_declined_once() {
     assert_eq!(built + declined, shared, "{cached:?}");
     assert_eq!(hits, built, "{cached:?}");
     assert_eq!(scheduling(&cached), scheduling(&run(false)));
+}
+
+#[test]
+fn coverage_cannot_hide_a_processing_gap_on_an_accepted_input() {
+    let p = loaded("input flag();
+        relation x(); relation y(); x() :- y(); y() :- x(); y() :- flag();
+        relation p(); relation q(); p() :- q();
+        q() :- p(), !flag(); q() :- !p(), flag();
+        relation h(); h() :- flag(), x();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let e = prepared(&p);
+    let w = PlanPath {
+        inputs: BTreeMap::from([(ground(&p, "flag", &[]), true)]),
+        ..Default::default()
+    };
+    let scopes = |names: &[&str]| names.iter().map(|n| ground(&p, n, &[])).collect::<Vec<_>>();
+    assert!(
+        e.plan_exists(&w, &scopes(&["h"]), &[], PlanHypothesis::Holds)
+            .unwrap()
+            .decided()
+    );
+    assert!(
+        !e.plan_exists(&w, &scopes(&["h", "p"]), &[], PlanHypothesis::Holds)
+            .unwrap()
+            .decided()
+    );
+    let mut exported = vec![];
+    for validate_lowering in [false, true] {
+        if let Build::Ready(plan) = build(
+            &p,
+            &Options {
+                validate_lowering,
+                ..Options::default()
+            },
+        ) {
+            let inputs = BTreeMap::from([(key(&p, "flag", &[]), true)]);
+            let run = plan.execute(&inputs, Order::Semantic, 1 << 20).unwrap();
+            exported.push((validate_lowering, run.outcome));
+        }
+    }
+    assert!(
+        exported.is_empty(),
+        "exported an input that accepts but has no processing interpretation: {exported:?}"
+    );
+}
+
+#[test]
+fn a_checked_escape_keeps_every_operand_needed_by_the_authored_trace() {
+    let p = loaded("input i(); input j(); relation gate(); gate() :- !i(); gate() :- j();
+         relation a(); a() :- i(), a(); a() :- i(), !a(); a() :- a(), !h(), gate();
+         relation h(); h() :- i(), a();
+         verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    for full_trace in [true, false] {
+        let options = Options {
+            full_trace,
+            validate_lowering: true,
+            hypothesis_settles: Some(BTreeSet::from([key(&p, "a", &[]).relation])),
+            ..Default::default()
+        };
+        let plan = denotate_plan::completion::Planner::prepare(
+            &p.corpus,
+            &p.domains,
+            &p.keys,
+            p.corpus.verifications().next().unwrap().id,
+            &denotate_check::Limits::default(),
+            Default::default(),
+        )
+        .unwrap()
+        .build(&options)
+        .unwrap_or_else(|e| panic!("full_trace={full_trace}: {e:?}"));
+        let Build::Ready(plan) = plan else {
+            panic!("full_trace={full_trace}: {plan:?}")
+        };
+        assert_eq!(validate_all(&p, &plan), 4);
+    }
+}
+
+/// A separate branch with a covered rule may not exempt this run's compute
+/// step from either its retained definition or the replay of its authored rules.
+fn mismatch_on_uncovered_arm(
+    forge_definition: bool,
+) -> (LoadedProgram, denotate_plan::completion::Plan) {
+    let p = loaded("input i(); relation h(); h() :- i();
+        relation x(); x() :- !i();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let plan = ready(&p, &Options::default());
+    let x = key(&p, "x", &[]);
+    let h = key(&p, "h", &[]);
+    let get = |k: &AtomKey| {
+        steps_of(plan.root())
+            .into_iter()
+            .find(|step| matches!(step, Step::Compute {fact, ..} if fact == k))
+            .unwrap()
+            .clone()
+    };
+    let falsity = Expression {
+        nodes: vec![Term::Constant(false)],
+        root: 0,
+    };
+    let mut yes = get(&x);
+    if let Step::Compute {
+        sources,
+        covered,
+        expression,
+        definition,
+        ..
+    } = &mut yes
+    {
+        // On the true arm x's only rule has a false body. Omitting it
+        // preserves x = false there.
+        covered.append(sources);
+        *expression = falsity.clone();
+        *definition = falsity.clone();
+    }
+    let mut no = get(&x);
+    if let Step::Compute {
+        expression,
+        definition,
+        ..
+    } = &mut no
+    {
+        // On the false arm x must be true. The first control corrupts the
+        // computation alone; the second also corrupts the exported definition.
+        *expression = falsity.clone();
+        if forge_definition {
+            *definition = falsity;
+        }
+    }
+    let branch = |s| {
+        Some(Box::new(Block {
+            steps: vec![s],
+            end: End::Complete,
+        }))
+    };
+    let root = Block {
+        steps: vec![get(&h)],
+        end: End::Branch {
+            on: h,
+            when_true: branch(yes),
+            when_false: branch(no),
+        },
+    };
+    (p, plan.with_root(root))
+}
+
+#[test]
+fn rejection_does_not_excuse_a_compute_mismatch_on_an_uncovered_arm() {
+    let (p, plan) = mismatch_on_uncovered_arm(false);
+    let x = key(&p, "x", &[]);
+    for order in [Order::Semantic, Order::ReverseSemantic] {
+        let run = plan.execute(
+            &BTreeMap::from([(key(&p, "i", &[]), false)]),
+            order,
+            1 << 20,
+        );
+        assert!(matches!(run, Err(ExecutionError::DefinitionMismatch(f)) if f == x));
+    }
+}
+
+#[test]
+fn rejected_replay_does_not_inherit_coverage_from_another_arm() {
+    let (p, plan) = mismatch_on_uncovered_arm(true);
+    let e = prepared(&p);
+    assert!(
+        validate(
+            &e,
+            &Program::new(&p, &e),
+            &plan,
+            &BTreeMap::from([(ground(&p, "i", &[]), false)])
+        )
+        .is_err()
+    );
+}
+
+const PARTIAL_CUT: &str = "input auth(); input w(); input u();
+     relation f(); f() :- auth(); f() :- g(); f() :- k();
+     relation g(); g() :- f(), w();
+     relation k(); k() :- f(), u();
+     relation ok(); ok() :- !w(), u(); ok() :- auth();
+     relation h(); h() :- ok(), f();
+     verification v { semantics: completion; hypothesis: h;
+                      decisions: []; assumptions: []; obligations: []; }";
+
+#[test]
+fn a_partial_cut_under_h_reschedules_the_knot() {
+    // Ask 39b: f :- g is covered (H needs w to imply auth), which breaks g
+    // out of the knot {f, g, k} while f stays open with k. The cut alone is
+    // progress: scheduling starts again on the smaller knot before f is
+    // chosen under H.
+    let p = loaded(PARTIAL_CUT);
+    let f = key(&p, "f", &[]);
+    for validate_lowering in [false, true] {
+        let options = Options {
+            hypothesis_settles: Some(BTreeSet::from([f.relation.clone()])),
+            validate_lowering,
+            ..Options::default()
+        };
+        let (build, events) = built_with_events(&p, &options);
+        let events: Vec<String> = events.into_iter().map(|e| e.what).collect();
+        let cut = position(
+            &events,
+            "coverage under H at [ok = true]: 1 of 2 rules covered in 1 facts",
+        )
+        .unwrap_or_else(|| panic!("{events:#?}"));
+        assert!(
+            events[cut + 1..]
+                .iter()
+                .any(|e| e == "fallback under H at [ok = true]"),
+            "{events:#?}"
+        );
+        let Build::Ready(plan) = build else {
+            panic!("{build:#?}")
+        };
+        assert_eq!(validate_all(&p, &plan), 8);
+    }
+}
+
+#[test]
+fn a_free_hypothesis_can_finish_a_path_that_used_coverage() {
+    let p = loaded("input h(); relation f(); relation g();
+        f() :- !h(); f() :- g(); g() :- f(), !h();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let (built, events) = built_with_events(&p, &Options::default());
+    let Build::Ready(plan) = built else {
+        panic!("{built:#?}\n{events:#?}")
+    };
+    assert!(
+        steps_of(plan.root())
+            .iter()
+            .any(|s| matches!(s, Step::Compute {covered,..} if !covered.is_empty()))
+    );
+    assert_eq!(validate_all(&p, &plan), 2);
+}
+
+#[test]
+fn a_computed_branch_must_not_pin_the_interpretation_for_a_rejection_verdict() {
+    // x and y classify flag=true as accepted, while the separate p/q cycle
+    // has no processing interpretation there. Once q has been computed by
+    // coverage, s is a usable selector, including on those very inputs.
+    let p = loaded("input flag(); input filler(); input t();
+        relation x(); relation y(); x() :- y(); y() :- x(), t(); y() :- flag();
+        relation p(); relation q(); p() :- q();
+        q() :- p(), !flag(); q() :- !p(), flag(); q() :- !flag(), filler();
+        relation s(); s() :- q(); s() :- filler();
+        relation line(); line() :- s(), x(); relation extra(); extra() :- !s(), x();
+        relation h(); h() :- flag(), x();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let e = prepared(&p);
+    let inputs = [("flag", true), ("filler", false), ("t", true)];
+    let w = PlanPath {
+        inputs: inputs
+            .iter()
+            .map(|(r, v)| (ground(&p, r, &[]), *v))
+            .collect(),
+        ..Default::default()
+    };
+    assert!(e.plan_hypothesis(&w, true).unwrap().decided());
+    assert!(!e.plan_hypothesis(&w, false).unwrap().decided());
+    let input_keys = inputs.iter().map(|(r, v)| (key(&p, r, &[]), *v)).collect();
+    let mut exported = vec![];
+    for validate_lowering in [false, true] {
+        if let Build::Ready(plan) = build(
+            &p,
+            &Options {
+                validate_lowering,
+                ..Default::default()
+            },
+        ) {
+            let run = plan.execute(&input_keys, Order::Semantic, 1 << 20).unwrap();
+            exported.push((validate_lowering, run.outcome));
+        }
+    }
+    assert!(
+        exported.is_empty(),
+        "exported despite the processing gap (validation, actual verdict): {exported:?}"
+    );
+}
+
+/// d has an escape, but this rejected arm ends before d is computed.
+fn rejection_with_unused_escape() -> (LoadedProgram, denotate_plan::completion::Plan) {
+    let p = loaded("input i(); relation h(); h() :- i();
+        relation d(); d() :- i(); d() :- d(), !h();
+        relation r(); r() :- i(); relation z(); z() :- i(), d();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let plan = ready(
+        &p,
+        &Options {
+            hypothesis_settles: Some(BTreeSet::from([key(&p, "d", &[]).relation])),
+            ..Default::default()
+        },
+    );
+    assert!(plan.left_out().contains_key(&key(&p, "d", &[])));
+    (p, plan)
+}
+
+#[test]
+fn an_unused_escape_cannot_excuse_an_unrelated_proof_mismatch() {
+    let (p, plan) = rejection_with_unused_escape();
+    let r = key(&p, "r", &[]);
+    let forged = plan.with_root(Block {
+        steps: vec![Step::Settle {
+            fact: r.clone(),
+            value: true,
+            hypothesis: false,
+            promised: true,
+            prerequisites: BTreeSet::new(),
+            sources: BTreeSet::new(),
+            definition: Expression {
+                nodes: vec![Term::Read(key(&p, "i", &[]))],
+                root: 0,
+            },
+        }],
+        end: End::Rejected,
+    });
+    let inputs = BTreeMap::from([(key(&p, "i", &[]), false)]);
+    for order in [Order::Semantic, Order::ReverseSemantic] {
+        assert!(matches!(forged.execute(&inputs, order, 1 << 20),
+            Err(ExecutionError::DefinitionMismatch(f)) if f == r));
+    }
+}
+
+#[test]
+fn replay_does_not_exempt_readers_of_an_unexecuted_escape() {
+    let (p, plan) = rejection_with_unused_escape();
+    let truth = Expression {
+        nodes: vec![Term::Constant(true)],
+        root: 0,
+    };
+    let forged = plan.with_root(Block {
+        steps: vec![Step::Compute {
+            fact: key(&p, "z", &[]),
+            expression: truth.clone(),
+            definition: truth,
+            prerequisites: BTreeSet::new(),
+            sources: BTreeSet::new(),
+            covered: BTreeSet::new(),
+        }],
+        end: End::Rejected,
+    });
+    let engine = prepared(&p);
+    let input = BTreeMap::from([(ground(&p, "i", &[]), false)]);
+    // The authored z = i AND d is false even though d is unset.
+    assert!(validate(&engine, &Program::new(&p, &engine), &forged, &input).is_err());
+}
+
+#[test]
+fn private_join_omissions_do_not_exempt_a_later_value_of_the_same_fact() {
+    let p = loaded("input i(); relation h(); h() :- i(); relation r(); r() :- i();
+        relation after(); after() :- h(); relation z(); z() :- r();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let plan = ready(&p, &Options::default());
+    let h = key(&p, "h", &[]);
+    let r = key(&p, "r", &[]);
+    let after = key(&p, "after", &[]);
+    let step = |k: &AtomKey| {
+        steps_of(plan.root())
+            .into_iter()
+            .find(|s| matches!(s, Step::Compute {fact,..} if fact == k))
+            .unwrap()
+            .clone()
+    };
+    let mut omitted = step(&r);
+    if let Step::Compute {
+        expression,
+        definition,
+        covered,
+        sources,
+        ..
+    } = &mut omitted
+    {
+        // The false arm omits r's dead rule. Its value is private.
+        covered.append(sources);
+        *expression = Expression {
+            nodes: vec![Term::Constant(false)],
+            root: 0,
+        };
+        *definition = expression.clone();
+    }
+    let joined = Step::Join {
+        on: h.clone(),
+        prerequisites: BTreeSet::from([h.clone()]),
+        when_true: Some(vec![step(&after)]),
+        when_false: Some(vec![omitted, step(&after)]),
+        supplies: BTreeSet::from([after.clone()]),
+    };
+    let mut later = step(&r);
+    if let Step::Compute { prerequisites, .. } = &mut later {
+        prerequisites.insert(after);
+    }
+    let z = key(&p, "z", &[]);
+    let proof = Step::Settle {
+        fact: z.clone(),
+        value: true,
+        hypothesis: false,
+        promised: true,
+        definition: Expression {
+            nodes: vec![Term::Read(r.clone())],
+            root: 0,
+        },
+        prerequisites: BTreeSet::from([r.clone()]),
+        sources: BTreeSet::new(),
+    };
+    let inputs = BTreeMap::from([(key(&p, "i", &[]), false)]);
+    let wrong_proof = plan.clone().with_root(Block {
+        steps: vec![step(&h), joined.clone(), later.clone(), proof],
+        end: End::Complete,
+    });
+    for order in [Order::Semantic, Order::ReverseSemantic] {
+        assert!(
+            matches!(wrong_proof.execute(&inputs, order, 1<<20), Err(ExecutionError::DefinitionMismatch(f)) if f==z)
+        );
+    }
+    // Independently corrupt the continuation's recorded computation and
+    // definition. Only the comparison with the authored r = i can catch it.
+    if let Step::Compute {
+        expression,
+        definition,
+        ..
+    } = &mut later
+    {
+        *expression = Expression {
+            nodes: vec![Term::Constant(true)],
+            root: 0,
+        };
+        *definition = expression.clone();
+    }
+    let wrong_value = plan.clone().with_root(Block {
+        steps: vec![step(&h), joined, later],
+        end: End::Complete,
+    });
+    let e = prepared(&p);
+    assert!(
+        validate(
+            &e,
+            &Program::new(&p, &e),
+            &wrong_value,
+            &BTreeMap::from([(ground(&p, "i", &[]), false)])
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_clean_conjunct_can_decide_a_fact_with_an_omitted_prerequisite() {
+    let p = loaded("input i(); relation h(); h() :- i();
+        relation d(); d() :- i(); d() :- d(), !h();
+        relation r(); r() :- i(), d(); relation z(); z() :- r();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let plan = ready(
+        &p,
+        &Options {
+            hypothesis_settles: Some(BTreeSet::from([key(&p, "d", &[]).relation])),
+            ..Default::default()
+        },
+    );
+    let z = key(&p, "z", &[]);
+    let mut root = plan.root().clone();
+    let target = root
+        .steps
+        .iter_mut()
+        .find(|s| matches!(s,Step::Compute{fact,..} if fact==&z))
+        .unwrap();
+    if let Step::Compute {
+        prerequisites,
+        definition,
+        sources,
+        ..
+    } = target
+    {
+        *target = Step::Settle {
+            fact: z.clone(),
+            value: true,
+            hypothesis: false,
+            promised: true,
+            prerequisites: prerequisites.clone(),
+            definition: definition.clone(),
+            sources: sources.clone(),
+        };
+    }
+    let forged = plan.with_root(root);
+    let inputs = BTreeMap::from([(key(&p, "i", &[]), false)]);
+    for order in [Order::Semantic, Order::ReverseSemantic] {
+        assert!(
+            matches!(forged.execute(&inputs,order,1<<20),Err(ExecutionError::DefinitionMismatch(f)) if f==z)
+        );
+    }
+}
+
+#[test]
+fn a_carried_choice_cannot_hide_a_classification_witness() {
+    let p = loaded("input i(); relation guard(); guard() :- i();
+        relation choice(); choice() :- i(); relation h(); h() :- i();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let e = prepared(&p);
+    let [i, guard, choice, h] = ["i", "guard", "choice", "h"].map(|n| ground(&p, n, &[]));
+    let mut path = PlanPath {
+        computed: vec![
+            (
+                guard.clone(),
+                PathFormula {
+                    nodes: vec![PathTerm::Read(i.clone())],
+                    root: 0,
+                },
+            ),
+            (
+                h.clone(),
+                PathFormula {
+                    nodes: vec![PathTerm::Constant(false)],
+                    root: 0,
+                },
+            ),
+        ],
+        guarded: vec![(choice, false, guard, true)],
+        ..Default::default()
+    };
+    // In an interpretation question the carried choice excludes i=true.
+    assert!(matches!(
+        e.plan_exists(&path, std::slice::from_ref(&h), &[], PlanHypothesis::Holds)
+            .unwrap(),
+        Search::None
+    ));
+    // Classification of a computed rejection must still see that input.
+    path.outcomes.push((h, false));
+    assert!(
+        matches!(e.plan_hypothesis(&path,true).unwrap(), Search::Exists(w) if w.present.contains(&i))
+    );
+}
+
+#[test]
+fn an_omitted_escape_alone_requires_the_rejection_verdict_check() {
+    // s is computed without the escape, but its authored cone contains p
+    // and q. On flag=true this cone has no model, while H's own cone
+    // requires acceptance. Branching on s must not hide those inputs.
+    let p = loaded("input flag(); input filler();
+        relation x(); relation y(); x() :- y(), flag(); y() :- x(); y() :- flag();
+        relation p(); relation q(); p() :- q(); q() :- !p(), flag();
+        relation s(); s() :- flag(); s() :- filler(); s() :- s(), !h(), p();
+        relation line(); line() :- s(), x(); relation extra(); extra() :- !s(), x();
+        relation h(); h() :- flag(), x();
+        verification v { semantics: completion; hypothesis: h; decisions: []; assumptions: []; obligations: []; }");
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([key(&p, "s", &[]).relation])),
+        covered_under_hypothesis: false,
+        ..Default::default()
+    };
+    let flag = ground(&p, "flag", &[]);
+    assert!(matches!(build(&p, &options), Build::Problems(problems)
+        if problems.iter().any(|problem| matches!(problem, Problem::RejectionViolation{observation,..} if observation.present.contains(&flag)))));
 }

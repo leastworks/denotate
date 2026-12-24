@@ -242,10 +242,12 @@ lowering's promise that each such choice leaves every run of its path an
 interpretation (check 2). A lowering can express the permitted values with an
 authored escape rule such as `d :- guard, d, !H`. Where the guard holds and H
 is false, this rule permits d to stay true without support from another rule.
-The planner omits the escape's self-edge when identifying cycles. Rule evaluation
-still uses the entire body. When a live escape leaves d undecided, a split on a
-computed H can let the false arm reject with d open. On the true arm the escape
-is dead and the remaining rules can decide d.
+The planner omits the escape's self-edge when identifying cycles. For a
+designated d the escape is left out of evaluation (`escape_under_hypothesis`,
+see below): d follows its other rules before H is known. Otherwise rule
+evaluation uses the entire body: when a live escape leaves d undecided, a
+split on a computed H can let the false arm reject with d open, and on the
+true arm the escape is dead and the remaining rules decide d.
 For ordinary settlement the lowering also promises
 that every input reaching the step has an interpretation of the component's
 scope consistent with the path and earlier choices (ordinary totality).
@@ -338,7 +340,47 @@ decides absence once it is computed (`absence_classes`). When every split of
 a turn settles nothing by rules on one of its arms, the downstream turn and
 the fallback under H come first; the best of those splits is taken if neither
 progresses (`one_sided_after_hypothesis`, off by default: a choice under H
-whose check 2 holds only after such a split would be made too early).
+whose check 2 holds only after such a split would be made too early). With it,
+the fallback under H comes before the downstream turn, whose splits cannot cut
+the waiting turn's knot (`hypothesis_before_downstream`). A locked frontier's
+owner branch, with its classes, comes after the downstream turn and the
+fallback under H, in place of the plain late demand (`owner_after_turns`).
+
+**Escapes left out under H.** A designated fact's rule that reads the
+hypothesis negatively and the fact itself positively is left out of its
+definition (`escape_under_hypothesis`). On an accepted run it is dead, and on
+any run it can only support a value the other rules already give, so a
+computation from the other rules satisfies the whole equation. A settle step
+keeps such rules in its definition: a value chosen under H may rest on one on
+a run that rejects. The export lists them under `leftOut`.
+
+**Covered rules left out under H.** At the fallback under H, for an open
+frontier fact whose live rules each have one premise left, a rule whose
+premise is open is asked against the fact's decided rules: is there an H-model
+on the path with that premise true and every decided rule false? If not, the
+rule is covered: it is left out on this path and below, the fact follows its
+other rules, and the compute step lists it under `covered`
+(`covered_under_hypothesis`). Each fact's questions are asked over its own
+cone and H's, never over another fact's: a component with no interpretation
+elsewhere would make every rule look covered. A newly covered rule restarts
+scheduling, and covered rules leave the open graph, the frontier and split
+ranking, so a cut that breaks a cycle counts even while its fact stays open.
+The trace check compares the whole authored equation on accepted runs. A
+complete leaf is also checked for wrong rejections if the program omits an
+escape or the path has covered a rule. The branch outcomes and computed
+H = false select the inputs to check. If H can be true in its original
+classification cone on any such input, `RejectionViolation` blocks export.
+A free-input H gives the verdict directly. A run that rejects may carry values that
+contradict rules left out under H, of either kind, but only through tainted
+values: those computed with an escape or covered rule left out, or computed
+from such a value when the other prerequisites and inputs do not decide the
+retained rules. `Execution::omissions` records the history across executed
+arms. `Execution::tainted_values` identifies the affected values still visible
+at the terminal, including those supplied by joins. A computation still decides its
+retained definition on every run; a proof's mismatch is held until the run's
+outcome only if it disappears without the tainted values.
+`Engine::plan_exists_batch` answers many existence questions on one path
+over one encoding, each question's literals as assumptions.
 
 **Constants reach computed facts.** A split outcome or a fix can make a fact
 that was already computed constant on its path. Its computed readers are then
@@ -504,7 +546,8 @@ to read a field belongs to the lowering's availability rules.
 scan uses remaining resources after planning. A skipped or incomplete scan is
 reported in the events and preserves the verdict.
 
-**Export (v8).** One tree of blocks. A block holds steps and an end:
+**Export (v9).** One tree of blocks, and `leftOut`: the rules left out of
+designated facts' definitions (ask 39a). A block holds steps and an end:
 
 - `compute`: the fact's expression over its prerequisites and the inputs, and its
   original rules (`definition`), which those values decide;

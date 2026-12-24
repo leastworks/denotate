@@ -191,7 +191,10 @@ pub fn validate(
     };
     let first = run(observation, Order::Semantic)?;
     let second = run(observation, Order::ReverseSemantic)?;
-    if first.values != second.values || first.outcome != second.outcome {
+    if first.values != second.values
+        || first.outcome != second.outcome
+        || first.tainted_values != second.tainted_values
+    {
         return Err("the two orders disagree".into());
     }
     // The checker's verdict on H's cone: no meaning and ambiguity must have
@@ -298,12 +301,35 @@ pub fn validate(
             return Err(format!("unjustified proof {label} = {}", proof.value));
         }
     }
+    // On a run that rejects, values may contradict rules left out under H
+    // (asks 39a and 39b), but only through the values this run computed with
+    // or from such an omission (`omissions`): a fact among them is exempt,
+    // and any other fact's rules must not decide otherwise without them.
+    let tainted = &first.tainted_values;
+    let untainted: BTreeMap<AtomKey, bool> = first
+        .values
+        .iter()
+        .filter(|(k, _)| !tainted.contains(k))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
     for (fact, value) in &first.values {
         if program
             .atoms
             .get(fact)
             .is_some_and(|a| e.original_program().input_atoms().any(|i| i == a))
         {
+            continue;
+        }
+        if verdict == Verdict::Rejected {
+            if tainted.contains(fact) {
+                continue;
+            }
+            if program
+                .definition(fact, &untainted)
+                .is_some_and(|v| v != *value)
+            {
+                return Err(format!("{} = {value} contradicts its rules", label(fact)));
+            }
             continue;
         }
         if program

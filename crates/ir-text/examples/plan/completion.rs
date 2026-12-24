@@ -223,6 +223,12 @@ fn problem_json(p: &LoadedProgram, problem: Problem) -> Result<Value, String> {
             json!({"state":"unresolved","code":"plan-trace-violation","phase":"whole-program","reason":"computed-values-break-equations","path":path_json(&path),"facts":atoms(&facts),"world":observation(&w)?,
                 "diagnosis":diagnosis.map(|(question, c)| json!({"question":question,"phase":c.phase,"resource":c.resource}))})
         }
+        Problem::RejectionViolation {
+            path,
+            observation: w,
+        } => {
+            json!({"state":"unresolved","code":"plan-trace-violation","phase":"classification","reason":"plan-rejects-an-accepted-input","path":path_json(&path),"world":observation(&w)?})
+        }
         Problem::LoweringViolation {
             promise,
             path,

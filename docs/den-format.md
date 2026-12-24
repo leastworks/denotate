@@ -463,7 +463,7 @@ verification. Completion requires `--sat-meaning full` (the default); other anal
 modes and split hints are explicitly unsupported. BDD, the editor checker and the
 scorecard still refuse completion before stable preparation, while editor reference
 services remain available. `just plan-den` exports whole-program completion
-plans (v8, no `--output`); see [the planning API](../crates/plan/README.md#completion-plans). Stable with a
+plans (v9, no `--output`); see [the planning API](../crates/plan/README.md#completion-plans). Stable with a
 hypothesis or an explicit decision selection is also unsupported. Independent
 supported verifications still run.
 

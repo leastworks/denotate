@@ -143,7 +143,7 @@ fn an_input_drives_rejection_and_the_export_is_deterministic() {
             .is_err()
     );
     let json = plan.to_json();
-    assert_eq!(json["version"], 8);
+    assert_eq!(json["version"], 9);
     assert_eq!(json["semantics"], "completion");
     assert_eq!(json, ready(&p, &Options::default()).to_json());
 }
