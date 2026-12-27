@@ -1340,6 +1340,12 @@ fn completion_outcome_invariant(
                     // Covered rules would reject an input classification
                     // accepts: only where that input has no whole-program
                     // interpretation under H.
+                    // A rejection contradicting the computed H: only where
+                    // an accepted input has no whole-program interpretation.
+                    CProblem::ContradictoryRejection { .. } => assert!(
+                        no_whole,
+                        "{label}: false contradictory rejection, rules {rules:?}"
+                    ),
                     CProblem::RejectionViolation { .. } => assert!(
                         no_whole,
                         "{label}: false rejection violation, rules {rules:?}"

@@ -118,7 +118,7 @@ fn a_cycle_is_closed_by_a_split_and_a_join() {
         .collect();
     assert_eq!(rs.len(), 1);
     assert_eq!(validate_all(&p, &plan), 4);
-    assert_eq!(plan.to_json()["version"], 9);
+    assert_eq!(plan.to_json()["version"], 10);
 }
 
 #[test]
@@ -1381,6 +1381,51 @@ fn batched_existence_answers_like_each_question() {
         .plan_exists_batch(&path, &scope, &questions[..1], PlanHypothesis::Holds)
         .unwrap();
     assert_eq!(batch.answers, vec![Some(false)]);
+}
+
+#[test]
+fn grouped_existence_answers_like_each_group_alone() {
+    // Ask 45: e = !e has no interpretation, so the union has none and every
+    // question is asked again in its own scope; c's scope overlaps a's.
+    let p = loaded(
+        "input x(); relation a(); a() :- x(); relation c(); c() :- a();
+         relation e(); e() :- !e();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let e = prepared(&p);
+    let atom = |n: &str| ground(&p, n, &[]);
+    let groups = vec![
+        (
+            vec![atom("a")],
+            vec![vec![(atom("a"), true)], vec![(atom("a"), false)]],
+        ),
+        (
+            vec![atom("c")],
+            vec![vec![(atom("c"), true), (atom("a"), false)]],
+        ),
+        (vec![atom("e")], vec![vec![]]),
+    ];
+    let path = PlanPath::default();
+    let (grouped, local) = e
+        .plan_exists_groups(&path, &groups, PlanHypothesis::Omitted)
+        .unwrap();
+    assert_eq!(local, 3);
+    for ((scope, questions), batch) in groups.iter().zip(&grouped) {
+        let own = e
+            .plan_exists_batch(&path, scope, questions, PlanHypothesis::Omitted)
+            .unwrap();
+        assert_eq!(own.answers, batch.answers, "{scope:?}");
+    }
+    assert_eq!(grouped[0].answers, vec![Some(true), Some(true)]);
+    assert_eq!(grouped[1].answers, vec![Some(false)]);
+    assert_eq!(grouped[2].answers, vec![Some(false)]);
+    // Without the empty group, the union answers a's questions itself.
+    let (grouped, local) = e
+        .plan_exists_groups(&path, &groups[..2], PlanHypothesis::Omitted)
+        .unwrap();
+    assert_eq!(local, 1, "{grouped:?}");
+    assert_eq!(grouped[0].answers, vec![Some(true), Some(true)]);
+    assert_eq!(grouped[1].answers, vec![Some(false)]);
 }
 
 #[test]
@@ -4227,6 +4272,91 @@ fn peel(r: usize, pairs: usize, twin: bool) -> String {
 }
 
 #[test]
+fn the_first_peel_experiment_stops_the_trials_at_a_peel() {
+    // g and g2 each have 20 readers. Both peel 20 of 22 facts on
+    // false, but g2 also settles a0 and b0 on true. Listing order puts
+    // g first, while the full rules-only ranking prefers g2.
+    let source = peel(18, 0, true).replace(
+        "relation acc();",
+        "relation a0(); relation b0(); a0() :- g2(), !b0(); b0() :- !g2(), !a0();
+         relation u(); u() :- u(), g(); relation vextra(); vextra() :- vextra(), g();
+         relation acc();",
+    );
+    let p = loaded(&source);
+    let trials = |events: &[denotate_plan::completion::Event]| {
+        events
+            .iter()
+            .find_map(|e| e.what.strip_prefix("rules-only split trials: "))
+            .and_then(|t| t.split(' ').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("{events:?}"))
+    };
+    let (build, full) = built_with_events(&p, &Options::default());
+    let Build::Ready(plan) = build else {
+        panic!("{build:?}")
+    };
+    validate_all(&p, &plan);
+    let options = Options {
+        first_peel: true,
+        ..Options::default()
+    };
+    let (build, first) = built_with_events(&p, &options);
+    let Build::Ready(plan) = build else {
+        panic!("{build:?}")
+    };
+    validate_all(&p, &plan);
+    for (events, selector) in [(&full, "g2"), (&first, "g")] {
+        let split = events
+            .iter()
+            .find(|e| e.what.starts_with("split on "))
+            .unwrap();
+        assert!(
+            split
+                .what
+                .starts_with(&format!("split on {selector} at []")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e
+                .what
+                .starts_with(&format!("peel at []: {selector} settles"))),
+            "{events:?}"
+        );
+    }
+    assert!(trials(&first) < trials(&full), "{first:?}\n{full:?}");
+}
+
+#[test]
+fn a_rejected_terminal_that_computes_h_true_blocks_export() {
+    // The choice of readable at the root makes the computed H equal r, while
+    // the arm offered = false rejects: an input with r reaches it computing
+    // H true, so the trusted build reports it instead of exporting.
+    let p = loaded(&SELF_ESCAPE.replace(
+        "readable() :- readable(), !accepted();",
+        "relation alias(); alias() :- readable(); readable() :- alias(), !accepted();",
+    ));
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([key(&p, "readable", &[]).relation])),
+        converge_before_split: true,
+        cycle_under_hypothesis: true,
+        ..Default::default()
+    };
+    let (build, events) = built_with_events(&p, &options);
+    let Build::Problems(problems) = build else {
+        panic!("{build:#?}\n{events:?}")
+    };
+    let x = ground(&p, "x", &[]);
+    let r = ground(&p, "r", &[]);
+    assert!(
+        problems.iter().any(|q| matches!(q,
+            Problem::ContradictoryRejection { observation, .. }
+                if observation.absent.contains(&x) && observation.present.contains(&r)
+        )),
+        "{problems:#?}"
+    );
+}
+
+#[test]
 fn a_split_settling_nine_tenths_of_the_open_facts_is_taken_without_probes() {
     // (r, pairs, open facts, peel): 18 of 20 is exactly 90%; 17 of 19 is
     // below; 19 of 21 is above with an odd remainder; 9 of 11 is below;
@@ -4956,6 +5086,7 @@ fn replay_does_not_exempt_readers_of_an_unexecuted_escape() {
             prerequisites: BTreeSet::new(),
             sources: BTreeSet::new(),
             covered: BTreeSet::new(),
+            implied: vec![],
         }],
         end: End::Rejected,
     });
@@ -5168,4 +5299,70 @@ fn an_omitted_escape_alone_requires_the_rejection_verdict_check() {
     let flag = ground(&p, "flag", &[]);
     assert!(matches!(build(&p, &options), Build::Problems(problems)
         if problems.iter().any(|problem| matches!(problem, Problem::RejectionViolation{observation,..} if observation.present.contains(&flag)))));
+}
+
+#[test]
+fn a_group_recheck_keeps_the_roots_of_its_already_answered_rows() {
+    // The first row brings in e's equation, which excludes x=true from
+    // this group's common scope, even when only the second row is retried.
+    let p = loaded(
+        "input x(); relation e(); e() :- x(), !e();
+         relation c(); c() :- x();
+         verification v { semantics: completion; assumptions: []; obligations: []; }",
+    );
+    let engine = prepared(&p);
+    let atom = |n: &str| ground(&p, n, &[]);
+    let groups = [
+        (
+            vec![],
+            vec![vec![(atom("e"), false)], vec![(atom("x"), true)]],
+        ),
+        (vec![atom("c")], vec![vec![]]),
+    ];
+    let path = PlanPath::default();
+    let own = engine
+        .plan_exists_batch(&path, &groups[0].0, &groups[0].1, PlanHypothesis::Omitted)
+        .unwrap();
+    assert_eq!(own.answers, [Some(true), Some(false)]);
+    let (grouped, _) = engine
+        .plan_exists_groups(&path, &groups, PlanHypothesis::Omitted)
+        .unwrap();
+    assert_eq!(grouped[0].answers, own.answers);
+}
+
+#[test]
+fn a_cycle_choice_must_not_export_a_contradictory_rejected_terminal() {
+    // The alias keeps this rule live with the CLI's escape option on.
+    // For x=false and r=true, H requires rejection. Choosing readable
+    // at the root instead computes H=true before the split on offered.
+    let p = loaded(&SELF_ESCAPE.replace(
+        "readable() :- readable(), !accepted();",
+        "relation alias(); alias() :- readable(); readable() :- alias(), !accepted();",
+    ));
+    let options = Options {
+        hypothesis_settles: Some(BTreeSet::from([key(&p, "readable", &[]).relation])),
+        converge_before_split: true,
+        cycle_under_hypothesis: true,
+        implied_premises: true,
+        cycle_probes: true,
+        grouped_existence: true,
+        batch_frontier_forcing: true,
+        reuse_cycle_and_probes: true,
+        retained_witnesses: true,
+        ..Default::default()
+    };
+    let validation = build(
+        &p,
+        &Options {
+            validate_lowering: true,
+            ..options.clone()
+        },
+    );
+    assert!(
+        matches!(validation, Build::Problems(ref ps) if ps.iter().any(|problem|
+        matches!(problem, Problem::LoweringViolation {promise: "check 2", ..})))
+    );
+    if let Build::Ready(plan) = build(&p, &options) {
+        assert_eq!(validate_all(&p, &plan), 4);
+    }
 }

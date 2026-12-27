@@ -1,6 +1,6 @@
 # 11. Reference experiment in explicit knowledge propagation
 
-For a compiler targeting completion and a v8 plan, start with
+For a compiler targeting completion and a v10 plan, start with
 [lesson 12](../12-completion-schema/README.md). This experiment asks a
 different question: how much can positive propagation decide when every
 decision has separate known-true and known-false facts? Its small cases are

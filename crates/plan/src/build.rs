@@ -142,6 +142,42 @@ pub struct Options {
     /// path, one of its decided rules is left out on this path. The value
     /// may contradict such a rule only on runs that reject.
     pub covered_under_hypothesis: bool,
+    /// Completion plans (ask 41): when the frontier's proofs stall on a real
+    /// path, one ordinary proof pass over the value components of the wait
+    /// cycles before the split choice, again while it settles something.
+    pub converge_before_split: bool,
+    /// Completion plans (ask 42): the choice under H also takes the wait
+    /// cycles' designated facts, and 39(b)'s coverage is asked for every
+    /// wait-cycle fact at a converged state, not only at the fallback.
+    pub cycle_under_hypothesis: bool,
+    /// Completion plans (ask 43): a wait-cycle fact whose rules' open
+    /// premises are each implied, on the path, by the rule's computed ones
+    /// is computed as the OR of those computed premises.
+    pub implied_premises: bool,
+    /// Ask 43: the open premises a partial rule may have; facts over it are
+    /// skipped and reported.
+    pub implied_max_open: usize,
+    /// Completion plans (ask 44): ranking probes target the wait cycles'
+    /// facts by their readers in the cycles, not the frontier's.
+    pub cycle_probes: bool,
+    /// Completion plans (ask 45): coverage and formula-proof questions of
+    /// up to 64 facts share one union encoding; a "no run" there is asked
+    /// again in the fact's own scope. `false` asks each fact alone.
+    pub grouped_existence: bool,
+    /// Ask 45: the frontier's forcing questions are batched as ask 33's.
+    pub batch_frontier_forcing: bool,
+    /// Ask 45: the wait cycles are computed once per unchanged state, and a
+    /// ranking probe's answer is reused for the same query.
+    pub reuse_cycle_and_probes: bool,
+    /// Ask 45: retained discovery models and acceptance witnesses answer B2's
+    /// varying candidates and "can H be v" where their inputs reach the path.
+    pub retained_witnesses: bool,
+    /// Completion plans, an experiment (off by default, also in
+    /// `plan-den`): the rules-only trials stop at the first candidate in
+    /// listing order that qualifies as a peel (C8), which is then taken. It
+    /// saves the remaining trials but can take a different split from the
+    /// one the full ranking takes.
+    pub first_peel: bool,
     /// Completion plans: checker work one question may use across all its
     /// searches. Counted, so where a question stops does not depend on the
     /// machine; `None` leaves each search to `meaning`'s work limit alone.
@@ -215,6 +251,19 @@ impl Default for Options {
             owner_after_turns: true,
             escape_under_hypothesis: true,
             covered_under_hypothesis: true,
+            // Asks 41 to 44 are off in the library, so established controls
+            // keep the earlier order; `plan-den` turns them on (the measured
+            // configuration).
+            converge_before_split: false,
+            cycle_under_hypothesis: false,
+            implied_premises: false,
+            implied_max_open: 3,
+            cycle_probes: false,
+            grouped_existence: false,
+            batch_frontier_forcing: false,
+            reuse_cycle_and_probes: false,
+            retained_witnesses: false,
+            first_peel: false,
             question_work: Some(1_000_000_000),
             classification_probe_work: 100_000_000,
             ranking_probe_work: 20_000_000,

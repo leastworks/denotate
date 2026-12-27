@@ -67,7 +67,7 @@ direction for such programs separates meaning from schedule:
   (no phase-local deadlines for linear passes, deterministic limits enforced in the
   solver, one owner per allowance) and one encoding per scope with pins as assumptions.
   Whole-program completion plans have derived-fact branches, joins, rejection
-  terminals, a level-1 reference interpreter and v9 export. Definition islands
+  terminals, a level-1 reference interpreter and v10 export. Definition islands
   inside otherwise stable programs remain later work.
 - **Staged execution plans.** A generic driver builds what a DSL compiler's dataflow
   phase builds: a DAG of branches on facts settled earlier, nodes that compute values
@@ -159,7 +159,7 @@ and source-size sweeps. Each family needs its own semantic and target-path check
 
 ## Lowering guidance
 
-For completion and v8 planning, the public starting points are
+For completion and v10 planning, the public starting points are
 [self-reading formats](../editors/den/examples/shipping-news/12-completion-schema/README.md)
 and [computed workspace values](../editors/den/examples/shipping-news/10-computed-values/README.md).
 The guarded-schema zoo family exercises their interaction in a forest of

@@ -278,6 +278,22 @@ impl Engine {
             Search::Inconclusive,
         )
     }
+    /// Each retained discovery model's values of `atoms` (ask 45), `None` where a
+    /// model does not cover an atom.
+    pub fn discovery_values(
+        &self,
+        models: &[DiscoveryModel],
+        atoms: &[GroundAtom],
+    ) -> Vec<Vec<Option<bool>>> {
+        let at: Vec<Option<usize>> = atoms
+            .iter()
+            .map(|a| self.program.atom_index.get(a).copied())
+            .collect();
+        models
+            .iter()
+            .map(|m| at.iter().map(|i| i.and_then(|i| m.value(i))).collect())
+            .collect()
+    }
     /// `plan_exists` for many literal sets on one path, over one common
     /// scope: `scope` and the atoms of every question's literals. One
     /// encoding serves the batch; each question's literals are assumptions.
@@ -348,6 +364,73 @@ impl Engine {
             out.cutoff = Some(c);
         }
         Ok(out)
+    }
+    /// `plan_exists_batch` for several groups at once (ask 45), each group
+    /// a scope with its literal sets. One encoding over the union of every
+    /// group's scope answers first: a model there restricts to a model of
+    /// each group's own scope, so a question it answers with an
+    /// interpretation is answered for that group too. A question with no
+    /// model in the union, or left by a cutoff, is asked again in its own
+    /// group's scope, which decides. Answers equal each group's own batch.
+    pub fn plan_exists_groups(
+        &self,
+        path: &PlanPath,
+        groups: &[(Vec<GroundAtom>, Vec<Vec<(GroundAtom, bool)>>)],
+        hypothesis: PlanHypothesis,
+    ) -> Result<(Vec<ExistsBatch>, usize)> {
+        let scope: Vec<GroundAtom> = groups.iter().flat_map(|(s, _)| s.iter().cloned()).collect();
+        let questions: Vec<Vec<(GroundAtom, bool)>> =
+            groups.iter().flat_map(|(_, q)| q.iter().cloned()).collect();
+        let union = if groups.len() > 1 {
+            Some(self.plan_exists_batch(path, &scope, &questions, hypothesis)?)
+        } else {
+            None
+        };
+        let mut out = vec![];
+        let mut local = 0;
+        let mut at = 0;
+        for (scope, questions) in groups {
+            let shared: Vec<Option<bool>> = match &union {
+                Some(u) => u.answers[at..at + questions.len()].to_vec(),
+                None => vec![None; questions.len()],
+            };
+            at += questions.len();
+            let open: Vec<usize> = (0..questions.len())
+                .filter(|k| shared[*k] != Some(true))
+                .collect();
+            let mut answers = shared.clone();
+            let mut solves = 0;
+            let mut cutoff = None;
+            if !open.is_empty() {
+                local += 1;
+                let asked: Vec<Vec<(GroundAtom, bool)>> =
+                    open.iter().map(|k| questions[*k].clone()).collect();
+                // The group's common cone includes the literals of rows
+                // already answered by the union. Keep their equations as
+                // roots without assuming their literal values on the retry.
+                let mut roots = scope.clone();
+                for (row, answer) in questions.iter().zip(&shared) {
+                    if *answer == Some(true) {
+                        roots.extend(row.iter().map(|(atom, _)| atom.clone()));
+                    }
+                }
+                let own = self.plan_exists_batch(path, &roots, &asked, hypothesis)?;
+                for (k, answer) in open.iter().zip(own.answers) {
+                    answers[*k] = answer;
+                }
+                solves = own.solves;
+                cutoff = own.cutoff;
+            }
+            out.push(ExistsBatch {
+                answers,
+                solves,
+                cutoff,
+            });
+        }
+        if let (Some(u), Some(first)) = (union, out.first_mut()) {
+            first.solves += u.solves;
+        }
+        Ok((out, local))
     }
     /// An assignment of W(P) with no such interpretation, H's truth left
     /// open: `None` proves every assignment of the path has one. `hypothesis`

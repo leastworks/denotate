@@ -69,7 +69,7 @@ just plan-den "$lesson" --verification shipments --hypothesis-settles expected
 
 The checker reports both accepted and rejected assignments, no classification
 ambiguity or no-meaning, and a proved verification. The planner exports a ready
-v8 plan. The tutorial test compares all 16 permitted assignments with the
+v10 plan. The tutorial test compares all 16 permitted assignments with the
 table and checker, in both execution orders.
 
 ## Before running a larger lowering

@@ -41,6 +41,11 @@ pub enum Step {
         /// `definition`; the value may contradict them only on a run that
         /// rejects.
         covered: BTreeSet<RuleKey>,
+        /// Ask 43: per original rule, the signed premises its computed ones
+        /// imply on this path, left out of `definition`, which is the OR of
+        /// the rules over their computed premises. The value equals the
+        /// authored rules on every run of the path.
+        implied: Vec<(RuleKey, Vec<(AtomKey, bool)>)>,
     },
     /// A value proved for every run reaching this step: on its own cone, or
     /// directly under H for a designated fact (`hypothesis`).
@@ -217,6 +222,13 @@ pub enum Problem {
         /// A processing question about this input that was cut off; with
         /// no diagnosis, neither processing fault holds there.
         diagnosis: Option<(&'static str, Inconclusive)>,
+    },
+    /// A permitted assignment reaches this rejected terminal with H settled
+    /// true by the plan's own computation (a constant, its formula or an
+    /// input H): the terminal's H = false would contradict the run.
+    ContradictoryRejection {
+        path: PathFacts,
+        observation: denotate_check::Observation,
     },
     /// An assignment this complete path computes as rejected has an
     /// interpretation of H's classification equations with H: rules left
@@ -678,6 +690,19 @@ struct State {
     /// Ask 39b: rules left out on this path and below as covered under H,
     /// as (fact, rule position).
     covered: Rc<BTreeSet<(A, usize)>>,
+    /// Ask 42: wait-cycle facts whose coverage was asked, by branch context
+    /// and rule shape (each live rule's position and signed residual body).
+    coverage_tried: Rc<BTreeSet<CoverageShape>>,
+    /// Rules were left out on this path or an arm joined into it (covered
+    /// under H, ask 39b) or premises were left out as implied (ask 43): the
+    /// complete leaf's rejected inputs are checked against H.
+    omits: bool,
+    /// The path context in which the converging work (asks 41 to 43) last
+    /// found nothing: not asked again until the state changes.
+    converged: Option<Context>,
+    /// Ask 45: permitted input assignments known to reach this path, each
+    /// with H's value where an acceptance question witnessed it.
+    retained_runs: Rc<Vec<RetainedRun>>,
     /// Literals under H attempted since S last grew (`order.len()`): check 1
     /// disagreed or a check was cut off. Check 1's scope grows with S, so
     /// they are asked again once S does.
@@ -690,6 +715,9 @@ struct State {
     /// a cutoff, or `None` when it found no run. Asked once per path and
     /// choices.
     ordinary_discovery: Option<((usize, usize), bool, Option<Discovered>)>,
+    /// Ask 41: the wait-cycle pass's own discovery, by path context and
+    /// scope (the components selected), apart from the frontier's.
+    cycle_discovery: Option<Rc<CycleDiscovery>>,
     /// The models the branch's last discovery kept. A later discovery on
     /// this path or below offers them back; the checker replays each against
     /// its own question, so a stale model only costs its replay.
@@ -826,8 +854,25 @@ struct Forced {
     /// Discovery's agreement alone supplied the literals.
     direct_only: bool,
 }
+/// A retained run (ask 45): input values by fact, and H's witnessed value.
+type RetainedRun = (Rc<BTreeMap<A, bool>>, Option<bool>);
+/// Retained runs per path, at most.
+const RETAINED_RUNS: usize = 16;
+/// What identifies a state's wait graph (ask 45): outcomes, choices,
+/// carried choices, settled and refined counts, and the context epoch.
+type CycleKey = (Vec<(A, bool)>, Vec<(A, bool)>, usize, usize, usize, usize);
+/// What identifies a ranking probe's question (ask 45).
+type ProbeKey = (A, bool, Vec<(A, bool)>, Vec<(A, bool)>, usize, Vec<A>);
+/// The wait-cycle pass's discovery (ask 41): its path context, the facts
+/// of the components it covered, and what it found.
+type CycleDiscovery = ((usize, usize), BTreeSet<A>, Option<Discovered>);
+/// A coverage attempt (ask 42): the branch context, the fact, and each live
+/// rule's position with its signed residual body.
+type CoverageShape = ((usize, usize), A, Vec<(usize, Vec<(A, bool)>)>);
 /// Forced components whose checks share one union question (ask 30).
 const BATCH: usize = 64;
+/// Scopes per batched forcing question of the wait-cycle pass (ask 41).
+const BATCH_SCOPES: usize = 256;
 /// The parent proof pass of a join (C7): offered targets, their scopes,
 /// facts proved, and time in discovery, forcing, original-witness and
 /// totality questions.
@@ -935,13 +980,36 @@ struct Flow<'e> {
     truncated: bool,
     /// The rules-only gains of the last ranked turn, per arm (ask 35).
     turn_gains: Vec<(A, [usize; 2])>,
+    /// Ask 45: facts whose grouped existence questions were asked again in
+    /// their own scope.
+    local_rechecks: usize,
+    /// Ask 45: the wait cycles of the last state asked, by its outcomes,
+    /// choices, settled and refined counts and context epoch.
+    cycle_cache: Option<(CycleKey, Rc<BTreeSet<A>>)>,
+    /// Ask 45: ranking probe answers by query (selector and value, outcomes,
+    /// choices, carried choices and targets): the targets forced, or `None`
+    /// for a question with no interpretation. Cut-off answers are not retained.
+    probe_answers: BTreeMap<ProbeKey, Option<BTreeSet<A>>>,
+    /// Ask 45: wait cycles and probe answers reused.
+    reuses: [usize; 2],
+    /// Ask 45: B2 candidates and acceptance questions answered by retained
+    /// witnesses.
+    retained_hits: [usize; 2],
+    /// Facts the run and correspondence walks evaluated since last charged
+    /// to the work allowance (asks 43, 45).
+    evaluated: std::cell::Cell<usize>,
     /// Facts read once (C3) left out of a split shortlist in the current
     /// path context: a wait cycle they feed was not searched exhaustively.
     passed: BTreeSet<A>,
     /// The last ranking probes (B1) and the path context they were asked
     /// in: each probed candidate's weight resolved on its true and false
     /// arms, `None` where the probe gave no answer.
-    probed: Option<(PathFacts, Context, Vec<(A, [Option<usize>; 2])>)>,
+    probed: Option<(
+        PathFacts,
+        Context,
+        Vec<(usize, A)>,
+        Vec<(A, [Option<usize>; 2])>,
+    )>,
     /// Paths a configured split limit stopped, by resource: the bound, the
     /// number of paths and the first few, for one summary event.
     limit_stops: BTreeMap<&'static str, (usize, usize, Vec<String>)>,
@@ -1315,6 +1383,12 @@ impl Planner<'_> {
             shortlist: (0, 0),
             truncated: false,
             turn_gains: vec![],
+            local_rechecks: 0,
+            cycle_cache: None,
+            probe_answers: BTreeMap::new(),
+            reuses: [0, 0],
+            retained_hits: [0, 0],
+            evaluated: std::cell::Cell::new(0),
             passed: BTreeSet::new(),
             limit_stops: BTreeMap::new(),
             probed: None,
@@ -1481,9 +1555,14 @@ impl Flow<'_> {
             structural_none: None,
             one_sided: None,
             covered: Rc::new(BTreeSet::new()),
+            coverage_tried: Rc::new(BTreeSet::new()),
+            omits: false,
+            converged: None,
+            retained_runs: Rc::new(vec![]),
             attempted: BTreeMap::new(),
             refusals: vec![],
             ordinary_discovery: None,
+            cycle_discovery: None,
             discovery_models: Rc::new([]),
             downstream: false,
             downstream_tried: None,
@@ -1538,7 +1617,7 @@ impl Flow<'_> {
                 };
                 // Ask 39: omitted rules must not turn an accepted input into
                 // a rejection the classification equations do not make.
-                if self.has_omitted_escape || !s.covered.is_empty() {
+                if self.has_omitted_escape || s.omits || !s.covered.is_empty() {
                     match self.rejection_kept(&s)? {
                         Ok(true) => {}
                         Ok(false) => return Ok(None),
@@ -1562,6 +1641,21 @@ impl Flow<'_> {
                 }));
             }
             if self.rejected(&s) {
+                // H already settled on the path must not be true on a run
+                // reaching the rejection.
+                match self.rejection_consistent(&s)? {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(cause) => {
+                        let cause = self.soft(cause)?;
+                        self.record(Problem::Undecided {
+                            path: self.path_facts(&s),
+                            question: "rejected terminal",
+                            cause,
+                        });
+                        return Ok(None);
+                    }
+                }
                 let done = format!("rejected {}: {}", self.path_label(&s), self.progress(&s));
                 self.event(done);
                 self.owe(&s, false)?;
@@ -1594,6 +1688,23 @@ impl Flow<'_> {
             // branch and without depth, also at a split limit.
             if self.bulk_fixes(&mut s, false)? {
                 continue;
+            }
+            // Asks 41 to 43: converge on the wait cycles before a split.
+            match self.converge(&mut s, &mut steps)? {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(cause) => {
+                    let cause = self.soft(cause)?;
+                    self.record(Problem::Undecided {
+                        path: self.path_facts(&s),
+                        question: "convergence",
+                        cause,
+                    });
+                    return Ok(None);
+                }
+            }
+            if self.halted {
+                return Ok(None);
             }
             // Ask 31: a locked frontier (owed frontier facts, no independent
             // splitter) branches on an owner before a paused structural
@@ -1784,7 +1895,7 @@ impl Flow<'_> {
                 s.fallback_paused = None;
                 // Ask 39b: rules covered under H leave their facts to rules.
                 if !resuming {
-                    match self.cover_under_hypothesis(&mut s, &mut steps)? {
+                    match self.cover_under_hypothesis(&mut s, &mut steps, None)? {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(cause) => {
@@ -1801,7 +1912,7 @@ impl Flow<'_> {
                         return Ok(None);
                     }
                 }
-                let settled = self.settle_under_hypothesis(&mut s, &mut steps)?;
+                let settled = self.settle_under_hypothesis(&mut s, &mut steps, None)?;
                 if self.halted {
                     return Ok(None);
                 }
@@ -2277,6 +2388,50 @@ impl Flow<'_> {
     }
     fn rejected(&self, s: &State) -> bool {
         s.rejected
+    }
+    /// At a rejected terminal: no permitted assignment reaching it has H
+    /// settled true by the plan (a constant, its computation, or an input H
+    /// with that value). Unset, H is recorded false by the terminal.
+    /// `false`: recorded as a problem.
+    fn rejection_consistent(
+        &mut self,
+        s: &State,
+    ) -> Result<std::result::Result<bool, Inconclusive>> {
+        let Some(h) = self.hypothesis else {
+            return Ok(Ok(true));
+        };
+        let mut path = match s.known[h] {
+            None | Some(Known::Constant(false)) => return Ok(Ok(true)),
+            Some(Known::Constant(true)) => self.path(s)?,
+            Some(Known::Computed) if self.facts[h].input => {
+                let mut path = self.path(s)?;
+                path.inputs.insert(self.facts[h].ground.clone(), true);
+                path
+            }
+            Some(Known::Computed) => {
+                let mut path = self.path_with(s, &[h])?;
+                path.outcomes.push((self.facts[h].ground.clone(), true));
+                path
+            }
+        };
+        path.guarded.clear();
+        self.ask("plan_reachable (rejected terminal)", s)?;
+        match self.questions().plan_reachable(&path)? {
+            Search::None => Ok(Ok(true)),
+            Search::Exists(observation) => {
+                self.event(format!(
+                    "rejected terminal at {}: a reaching input computes H true",
+                    self.path_label(s)
+                ));
+                self.record(Problem::ContradictoryRejection {
+                    path: self.path_facts(s),
+                    observation,
+                });
+                Ok(Ok(false))
+            }
+            Search::Inconclusive(c) => Ok(Err(c)),
+            Search::NotAnalysed => unreachable!(),
+        }
     }
     /// On a complete path with rules left out under H: no assignment the
     /// plan computes as rejected has an interpretation of H's original
@@ -3007,6 +3162,13 @@ impl Flow<'_> {
             {
                 break;
             }
+            // Ask 45: a retained run with H = value answers "can H be value".
+            if self.options.retained_witnesses
+                && s.retained_runs.iter().any(|(_, w)| *w == Some(value))
+            {
+                self.retained_hits[1] += 1;
+                continue;
+            }
             self.ask("plan_hypothesis", s)?;
             match self.questions().plan_hypothesis(&path, value)? {
                 Search::None if value => {
@@ -3014,7 +3176,7 @@ impl Flow<'_> {
                     break;
                 }
                 Search::None => self.settle_proved(s, h, true, false, false, steps),
-                Search::Exists(_) => {}
+                Search::Exists(observation) => self.retain_run(s, &observation, Some(value)),
                 // Not established here: the path continues, and its end
                 // answers for the assignments reaching it.
                 Search::Inconclusive(c) => {
@@ -3545,12 +3707,7 @@ impl Flow<'_> {
             }
             if self.dead(s, body) {
                 // The settled literals that eliminate this rule.
-                killed.extend(body.iter().filter_map(|(b, p)| match s.known[*b] {
-                    Some(Known::Constant(v)) if v != *p => {
-                        Some(s.input_source.get(b).copied().unwrap_or(*b))
-                    }
-                    _ => None,
-                }));
+                killed.extend(eliminating_constants(s, body));
                 continue;
             }
             let rest: Vec<(A, bool)> = body
@@ -3638,6 +3795,7 @@ impl Flow<'_> {
             definition,
             sources: live.iter().map(|(_, r)| self.sources[*r].clone()).collect(),
             covered,
+            implied: vec![],
         });
         true
     }
@@ -3690,6 +3848,7 @@ impl Flow<'_> {
             definition,
             sources: sources.iter().map(|r| self.sources[*r].clone()).collect(),
             covered,
+            implied: vec![],
         });
     }
     /// A constant proved by the checker on this path.
@@ -3726,6 +3885,7 @@ impl Flow<'_> {
         if hypothesis {
             s.assumed.push((a, value));
             s.failed.clear();
+            s.retained_runs = Rc::new(vec![]);
         }
         // The branch outcomes and the choices under H the proof relies on.
         let on = basis.unwrap_or(s);
@@ -3827,6 +3987,37 @@ impl Flow<'_> {
         // Kosaraju numbers readers before what they read.
         groups.reverse();
         Ok(groups)
+    }
+    /// The wait cycles (asks 41 to 44): the members of every cyclic
+    /// component of the live wait graph, precedence facts included, with
+    /// escape self-edges and dead or covered rules absent.
+    fn wait_cycle(&mut self, s: &State) -> Result<BTreeSet<A>> {
+        let key: CycleKey = (
+            s.outcomes.clone(),
+            s.assumed.clone(),
+            s.guarded.len(),
+            s.order.len(),
+            s.refined.len(),
+            s.tags,
+        );
+        if self.options.reuse_cycle_and_probes {
+            if let Some((at, cycle)) = &self.cycle_cache {
+                if *at == key {
+                    self.reuses[0] += 1;
+                    return Ok(cycle.as_ref().clone());
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        for group in self.open_graph(s, true)? {
+            if self.is_cycle(s, &group) {
+                out.extend(group);
+            }
+        }
+        if self.options.reuse_cycle_and_probes {
+            self.cycle_cache = Some((key, Rc::new(out.clone())));
+        }
+        Ok(out)
     }
     /// Open facts on a cycle of their remaining rules.
     fn cyclic(&mut self, s: &State) -> Result<BTreeSet<A>> {
@@ -4104,6 +4295,333 @@ impl Flow<'_> {
     /// the path outcomes and earlier choices. Totality of that scope for each
     /// input reaching the path is promised by the lowering and checked in
     /// validation mode. Classification existence is certified separately.
+    /// Ordinary discovery over the open facts of `groups`, targeting
+    /// `targets`, for the frontier pass or the wait-cycle pass (`over`
+    /// names it in the event). Its models are retained on the path.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn discover(
+        &mut self,
+        s: &mut State,
+        path: &PlanPath,
+        assumed: &[(GroundAtom, bool)],
+        groups: &[Vec<A>],
+        targets: &[A],
+        over: &str,
+    ) -> Result<Option<Discovered>> {
+        let all = self.grounds(&groups.concat());
+        let asked = self.grounds(targets);
+        self.ask("plan_forced (discovery)", s)?;
+        let started = Instant::now();
+        let found = self.value_questions().plan_discovery_reusing_with_phase(
+            path,
+            &all,
+            assumed,
+            PlanHypothesis::Omitted,
+            &asked,
+            self.options.discovery_width,
+            self.options.discovery_patience,
+            &s.discovery_models,
+            self.options.discovery_directed_phase,
+        )?;
+        if !found.models.is_empty() {
+            s.discovery_models = found.models.into();
+            // Ask 45: the models were found on this path, so their inputs
+            // reach it.
+            if self.options.retained_witnesses && s.retained_runs.len() < RETAINED_RUNS {
+                let inputs: Vec<A> = (0..self.facts.len())
+                    .filter(|a| self.facts[*a].input)
+                    .collect();
+                let take = (RETAINED_RUNS - s.retained_runs.len()).min(s.discovery_models.len());
+                let values = self
+                    .value_questions()
+                    .discovery_values(&s.discovery_models[..take], &self.grounds(&inputs));
+                for row in values {
+                    let run: BTreeMap<A, bool> = inputs
+                        .iter()
+                        .zip(row)
+                        .filter_map(|(a, v)| v.map(|v| (*a, v)))
+                        .collect();
+                    Rc::make_mut(&mut s.retained_runs).push((Rc::new(run), None));
+                }
+            }
+        }
+        let cause = match &found.cutoff {
+            Some(c) => {
+                self.soft(c.clone())?;
+                format!("; stopped by {}", c.resource)
+            }
+            None if found.yielded => format!(
+                "; yielded after {} rounds without a confirmed chunk",
+                self.options.discovery_patience.unwrap_or(0)
+            ),
+            None => String::new(),
+        };
+        self.event(format!(
+            "discovery at {} over {}: {} open facts: {} vary, {} agreed, {} unanswered{} in {:.2}s ({} rounds, widest {}, longest gap {}, reused {} of {} replayed models{cause})",
+            self.path_label(s),
+            over,
+            asked.len(),
+            found.varies.len(),
+            found.agreed.len(),
+            found.unanswered.len(),
+            if found.empty { ", no interpretation" } else { "" },
+            started.elapsed().as_secs_f64(),
+            found.rounds,
+            found.widest,
+            found.longest_gap,
+            found.reused,
+            found.replayed
+        ));
+        // An empty family shows nothing.
+        let discovered = if found.empty {
+            None
+        } else {
+            Some(Discovered {
+                scope: groups.concat().into_iter().collect(),
+                varies: found
+                    .varies
+                    .iter()
+                    .map(|a| self.index(a))
+                    .collect::<Result<_>>()?,
+                agreed: found
+                    .agreed
+                    .iter()
+                    .map(|(a, v)| Ok((self.index(a)?, *v)))
+                    .collect::<Result<_>>()?,
+            })
+        };
+        Ok(discovered)
+    }
+    /// Ask 41: one ordinary proof pass over the value components that meet
+    /// the wait cycles, with the frontier's own work already exhausted.
+    /// Discovery over the selected components, then each component's forcing
+    /// in its own scope (batched as ask 33 does), checked and installed as
+    /// batches finish. It does not stop at its first progress. `true`:
+    /// something was installed. A pause stops the pass with its components
+    /// left for the next one.
+    /// Force `groups` in their own scopes after `discovered` (asks 41 and
+    /// 45): a single-scope discovery's agreed facts directly, the rest batched
+    /// as ask 33's (`plan_forced_batch`, `BATCH_SCOPES` scopes) with each
+    /// scope the batch leaves asked alone, checked and installed by `flush`
+    /// as batches finish. `None` once a lowering violation stopped the
+    /// build; otherwise the components planned, batches, components asked
+    /// alone, whether something was installed, and whether a pause stopped
+    /// the pass.
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn force_groups(
+        &mut self,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+        path: &PlanPath,
+        assumed: &[(GroundAtom, bool)],
+        groups: Vec<Vec<A>>,
+        discovered: &Option<Discovered>,
+    ) -> Result<Option<(usize, usize, usize, bool, bool)>> {
+        // Each component's agreed facts (a single-scope discovery), and the
+        // targets left for its own forcing.
+        let mut planned: Vec<(Vec<A>, Vec<(GroundAtom, bool)>, Vec<A>)> = vec![];
+        for key in groups {
+            if key.iter().any(|a| s.known[*a].is_some()) {
+                continue;
+            }
+            let (direct, open): (Vec<(GroundAtom, bool)>, Vec<A>) = match discovered {
+                Some(d) => {
+                    let open: Vec<A> = key
+                        .iter()
+                        .copied()
+                        .filter(|a| !d.varies.contains(a))
+                        .collect();
+                    if open.is_empty() {
+                        s.failed.insert(key, Unsettled::Unforced);
+                        continue;
+                    }
+                    if d.scope.len() == key.len() && key.iter().all(|a| d.scope.contains(a)) {
+                        let (agreed, rest): (Vec<A>, Vec<A>) =
+                            open.into_iter().partition(|a| d.agreed.contains_key(a));
+                        let direct = agreed
+                            .iter()
+                            .map(|a| (self.facts[*a].ground.clone(), d.agreed[a]))
+                            .collect();
+                        (direct, rest)
+                    } else {
+                        (vec![], open)
+                    }
+                }
+                None => (vec![], key.clone()),
+            };
+            let open: Vec<A> = open
+                .into_iter()
+                .filter(|a| !s.owed.contains_key(a))
+                .collect();
+            let direct: Vec<(GroundAtom, bool)> = direct
+                .into_iter()
+                .filter(|(atom, _)| {
+                    self.index
+                        .get(atom)
+                        .is_some_and(|a| !s.owed.contains_key(a))
+                })
+                .collect();
+            if open.is_empty() && direct.is_empty() {
+                continue;
+            }
+            planned.push((key, direct, open));
+        }
+        let mut progress = false;
+        let mut pause = false;
+        let (mut batches, mut alone) = (0, 0);
+        for chunk in planned.chunks(BATCH_SCOPES) {
+            if self.swept() {
+                pause = true;
+                break;
+            }
+            let asking: Vec<usize> = (0..chunk.len())
+                .filter(|k| !chunk[*k].2.is_empty())
+                .collect();
+            let mut batched: BTreeMap<usize, Vec<(GroundAtom, bool)>> = BTreeMap::new();
+            if self.options.batch_forcing && asking.len() > 1 {
+                let scopes: Vec<ScopeTargets> = asking
+                    .iter()
+                    .map(|k| ScopeTargets {
+                        scope: self.grounds(&chunk[*k].0),
+                        targets: self.grounds(&chunk[*k].2),
+                    })
+                    .collect();
+                self.ask("plan_forced (batch)", s)?;
+                self.asked_about(
+                    "plan_forced (batch)",
+                    asking
+                        .iter()
+                        .flat_map(|k| chunk[*k].2.iter().map(|a| (*a, None)))
+                        .collect(),
+                );
+                let answer = self
+                    .value_questions()
+                    .plan_forced_batch(path, assumed, &scopes)?;
+                if let Some(c) = answer.cutoff.clone() {
+                    self.soft(c)?;
+                }
+                batches += 1;
+                for (k, forced) in asking.iter().zip(answer.scopes) {
+                    if let Some(forced) = forced {
+                        batched.insert(*k, forced);
+                    }
+                }
+            }
+            let mut pending: Vec<Forced> = vec![];
+            for (k, (key, direct, open)) in chunk.iter().enumerate() {
+                let targets = self.grounds(key);
+                let mut forced = direct.clone();
+                if let Some(found) = batched.remove(&k) {
+                    forced.extend(found);
+                } else if !open.is_empty() {
+                    if self.options.batch_forcing && asking.len() > 1 {
+                        alone += 1;
+                    }
+                    self.ask("plan_forced", s)?;
+                    self.asked_about("plan_forced", open.iter().map(|a| (*a, None)).collect());
+                    match self.value_questions().plan_forced(
+                        path,
+                        &targets,
+                        assumed,
+                        PlanHypothesis::Omitted,
+                        &self.grounds(open),
+                    )? {
+                        PathForced::Forced(f) => forced.extend(f),
+                        PathForced::Empty => {}
+                        PathForced::Inconclusive(c) => {
+                            let c = self.soft(c)?;
+                            if forced.is_empty() {
+                                s.failed.insert(key.clone(), Unsettled::Inconclusive(c));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                forced.retain(|(atom, value)| {
+                    self.index
+                        .get(atom)
+                        .is_some_and(|a| self.may_prove(*a, *value) && !s.owed.contains_key(a))
+                });
+                if forced.is_empty() {
+                    s.failed.insert(key.clone(), Unsettled::Unforced);
+                    continue;
+                }
+                pending.push(Forced {
+                    key: key.clone(),
+                    targets,
+                    literals: forced,
+                    direct_only: open.is_empty(),
+                });
+            }
+            let Some(installed) = self.flush(s, steps, path, assumed, pending, false)? else {
+                return Ok(None);
+            };
+            progress |= installed;
+        }
+        Ok(Some((planned.len(), batches, alone, progress, pause)))
+    }
+    #[inline(never)]
+    fn prove_cycle(
+        &mut self,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+        cycle: &BTreeSet<A>,
+    ) -> Result<std::result::Result<bool, Inconclusive>> {
+        let mut groups: Vec<Vec<A>> = self
+            .open_components(s)?
+            .into_iter()
+            .filter(|g| g.iter().any(|a| cycle.contains(a)))
+            .collect();
+        for g in &mut groups {
+            g.retain(|a| Some(*a) != self.hypothesis && !self.facts[*a].precedence);
+        }
+        groups.retain(|g| !g.is_empty() && !s.failed.contains_key(g));
+        groups.retain(|g| !g.iter().all(|a| s.owed.contains_key(a)));
+        if groups.is_empty() {
+            return Ok(Ok(false));
+        }
+        let path = self.path(s)?;
+        let assumed = self.literals(&s.assumed);
+        let context = s.context();
+        let scope: BTreeSet<A> = groups.concat().into_iter().collect();
+        let targets: Vec<A> = scope
+            .iter()
+            .copied()
+            .filter(|a| !s.owed.contains_key(a))
+            .collect();
+        let discovered = match s.cycle_discovery.as_deref() {
+            Some((at, over, found)) if *at == context && *over == scope => found.clone(),
+            _ => {
+                let found =
+                    self.discover(s, &path, &assumed, &groups, &targets, "the wait cycle")?;
+                s.cycle_discovery = Some(Rc::new((context, scope, found.clone())));
+                found
+            }
+        };
+        let Some((planned, batches, alone, progress, pause)) =
+            self.force_groups(s, steps, &path, &assumed, groups, &discovered)?
+        else {
+            return Ok(Ok(false));
+        };
+        self.event(format!(
+            "cycle proofs at {}: {} components, {} forcing batches, {} components on their own{}",
+            self.path_label(s),
+            planned,
+            batches,
+            alone,
+            match (progress, pause) {
+                (_, true) => ", paused",
+                (true, false) => ", installed",
+                (false, false) => ", nothing forced",
+            }
+        ));
+        if pause && !progress {
+            s.paused = true;
+        }
+        Ok(Ok(progress))
+    }
     fn prove(
         &mut self,
         s: &mut State,
@@ -4166,73 +4684,29 @@ impl Flow<'_> {
             Some((at, scope, found)) if *at == context && *scope == focus => found.clone(),
             _ if targets.is_empty() => None,
             _ => {
-                let all = self.grounds(&groups.concat());
-                let asked = self.grounds(&targets);
-                self.ask("plan_forced (discovery)", s)?;
-                let started = Instant::now();
-                let found = self.value_questions().plan_discovery_reusing_with_phase(
-                    &path,
-                    &all,
-                    &assumed,
-                    PlanHypothesis::Omitted,
-                    &asked,
-                    self.options.discovery_width,
-                    self.options.discovery_patience,
-                    &s.discovery_models,
-                    self.options.discovery_directed_phase,
-                )?;
-                if !found.models.is_empty() {
-                    s.discovery_models = found.models.into();
-                }
-                let cause = match &found.cutoff {
-                    Some(c) => {
-                        self.soft(c.clone())?;
-                        format!("; stopped by {}", c.resource)
-                    }
-                    None if found.yielded => format!(
-                        "; yielded after {} rounds without a confirmed chunk",
-                        self.options.discovery_patience.unwrap_or(0)
-                    ),
-                    None => String::new(),
-                };
-                self.event(format!(
-                    "discovery at {} over {}: {} open facts: {} vary, {} agreed, {} unanswered{} in {:.2}s ({} rounds, widest {}, longest gap {}, reused {} of {} replayed models{cause})",
-                    self.path_label(s),
-                    if focus { "the frontier" } else { "every open fact" },
-                    asked.len(),
-                    found.varies.len(),
-                    found.agreed.len(),
-                    found.unanswered.len(),
-                    if found.empty { ", no interpretation" } else { "" },
-                    started.elapsed().as_secs_f64(),
-                    found.rounds,
-                    found.widest,
-                    found.longest_gap,
-                    found.reused,
-                    found.replayed
-                ));
-                // An empty family shows nothing.
-                let discovered = if found.empty {
-                    None
+                let over = if focus {
+                    "the frontier"
                 } else {
-                    Some(Discovered {
-                        scope: groups.concat().into_iter().collect(),
-                        varies: found
-                            .varies
-                            .iter()
-                            .map(|a| self.index(a))
-                            .collect::<Result<_>>()?,
-                        agreed: found
-                            .agreed
-                            .iter()
-                            .map(|(a, v)| Ok((self.index(a)?, *v)))
-                            .collect::<Result<_>>()?,
-                    })
+                    "every open fact"
                 };
+                let discovered = self.discover(s, &path, &assumed, &groups, &targets, over)?;
                 s.ordinary_discovery = Some((context, focus, discovered.clone()));
                 discovered
             }
         };
+        // Ask 45: the frontier's forcing batched as ask 33's. A downstream
+        // turn keeps its own order: it ends at its first progress.
+        if self.options.batch_frontier_forcing && focus {
+            let Some((_, _, _, progress, pause)) =
+                self.force_groups(s, steps, &path, &assumed, groups, &discovered)?
+            else {
+                return Ok(Ok(false));
+            };
+            if pause {
+                s.paused = !progress;
+            }
+            return Ok(Ok(progress));
+        }
         let mut progress = false;
         let mut asked = vec![];
         let mut pause = false;
@@ -4405,6 +4879,7 @@ impl Flow<'_> {
         &mut self,
         s: &mut State,
         steps: &mut Vec<Step>,
+        cycle: Option<&BTreeSet<A>>,
     ) -> Result<std::result::Result<bool, Inconclusive>> {
         let Some(h) = self
             .hypothesis
@@ -4412,10 +4887,17 @@ impl Flow<'_> {
         else {
             return Ok(Ok(false));
         };
-        let frontier = self.frontier_facts(s)?;
+        // At the fallback, the frontier's facts; at a converged state (ask
+        // 42), the wait cycles', each fact once per branch and rule shape.
+        let pool = match cycle {
+            Some(cycle) => cycle.clone(),
+            None => self.frontier_facts(s)?,
+        };
+        let context = s.context();
+        let mut shapes = vec![];
         // (fact, rule position, the open premise, the decided premises).
         let mut asks: Vec<(A, usize, (A, bool), Vec<(A, bool)>)> = vec![];
-        for &f in &frontier {
+        for &f in &pool {
             if f == h || s.known[f].is_some() || self.facts[f].precedence || self.facts[f].event {
                 continue;
             }
@@ -4441,9 +4923,30 @@ impl Flow<'_> {
             if other || open.is_empty() {
                 continue;
             }
+            if cycle.is_some() {
+                // A computed guard to compare against, and a shape not yet
+                // asked in this branch context.
+                if decided.is_empty() {
+                    continue;
+                }
+                let mut shape: Vec<(usize, Vec<(A, bool)>)> = open
+                    .iter()
+                    .map(|(i, g)| (*i, vec![*g]))
+                    .chain(decided.iter().map(|d| (usize::MAX, vec![*d])))
+                    .collect();
+                shape.sort();
+                let key = (context, f, shape);
+                if s.coverage_tried.contains(&key) {
+                    continue;
+                }
+                shapes.push(key);
+            }
             for (i, g) in open {
                 asks.push((f, i, g, decided.clone()));
             }
+        }
+        if !shapes.is_empty() {
+            Rc::make_mut(&mut s.coverage_tried).extend(shapes);
         }
         if asks.is_empty() {
             return Ok(Ok(false));
@@ -4453,45 +4956,46 @@ impl Flow<'_> {
         // interpretation elsewhere cannot make a rule look covered.
         let assumed = self.literals(&s.assumed);
         let path = self.path(s)?;
-        let mut facts = BTreeSet::new();
-        let mut left = 0;
-        let mut solves = 0;
+        let mut ranges: Vec<(A, std::ops::Range<usize>)> = vec![];
         let mut start = 0;
         while start < asks.len() {
             let f = asks[start].0;
             let end = start + asks[start..].iter().take_while(|(g, ..)| *g == f).count();
-            let questions: Vec<Vec<(GroundAtom, bool)>> = asks[start..end]
-                .iter()
-                .map(|(_, _, (g, p), decided)| {
-                    std::iter::once((self.facts[*g].ground.clone(), *p))
-                        .chain(
-                            decided
-                                .iter()
-                                .map(|(d, q)| (self.facts[*d].ground.clone(), !*q)),
-                        )
-                        .chain(assumed.iter().cloned())
-                        .collect()
-                })
-                .collect();
-            self.ask("plan_exists (coverage)", s)?;
-            let answer = self.value_questions().plan_exists_batch(
-                &path,
-                std::slice::from_ref(&self.facts[f].ground),
-                &questions,
-                PlanHypothesis::Holds,
-            )?;
-            if let Some(c) = answer.cutoff.clone() {
-                self.soft(c)?;
-            }
-            solves += answer.solves;
-            for ((_, i, ..), found) in asks[start..end].iter().zip(&answer.answers) {
-                if *found == Some(false) {
-                    Rc::make_mut(&mut s.covered).insert((f, *i));
-                    facts.insert(f);
+            ranges.push((f, start..end));
+            start = end;
+        }
+        let per_fact: Vec<(A, Vec<Vec<(GroundAtom, bool)>>)> = ranges
+            .iter()
+            .map(|(f, range)| {
+                let questions = asks[range.clone()]
+                    .iter()
+                    .map(|(_, _, (g, p), decided)| {
+                        std::iter::once((self.facts[*g].ground.clone(), *p))
+                            .chain(
+                                decided
+                                    .iter()
+                                    .map(|(d, q)| (self.facts[*d].ground.clone(), !*q)),
+                            )
+                            .chain(assumed.iter().cloned())
+                            .collect()
+                    })
+                    .collect();
+                (*f, questions)
+            })
+            .collect();
+        let (answers, solves) =
+            self.exists_by_fact(s, &path, &per_fact, PlanHypothesis::Holds, "coverage")?;
+        let mut facts = BTreeSet::new();
+        let mut left = 0;
+        for ((f, range), found) in ranges.iter().zip(answers) {
+            for ((_, i, ..), found) in asks[range.clone()].iter().zip(found) {
+                if found == Some(false) {
+                    s.omits = true;
+                    Rc::make_mut(&mut s.covered).insert((*f, *i));
+                    facts.insert(*f);
                     left += 1;
                 }
             }
-            start = end;
         }
         self.event(format!(
             "coverage under H at {}: {left} of {} rules covered in {} facts, {} solves",
@@ -4513,17 +5017,569 @@ impl Flow<'_> {
         steps.extend(done);
         Ok(Ok(true))
     }
+    /// Asks 41 to 43, on a real path at a fixed point of rules and the
+    /// frontier's own work: ordinary proofs over the wait cycles' value
+    /// components (41), one designated choice under H over the cycles, then
+    /// rule coverage under H for their facts (42), then formula proofs by
+    /// implied premises (43). `true` at the first progress, which goes back
+    /// to propagation; a pause, cutoff or stop is not an exhausted pass.
+    /// Existence questions per fact, each in the fact's own scope: one
+    /// batch per fact, or with `grouped_existence` (ask 45) up to 64 facts
+    /// per union encoding, a "no run" there asked again locally. Returns
+    /// each fact's answers and the solves.
+    fn exists_by_fact(
+        &mut self,
+        s: &State,
+        path: &PlanPath,
+        per_fact: &[(A, Vec<Vec<(GroundAtom, bool)>>)],
+        hypothesis: PlanHypothesis,
+        what: &str,
+    ) -> Result<(Vec<Vec<Option<bool>>>, usize)> {
+        const GROUP: usize = 64;
+        let mut out = vec![];
+        let mut solves = 0;
+        let label: &'static str = match what {
+            "coverage" => "plan_exists (coverage)",
+            _ => "plan_exists (implied)",
+        };
+        if self.options.grouped_existence {
+            for chunk in per_fact.chunks(GROUP) {
+                let groups: Vec<(Vec<GroundAtom>, Vec<Vec<(GroundAtom, bool)>>)> = chunk
+                    .iter()
+                    .map(|(f, q)| (vec![self.facts[*f].ground.clone()], q.clone()))
+                    .collect();
+                self.ask(label, s)?;
+                let (answers, local) = self
+                    .value_questions()
+                    .plan_exists_groups(path, &groups, hypothesis)?;
+                self.local_rechecks += local;
+                for a in answers {
+                    if let Some(c) = a.cutoff.clone() {
+                        self.soft(c)?;
+                    }
+                    solves += a.solves;
+                    out.push(a.answers);
+                }
+            }
+        } else {
+            for (f, questions) in per_fact {
+                self.ask(label, s)?;
+                let answer = self.value_questions().plan_exists_batch(
+                    path,
+                    std::slice::from_ref(&self.facts[*f].ground),
+                    questions,
+                    hypothesis,
+                )?;
+                if let Some(c) = answer.cutoff.clone() {
+                    self.soft(c)?;
+                }
+                solves += answer.solves;
+                out.push(answer.answers);
+            }
+        }
+        Ok((out, solves))
+    }
+    /// A fact's value on a run reaching this path (ask 45): an input's own
+    /// value, a constant of the path, or its computation evaluated; `None`
+    /// where an input is missing or the fact is open. Iterative, with an
+    /// explicit stack over facts and formula nodes, so a long chain of
+    /// computations cannot exhaust the thread's stack.
+    fn run_value(
+        &self,
+        s: &State,
+        a: A,
+        inputs: &BTreeMap<A, bool>,
+        memo: &mut BTreeMap<A, Option<bool>>,
+    ) -> Option<bool> {
+        let count = memo.len();
+        let value = self.run_value_uncounted(s, a, inputs, memo);
+        self.evaluated
+            .set(self.evaluated.get() + memo.len() - count + 1);
+        value
+    }
+    fn run_value_uncounted(
+        &self,
+        s: &State,
+        a: A,
+        inputs: &BTreeMap<A, bool>,
+        memo: &mut BTreeMap<A, Option<bool>>,
+    ) -> Option<bool> {
+        // Facts whose formulas read only valued facts are evaluated after
+        // them: an explicit post-order over the reads.
+        let leaf = |b: A, memo: &BTreeMap<A, Option<bool>>| -> Option<Option<bool>> {
+            if self.facts[b].input {
+                return Some(inputs.get(&b).copied());
+            }
+            match s.known[b] {
+                Some(Known::Constant(v)) => Some(Some(v)),
+                None => Some(None),
+                Some(Known::Computed) => memo.get(&b).copied(),
+            }
+        };
+        let mut stack = vec![(a, false)];
+        while let Some((b, expanded)) = stack.pop() {
+            if leaf(b, memo).is_some() {
+                continue;
+            }
+            let Some(f) = s.formula[b].clone() else {
+                memo.insert(b, None);
+                continue;
+            };
+            if expanded {
+                let v = formula_value(&f, |x| leaf(x, memo).flatten());
+                memo.insert(b, v);
+                continue;
+            }
+            stack.push((b, true));
+            for x in formula_reads(&f) {
+                if leaf(x, memo).is_none() {
+                    stack.push((x, false));
+                }
+            }
+        }
+        leaf(a, memo).flatten()
+    }
+    /// Charge the facts the run and correspondence walks evaluated.
+    fn charge_evaluated(&mut self) -> Result<()> {
+        let n = self.evaluated.replace(0);
+        self.work.tick(n)
+    }
+    /// The retained runs of `s` that take the arm `c = value` (ask 45): the
+    /// parent's own computation of `c` has that value on them.
+    fn runs_on(&self, s: &State, c: A, value: bool) -> Rc<Vec<RetainedRun>> {
+        if s.retained_runs.is_empty() {
+            return s.retained_runs.clone();
+        }
+        Rc::new(
+            s.retained_runs
+                .iter()
+                .filter(|(inputs, _)| {
+                    self.run_value(s, c, inputs, &mut BTreeMap::new()) == Some(value)
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+    /// Retain a run reaching this path (ask 45), from an observation.
+    fn retain_run(
+        &self,
+        s: &mut State,
+        observation: &denotate_check::Observation,
+        h: Option<bool>,
+    ) {
+        if !self.options.retained_witnesses || s.retained_runs.len() >= RETAINED_RUNS {
+            return;
+        }
+        let inputs: BTreeMap<A, bool> = observation
+            .present
+            .iter()
+            .map(|a| (a, true))
+            .chain(observation.absent.iter().map(|a| (a, false)))
+            .filter_map(|(a, v)| self.index.get(a).map(|i| (*i, v)))
+            .filter(|(i, _)| self.facts[*i].input)
+            .collect();
+        Rc::make_mut(&mut s.retained_runs).push((Rc::new(inputs), h));
+    }
+    #[inline(never)]
+    fn converge(
+        &mut self,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+    ) -> Result<std::result::Result<bool, Inconclusive>> {
+        let o = self.options;
+        if !(o.converge_before_split || o.cycle_under_hypothesis || o.implied_premises)
+            || self.trial
+            || s.paused
+            || s.rejected
+            || s.open == 0
+        {
+            return Ok(Ok(false));
+        }
+        let key = s.context_key();
+        if s.converged == Some(key) {
+            return Ok(Ok(false));
+        }
+        let cycle = self.wait_cycle(s)?;
+        if !cycle.is_empty() {
+            if o.converge_before_split {
+                match self.prove_cycle(s, steps, &cycle)? {
+                    Ok(true) => return Ok(Ok(true)),
+                    Ok(false) => {}
+                    Err(c) => return Ok(Err(c)),
+                }
+                if self.halted || s.paused {
+                    return Ok(Ok(false));
+                }
+            }
+            if o.cycle_under_hypothesis {
+                match self.settle_under_hypothesis(s, steps, Some(&cycle))? {
+                    Ok(true) => return Ok(Ok(true)),
+                    Ok(false) => {}
+                    Err(c) => return Ok(Err(c)),
+                }
+                if self.halted || s.paused {
+                    return Ok(Ok(false));
+                }
+                match self.cover_under_hypothesis(s, steps, Some(&cycle))? {
+                    Ok(true) => return Ok(Ok(true)),
+                    Ok(false) => {}
+                    Err(c) => return Ok(Err(c)),
+                }
+                if self.halted {
+                    return Ok(Ok(false));
+                }
+            }
+            if o.implied_premises {
+                match self.implied_premises(s, steps, &cycle)? {
+                    Ok(true) => return Ok(Ok(true)),
+                    Ok(false) => {}
+                    Err(c) => return Ok(Err(c)),
+                }
+                // A paused pass is not an exhausted one: it resumes.
+                if self.halted || s.paused {
+                    return Ok(Ok(false));
+                }
+            }
+        }
+        s.converged = Some(key);
+        Ok(Ok(false))
+    }
+    /// Whether a computed fact's executed value is its value in every local
+    /// interpretation (ask 43): an input, or a fact computed by its own
+    /// rules from such values, with nothing proved, chosen, joined or left
+    /// out under H on the way (`s.checked`, escapes).
+    fn corresponds(&self, s: &State, a: A, memo: &mut BTreeMap<A, bool>) -> bool {
+        let count = memo.len();
+        let ok = self.corresponds_uncounted(s, a, memo);
+        self.evaluated
+            .set(self.evaluated.get() + memo.len() - count + 1);
+        ok
+    }
+    fn corresponds_uncounted(&self, s: &State, a: A, memo: &mut BTreeMap<A, bool>) -> bool {
+        // An explicit post-order over the formulas' reads: no recursion.
+        let known = |b: A, memo: &BTreeMap<A, bool>| -> Option<bool> {
+            if self.facts[b].input {
+                return Some(true);
+            }
+            memo.get(&b).copied()
+        };
+        let mut stack = vec![(a, false)];
+        while let Some((b, expanded)) = stack.pop() {
+            if known(b, memo).is_some() {
+                continue;
+            }
+            let eligible = s.known[b] == Some(Known::Computed)
+                && !s.checked.contains(&b)
+                && self.facts[b].left_out.is_empty();
+            let Some(f) = s.formula[b].clone().filter(|_| eligible) else {
+                memo.insert(b, false);
+                continue;
+            };
+            let reads = formula_reads(&f);
+            if expanded {
+                let ok = reads.iter().all(|x| known(*x, memo) == Some(true));
+                memo.insert(b, ok);
+                continue;
+            }
+            stack.push((b, true));
+            stack.extend(
+                reads
+                    .into_iter()
+                    .filter(|x| known(*x, memo).is_none())
+                    .map(|x| (x, false)),
+            );
+        }
+        known(a, memo) == Some(true)
+    }
+    /// Ask 43: formula proofs by implied premises. A wait-cycle fact f (not
+    /// H, an event or a precedence fact, unowed) whose live rules each have
+    /// computed operands and, if partial, at most `implied_max_open` open
+    /// premises: for each partial rule and open premise, is there a run of
+    /// the path, in f's own scope without H, with the rule's operands at
+    /// their literals and that premise against its literal? None for all,
+    /// and a witness of f's scope (on the original equations as well when
+    /// precedence was substituted; totality when validating): f is computed
+    /// as the OR of its rules over their operands, equal to its rules on
+    /// every run of the path. `true` when a fact was computed.
+    #[inline(never)]
+    fn implied_premises(
+        &mut self,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+        cycle: &BTreeSet<A>,
+    ) -> Result<std::result::Result<bool, Inconclusive>> {
+        let bound = self.options.implied_max_open;
+        let (mut skipped, mut declined, mut computed) = (0, 0, 0);
+        let mut memo = BTreeMap::new();
+        // (fact, per live rule: position, signed operands, signed open premises).
+        type Rules = Vec<(usize, Vec<(A, bool)>, Vec<(A, bool)>)>;
+        let mut candidates: Vec<(A, Rules)> = vec![];
+        for &f in cycle {
+            if s.known[f].is_some()
+                || self.facts[f].input
+                || Some(f) == self.hypothesis
+                || self.facts[f].precedence
+                || self.facts[f].event
+                || s.owed.contains_key(&f)
+            {
+                continue;
+            }
+            let mut rules: Rules = vec![];
+            let (mut partial, mut over, mut refused) = (false, false, false);
+            for (i, (body, _)) in self.facts[f].rules.iter().enumerate() {
+                self.work.tick(body.len() + 1)?;
+                if s.covered.contains(&(f, i)) || self.dead(s, body) {
+                    continue;
+                }
+                let mut operands = vec![];
+                let mut open = vec![];
+                for &(b, p) in body {
+                    match s.known[b] {
+                        Some(Known::Constant(_)) => {}
+                        Some(Known::Computed) => operands.push((b, p)),
+                        None => open.push((b, p)),
+                    }
+                }
+                if !open.is_empty() {
+                    partial = true;
+                    // A self-read, a rule with nothing computed to keep, or
+                    // an erased premise that guards a declared result read.
+                    if open.iter().any(|(b, _)| *b == f)
+                        || operands.is_empty()
+                        || operands.iter().any(|(b, _)| self.facts[*b].result)
+                    {
+                        refused = true;
+                    }
+                    over |= open.len() > bound;
+                }
+                // The executed operands must be the interpretation's values.
+                if operands
+                    .iter()
+                    .any(|(b, _)| !self.corresponds(s, *b, &mut memo))
+                {
+                    refused = true;
+                }
+                rules.push((i, operands, open));
+            }
+            if !partial {
+                continue;
+            }
+            if over {
+                skipped += 1;
+                continue;
+            }
+            if refused {
+                declined += 1;
+                continue;
+            }
+            self.charge_evaluated()?;
+            candidates.push((f, rules));
+        }
+        self.charge_evaluated()?;
+        if candidates.is_empty() {
+            if skipped + declined > 0 {
+                self.event(format!(
+                    "implied premises at {}: 0 asked, {skipped} skipped over {bound} open premises, {declined} declined",
+                    self.path_label(s)
+                ));
+            }
+            return Ok(Ok(false));
+        }
+        // A pause comes before the counterexample questions are asked, never
+        // between asking them and using their answers.
+        if self.swept() {
+            s.paused = true;
+            return Ok(Ok(false));
+        }
+        let path = self.path(s)?;
+        let assumed = self.literals(&s.assumed);
+        // The counterexample questions of every candidate, each in its own
+        // fact's scope (grouped with ask 45).
+        let per_fact: Vec<(A, Vec<Vec<(GroundAtom, bool)>>)> = candidates
+            .iter()
+            .map(|(f, rules)| {
+                let questions = rules
+                    .iter()
+                    .flat_map(|(_, operands, open)| open.iter().map(move |o| (operands, *o)))
+                    .map(|(operands, (o, p))| {
+                        operands
+                            .iter()
+                            .map(|(b, q)| (self.facts[*b].ground.clone(), *q))
+                            .chain(std::iter::once((self.facts[o].ground.clone(), !p)))
+                            .chain(assumed.iter().cloned())
+                            .collect()
+                    })
+                    .collect();
+                (*f, questions)
+            })
+            .collect();
+        let asked = per_fact.len();
+        let (answers, _) =
+            self.exists_by_fact(s, &path, &per_fact, PlanHypothesis::Omitted, "implied")?;
+        let mut installed = false;
+        for ((f, rules), answers) in candidates.into_iter().zip(answers) {
+            let scope = vec![self.facts[f].ground.clone()];
+            let scope = scope.as_slice();
+            if !answers.iter().all(|a| *a == Some(false)) {
+                continue;
+            }
+            // No counterexample: f's scope must still have a run at all.
+            self.ask("plan_exists (implied witness)", s)?;
+            let witness = self.value_questions().plan_exists(
+                &path,
+                scope,
+                &assumed,
+                PlanHypothesis::Omitted,
+            )?;
+            if !matches!(witness, Search::Exists(_)) {
+                if let Search::Inconclusive(c) = witness {
+                    self.soft(c)?;
+                }
+                continue;
+            }
+            if self.values.is_some() {
+                self.ask("plan_exists (implied witness, original)", s)?;
+                let original = self.questions().plan_exists(
+                    &path,
+                    scope,
+                    &assumed,
+                    PlanHypothesis::Omitted,
+                )?;
+                if !matches!(original, Search::Exists(_)) {
+                    if let Search::Inconclusive(c) = original {
+                        self.soft(c)?;
+                    }
+                    continue;
+                }
+            }
+            if self.options.validate_lowering {
+                let entry = Forced {
+                    key: vec![f],
+                    targets: scope.to_vec(),
+                    literals: vec![],
+                    direct_only: false,
+                };
+                let Some(checked) =
+                    self.confirm(s, &path, &assumed, &[entry], &mut [Duration::ZERO; 4])?
+                else {
+                    return Ok(Ok(false));
+                };
+                if checked.iter().any(|c| c.is_err()) {
+                    continue;
+                }
+            }
+            self.install_implied(s, steps, f, &rules);
+            computed += 1;
+            installed = true;
+        }
+        self.event(format!(
+            "implied premises at {}: {asked} asked, {computed} computed, {skipped} skipped over {bound} open premises, {declined} declined",
+            self.path_label(s)
+        ));
+        Ok(Ok(installed))
+    }
+    /// Compute `f` as the OR of its live rules over their computed operands
+    /// (ask 43), with the implied premises of each rule recorded.
+    #[inline(never)]
+    fn install_implied(
+        &self,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+        f: A,
+        rules: &[(usize, Vec<(A, bool)>, Vec<(A, bool)>)],
+    ) {
+        let mut terms = vec![];
+        let mut alternatives = vec![];
+        let mut formula = vec![];
+        let mut reads = BTreeMap::new();
+        let mut prerequisites = BTreeSet::new();
+        // Folding constants out of the formula does not remove their
+        // ordering dependencies. In particular a true event must fire
+        // before a decided alternative can consume its result.
+        for (i, (body, _)) in self.facts[f].rules.iter().enumerate() {
+            if !s.covered.contains(&(f, i)) && self.dead(s, body) {
+                prerequisites.extend(eliminating_constants(s, body));
+            }
+        }
+        for (i, operands, _) in rules {
+            prerequisites.extend(constants(s, &self.facts[f].rules[*i].0));
+            let mut body = operands.clone();
+            body.sort_by_key(|(b, _)| (self.facts[*b].input, self.facts[*b].result));
+            let mut conjunction = vec![];
+            let mut conj = vec![];
+            for (b, p) in &body {
+                if !self.facts[*b].input {
+                    prerequisites.insert(*b);
+                }
+                let read = *reads.entry(*b).or_insert_with(|| {
+                    terms.push(Term::Read(self.facts[*b].key.clone()));
+                    terms.len() - 1
+                });
+                conjunction.push(if *p {
+                    read
+                } else {
+                    terms.push(Term::Not(read));
+                    terms.len() - 1
+                });
+                let r = Rc::new(F::Read(*b));
+                conj.push(if *p { r } else { Rc::new(F::Not(r)) });
+            }
+            terms.push(Term::And(conjunction));
+            alternatives.push(terms.len() - 1);
+            formula.push(Rc::new(F::And(conj)));
+        }
+        terms.push(Term::Or(alternatives));
+        let root = terms.len() - 1;
+        let expression = Expression { nodes: terms, root };
+        let implied = rules
+            .iter()
+            .filter(|(_, _, open)| !open.is_empty())
+            .map(|(i, _, open)| {
+                (
+                    self.sources[self.facts[f].rules[*i].1].clone(),
+                    open.iter()
+                        .map(|(o, p)| (self.facts[*o].key.clone(), *p))
+                        .collect(),
+                )
+            })
+            .collect();
+        s.known[f] = Some(Known::Computed);
+        s.formula[f] = Some(Rc::new(F::Or(formula)));
+        s.order.push(f);
+        s.open -= 1;
+        s.settled_by[0] += 1;
+        // Its whole equation is compared on accepted runs, and its rejected
+        // inputs are checked against H at the leaf.
+        s.checked.insert(f);
+        s.omits = true;
+        steps.push(Step::Compute {
+            fact: self.facts[f].key.clone(),
+            expression: expression.clone(),
+            prerequisites: self.keys(&prerequisites),
+            definition: expression,
+            sources: rules
+                .iter()
+                .map(|(i, ..)| self.sources[self.facts[f].rules[*i].1].clone())
+                .collect(),
+            covered: BTreeSet::new(),
+            implied,
+        });
+    }
     fn settle_under_hypothesis(
         &mut self,
         s: &mut State,
         steps: &mut Vec<Step>,
+        cycle: Option<&BTreeSet<A>>,
     ) -> Result<std::result::Result<bool, Inconclusive>> {
         let Some(h) = self.hypothesis.filter(|_| !self.rejected(s)) else {
             return Ok(Ok(false));
         };
         // Only designated facts of a frontier knot may be chosen, also on a
         // downstream turn; the others follow their rules once it is cut.
-        let frontier = self.frontier_facts(s)?;
+        // At a converged state (ask 42), the wait cycles' designated facts
+        // too.
+        let mut frontier = self.frontier_facts(s)?;
+        frontier.extend(cycle.into_iter().flatten().copied());
         let open: Vec<A> = frontier
             .into_iter()
             .filter(|a| {
@@ -4840,6 +5896,17 @@ impl Flow<'_> {
             w.incompatible,
             self.full_trials
         ));
+        let o = self.options;
+        if o.grouped_existence || o.reuse_cycle_and_probes || o.retained_witnesses {
+            self.event(format!(
+                "cheaper questions: {} facts asked again in their own scope, {} wait cycles and {} probe answers reused, {} B2 candidates and {} acceptance questions answered by retained witnesses",
+                self.local_rechecks,
+                self.reuses[0],
+                self.reuses[1],
+                self.retained_hits[0],
+                self.retained_hits[1]
+            ));
+        }
     }
     fn call(&mut self, question: &'static str) -> Result<()> {
         self.last = question;
@@ -4989,6 +6056,28 @@ impl Flow<'_> {
         // they are not proposed again.
         if s.shown_varying.0 != s.outcomes.len() {
             s.shown_varying = (s.outcomes.len(), BTreeSet::new());
+        }
+        // Ask 45: two retained runs reaching this path that compute a candidate
+        // differently show it varies.
+        if self.options.retained_witnesses && s.retained_runs.len() > 1 {
+            let mut shown = vec![];
+            for &c in &candidates {
+                let mut seen = [false, false];
+                for (inputs, _) in s.retained_runs.iter() {
+                    if let Some(v) = self.run_value(s, c, inputs, &mut BTreeMap::new()) {
+                        seen[v as usize] = true;
+                    }
+                }
+                if seen == [true, true] {
+                    shown.push(c);
+                }
+            }
+            self.charge_evaluated()?;
+            self.retained_hits[0] += shown
+                .iter()
+                .filter(|c| !s.shown_varying.1.contains(c))
+                .count();
+            s.shown_varying.1.extend(shown);
         }
         let asked: Vec<A> = candidates
             .iter()
@@ -5265,7 +6354,7 @@ impl Flow<'_> {
                 // ranked as usual, without it, before any probe.
                 if ranking.peel == Some(c) {
                     let scored = std::mem::replace(&mut ranking.scored, Scored::empty());
-                    ranking = self.ordered(s, scored.without(c), false)?;
+                    ranking = self.retry_peel(s, scored, c)?;
                     next = 0;
                 }
                 continue;
@@ -5555,6 +6644,8 @@ impl Flow<'_> {
             let mut trials = vec![];
             for value in [true, false] {
                 let mut t = s.clone();
+                t.retained_runs = self.runs_on(s, c, value);
+                self.charge_evaluated()?;
                 self.apply_outcome(&mut t, c, value)?;
                 t.outcomes.push((c, value));
                 t.failed.clear();
@@ -5600,7 +6691,7 @@ impl Flow<'_> {
                 0 => {
                     if ranking.peel == Some(c) {
                         let scored = std::mem::replace(&mut ranking.scored, Scored::empty());
-                        ranking = self.ordered(s, scored.without(c), false)?;
+                        ranking = self.retry_peel(s, scored, c)?;
                         next = 0;
                     }
                     continue;
@@ -5623,11 +6714,21 @@ impl Flow<'_> {
     /// `peel`: a candidate whose rules-only trial settles at least 90% of
     /// the open facts on one arm comes first, without ranking probes (C8).
     fn ranked(&mut self, s: &State, peel: bool) -> Result<Ranking> {
-        let scored = self.scored(s)?;
+        let scored = self.scored(s, peel && self.options.first_peel)?;
         self.ordered(s, scored, peel)
     }
+    /// A failed first peel can leave untried candidates on the shortlist.
+    /// Finish scoring before B1 looks up their rules-only gains.
+    fn retry_peel(&mut self, s: &State, mut scored: Scored, failed: A) -> Result<Ranking> {
+        if scored.rules.len() < scored.candidates.len() {
+            scored = self.scored(s, false)?;
+        }
+        let ranking = self.ordered(s, scored.without(failed), false)?;
+        self.turn_gains = ranking.order.iter().map(|(c, g, _)| (*c, *g)).collect();
+        Ok(ranking)
+    }
     /// The shortlist of this turn and its rules-only trials.
-    fn scored(&mut self, s: &State) -> Result<Scored> {
+    fn scored(&mut self, s: &State, stop_at_peel: bool) -> Result<Scored> {
         let started = Instant::now();
         // The parent's frontier knots, live self-loops included: a split is
         // ranked first by the frontier facts it settles in each arm.
@@ -5895,6 +6996,12 @@ impl Flow<'_> {
                 );
                 scored.push((std::cmp::Reverse(key), order, c, gains));
             }
+            // An experiment (`first_peel`): the first candidate in listing
+            // order whose trial qualifies as a peel ends the trials, so it
+            // is the peel taken; a later candidate could rank before it.
+            if stop_at_peel && gains.iter().any(|g| *g >= s.open - s.open / 10) {
+                break;
+            }
         }
         scored.sort();
         self.trials.1 += started.elapsed();
@@ -6013,16 +7120,29 @@ impl Flow<'_> {
         if n == 0 || frontier.is_empty() {
             return Ok(Probes::default());
         }
+        // Ask 44: the targets are the wait cycles' facts by their readers
+        // there, where most of what a split buys lies; the frontier's
+        // without a wait cycle.
+        let cycle = if self.options.cycle_probes {
+            self.wait_cycle(s)?
+        } else {
+            BTreeSet::new()
+        };
+        let pool = if cycle.is_empty() { frontier } else { &cycle };
         let mut weight = BTreeMap::<A, usize>::new();
-        for &a in frontier {
-            for (body, _) in &self.facts[a].rules {
-                if self.dead(s, body) {
+        for &a in pool {
+            for (n, (body, _)) in self.facts[a].rules.iter().enumerate() {
+                if self.dead(s, body) || s.covered.contains(&(a, n)) {
                     continue;
                 }
                 let read: BTreeSet<A> = body
                     .iter()
                     .map(|(b, _)| *b)
-                    .filter(|b| frontier.contains(b) && !self.facts[*b].precedence)
+                    .filter(|b| {
+                        pool.contains(b)
+                            && !self.facts[*b].precedence
+                            && (cycle.is_empty() || Some(*b) != self.hypothesis)
+                    })
                     .collect();
                 for b in read {
                     *weight.entry(b).or_default() += 1;
@@ -6038,8 +7158,10 @@ impl Flow<'_> {
         }
         let key = (self.path_facts(s), s.context_key());
         let probed = &candidates[..n];
-        if let Some((at, context, results)) = &self.probed {
-            if (at, context) == (&key.0, &key.1) && results.iter().map(|(c, _)| c).eq(probed) {
+        if let Some((at, context, targets, results)) = &self.probed {
+            if (at, context, targets) == (&key.0, &key.1, &heavy)
+                && results.iter().map(|(c, _)| c).eq(probed)
+            {
                 return Ok(Probes {
                     total,
                     results: results.clone(),
@@ -6068,35 +7190,69 @@ impl Flow<'_> {
                     *slot = Some(settled);
                     continue;
                 }
-                let targets: Vec<GroundAtom> = open
-                    .iter()
-                    .map(|(_, a)| self.facts[*a].ground.clone())
-                    .collect();
-                let path = self.path(&t)?;
-                self.ask("plan_forced (ranking)", &t)?;
-                match self
-                    .value_questions()
-                    .with_work_pool(self.options.ranking_probe_work)
-                    .plan_forced(
-                        &path,
-                        &[],
-                        &self.literals(&t.assumed),
-                        PlanHypothesis::Omitted,
-                        &targets,
-                    )? {
-                    PathForced::Forced(f) => {
-                        let forced: BTreeSet<&GroundAtom> = f.iter().map(|(a, _)| a).collect();
-                        let gained: usize = open
+                // Ask 45: the same question asked before gives its answer
+                // again; the gain is counted with the current weights.
+                let probe: ProbeKey = (
+                    c,
+                    value,
+                    t.outcomes.clone(),
+                    t.assumed.clone(),
+                    t.guarded.len(),
+                    open.iter().map(|(_, a)| *a).collect(),
+                );
+                let known = self
+                    .options
+                    .reuse_cycle_and_probes
+                    .then(|| self.probe_answers.get(&probe).cloned())
+                    .flatten();
+                let answer: Option<Option<BTreeSet<A>>> = match known {
+                    Some(answer) => {
+                        self.reuses[1] += 1;
+                        Some(answer)
+                    }
+                    None => {
+                        let targets: Vec<GroundAtom> = open
                             .iter()
-                            .filter(|(_, a)| forced.contains(&self.facts[*a].ground))
-                            .map(|(w, _)| w)
-                            .sum();
-                        *slot = Some(settled + gained);
+                            .map(|(_, a)| self.facts[*a].ground.clone())
+                            .collect();
+                        let path = self.path(&t)?;
+                        self.ask("plan_forced (ranking)", &t)?;
+                        let found = match self
+                            .value_questions()
+                            .with_work_pool(self.options.ranking_probe_work)
+                            .plan_forced(
+                                &path,
+                                &[],
+                                &self.literals(&t.assumed),
+                                PlanHypothesis::Omitted,
+                                &targets,
+                            )? {
+                            PathForced::Forced(f) => {
+                                let forced: BTreeSet<A> = f
+                                    .iter()
+                                    .filter_map(|(a, _)| self.index.get(a).copied())
+                                    .collect();
+                                Some(Some(forced))
+                            }
+                            PathForced::Empty => Some(None),
+                            PathForced::Inconclusive(cause) => {
+                                self.soft(cause)?;
+                                None
+                            }
+                        };
+                        if let (true, Some(found)) = (self.options.reuse_cycle_and_probes, &found) {
+                            self.probe_answers.insert(probe, found.clone());
+                        }
+                        found
                     }
-                    PathForced::Empty => {}
-                    PathForced::Inconclusive(cause) => {
-                        self.soft(cause)?;
-                    }
+                };
+                if let Some(Some(forced)) = answer {
+                    let gained: usize = open
+                        .iter()
+                        .filter(|(_, a)| forced.contains(a))
+                        .map(|(w, _)| w)
+                        .sum();
+                    *slot = Some(settled + gained);
                 }
             }
             results.push((c, resolved));
@@ -6110,12 +7266,17 @@ impl Flow<'_> {
             })
             .collect();
         self.event(format!(
-            "ranking probes at {} over {} heavy frontier facts of weight {total}: {}",
+            "ranking probes at {} over {} heavy {} facts of weight {total}: {}",
             self.path_label(s),
             heavy.len(),
+            if cycle.is_empty() {
+                "frontier"
+            } else {
+                "cycle"
+            },
             shown.join(", ")
         ));
-        self.probed = Some((key.0, key.1, results.clone()));
+        self.probed = Some((key.0, key.1, heavy, results.clone()));
         Ok(Probes { total, results })
     }
     /// The arm `c = value` of this path, propagated; `None` if no permitted
@@ -6127,6 +7288,8 @@ impl Flow<'_> {
         value: bool,
     ) -> Result<std::result::Result<Option<Arm>, Inconclusive>> {
         let mut state = s.clone();
+        state.retained_runs = self.runs_on(s, c, value);
+        self.charge_evaluated()?;
         self.apply_outcome(&mut state, c, value)?;
         state.outcomes.push((c, value));
         state.failed.clear();
@@ -7114,6 +8277,11 @@ impl Flow<'_> {
             .collect();
         let mut ordered: Vec<A> = joined.iter().copied().collect();
         ordered.sort_by_key(|a| position.get(a).copied().unwrap_or(usize::MAX));
+        // An omission on an arm reaches the continuation's leaves too.
+        s.omits |= arms
+            .iter()
+            .flatten()
+            .any(|a| a.state.omits || !a.state.covered.is_empty());
         for (i, arm) in arms.iter().enumerate() {
             let Some(arm) = arm else { continue };
             let needed_steps = needed[i].take().unwrap_or_default();
@@ -7247,6 +8415,86 @@ impl Flow<'_> {
         Ok(())
     }
 }
+/// The facts a formula reads, conditions included (ask 45), without
+/// recursion.
+fn formula_reads(f: &Rc<F>) -> Vec<A> {
+    let mut reads = vec![];
+    let mut pending = vec![f.clone()];
+    let mut seen = BTreeSet::new();
+    while let Some(f) = pending.pop() {
+        if !seen.insert(Rc::as_ptr(&f)) {
+            continue;
+        }
+        match &*f {
+            F::Const(_) => {}
+            F::Read(b) => reads.push(*b),
+            F::Not(x) => pending.push(x.clone()),
+            F::And(xs) | F::Or(xs) => pending.extend(xs.iter().cloned()),
+            F::If(b, t, e) => {
+                reads.push(*b);
+                pending.push(t.clone());
+                pending.push(e.clone());
+            }
+        }
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    reads
+}
+/// A formula's three-valued value given its reads' values (ask 45),
+/// evaluated bottom-up with an explicit stack.
+fn formula_value(f: &Rc<F>, mut read: impl FnMut(A) -> Option<bool>) -> Option<bool> {
+    let mut done: BTreeMap<*const F, Option<bool>> = BTreeMap::new();
+    let mut stack = vec![(f.clone(), false)];
+    while let Some((g, expanded)) = stack.pop() {
+        let key = Rc::as_ptr(&g);
+        if done.contains_key(&key) {
+            continue;
+        }
+        let children: Vec<Rc<F>> = match &*g {
+            F::Const(_) | F::Read(_) => vec![],
+            F::Not(x) => vec![x.clone()],
+            F::And(xs) | F::Or(xs) => xs.clone(),
+            F::If(_, t, e) => vec![t.clone(), e.clone()],
+        };
+        if !expanded && children.iter().any(|c| !done.contains_key(&Rc::as_ptr(c))) {
+            stack.push((g.clone(), true));
+            stack.extend(children.into_iter().map(|c| (c, false)));
+            continue;
+        }
+        let value = |c: &Rc<F>| done[&Rc::as_ptr(c)];
+        let v = match &*g {
+            F::Const(v) => Some(*v),
+            F::Read(b) => read(*b),
+            F::Not(x) => value(x).map(|v| !v),
+            F::And(xs) => {
+                if xs.iter().any(|x| value(x) == Some(false)) {
+                    Some(false)
+                } else if xs.iter().all(|x| value(x) == Some(true)) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            F::Or(xs) => {
+                if xs.iter().any(|x| value(x) == Some(true)) {
+                    Some(true)
+                } else if xs.iter().all(|x| value(x) == Some(false)) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            F::If(b, t, e) => match read(*b) {
+                Some(true) => value(t),
+                Some(false) => value(e),
+                None => None,
+            },
+        };
+        done.insert(key, v);
+    }
+    done[&Rc::as_ptr(f)]
+}
 /// A deterministic hash of an implied input set, for counting how many
 /// trial arms share it (FNV-1a); a match is confirmed on the full set.
 fn set_hash(set: &[(A, bool)]) -> u64 {
@@ -7378,6 +8626,12 @@ struct Discovered {
     scope: BTreeSet<A>,
     varies: BTreeSet<A>,
     agreed: BTreeMap<A, bool>,
+}
+fn eliminating_constants<'a>(s: &'a State, body: &'a [(A, bool)]) -> impl Iterator<Item = A> + 'a {
+    body.iter().filter_map(|(b, p)| match s.known[*b] {
+        Some(Known::Constant(v)) if v != *p => Some(s.input_source.get(b).copied().unwrap_or(*b)),
+        _ => None,
+    })
 }
 fn constants(s: &State, body: &[(A, bool)]) -> BTreeSet<A> {
     body.iter()
@@ -7644,6 +8898,7 @@ mod tests {
         };
         let mut reads = vec![];
         reads_of(&f, &mut reads, &mut work).unwrap();
+        assert_eq!(formula_reads(&f), vec![0, 1]);
         assert_eq!(reads.iter().filter(|&&r| r == 1).count(), 1);
         assert!(reads.contains(&0));
         work.work = limits.max_work;

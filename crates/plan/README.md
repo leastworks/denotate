@@ -227,7 +227,7 @@ is introduced.
 
 `denotate_plan::completion::Planner` builds one plan for the whole program under a
 completion verification ([plan 010 design](../../docs/decisions.md)). It emits JSON
-**v8**; the stable planner and its export keep their contract.
+**v10**; the stable planner and its export keep their contract.
 
 ```sh
 just plan-den fixtures/execution-plan-completion --verification checks
@@ -381,6 +381,57 @@ retained definition on every run; a proof's mismatch is held until the run's
 outcome only if it disappears without the tainted values.
 `Engine::plan_exists_batch` answers many existence questions on one path
 over one encoding, each question's literals as assumptions.
+
+**Converging on the wait cycles (asks 41 to 44).** The wait cycles are every
+cyclic component of the live wait graph (precedence facts included, escape
+self-edges and dead or covered rules absent); in practice one large SCC. On a
+real path, once rules and the frontier's own work settle nothing, four steps
+come before the split choice, and any progress returns to propagation:
+ordinary proofs over the value components that meet the wait cycles, batched
+as ask 33's (`converge_before_split`); one designated choice under H over the
+wait cycles as well as the frontier, then 39(b)'s coverage for every
+wait-cycle fact, remembered per branch by rule shape (`cycle_under_hypothesis`);
+and formula proofs (`implied_premises`). A formula proof computes a wait-cycle
+fact whose partial rules each have computed operands and at most
+`implied_max_open` open premises (more is skipped and reported): when no run of
+the path, in the fact's own scope without H, has a rule's operands at their
+literals with an open premise against its literal, the fact is the OR of its
+rules over their operands. A positive witness of the scope is required (on the
+original equations too when precedence was substituted, and totality when
+validating), operands must be values the local interpretation shares (no
+proved, joined or omitted values on their way), and an erased premise may not
+guard a declared result. The compute step lists the implied premises per rule
+(`implied`), the fact's whole equation is compared on accepted runs, and the
+leaf's rejected inputs are checked against H. Ranking probes target the wait
+cycles' facts by their readers there (`cycle_probes`). The library keeps these
+off by default; `plan-den` turns them on, each with a `--no-` switch, and
+`--implied-max-open N` sets the bound.
+
+**Cheaper questions (ask 45).** Each has an off switch and gives the answers
+of the plain question. `grouped_existence`: coverage and formula-proof
+questions of up to 64 facts share one union encoding
+(`Engine::plan_exists_groups`); a union model answers a fact's question, and a
+"no run" there is asked again in the fact's own scope. `batch_frontier_forcing`:
+the frontier's forcing is batched as ask 33's. `reuse_cycle_and_probes`: the
+wait cycles are computed once per unchanged state, and a ranking probe's
+answer is reused for the same selector, value, outcomes, choices, carried
+choices and targets, its gain counted with the current weights.
+`retained_witnesses`: input assignments known to reach the path (from acceptance
+answers and from discovery models found on it, `Engine::discovery_values`)
+are retained per path, filtered at each split by the parent's own computation of
+the selector and dropped at a choice under H; two of them computing a B2
+candidate differently show it varies, and one with H = v answers "can H be
+v". The end-of-build event "cheaper questions" counts what each saved. The run
+and correspondence walks are iterative, so long chains of computations do not
+exhaust the stack. An experiment, `first_peel` (`--first-peel`, off by
+default), stops the rules-only trials at the first candidate in listing order
+that qualifies as a peel and takes it: fewer trials, possibly a different
+split.
+
+**Rejected terminals.** At a rejected terminal where H is already settled on
+the path, no permitted input reaching it may have H settled true by the plan
+(a constant, its computation, or an input H); otherwise the build reports
+`ContradictoryRejection` with that input instead of exporting.
 
 **Constants reach computed facts.** A split outcome or a fix can make a fact
 that was already computed constant on its path. Its computed readers are then
@@ -546,11 +597,12 @@ to read a field belongs to the lowering's availability rules.
 scan uses remaining resources after planning. A skipped or incomplete scan is
 reported in the events and preserves the verdict.
 
-**Export (v9).** One tree of blocks, and `leftOut`: the rules left out of
+**Export (v10).** One tree of blocks, and `leftOut`: the rules left out of
 designated facts' definitions (ask 39a). A block holds steps and an end:
 
 - `compute`: the fact's expression over its prerequisites and the inputs, and its
-  original rules (`definition`), which those values decide;
+  retained `definition`, which those values decide. The `covered` and `implied` fields
+  identify omitted rules and the signed premises proved redundant per rule.
 - `settle`: a value proved for every run reaching the step, under the path or
   under H, with its prerequisites (branch outcomes and earlier choices);
 - `join`: the arm for the computed value of `on`, then the listed facts for the

@@ -20,7 +20,7 @@ covering every crate in `crates/`.
 
 Experimental plain Boolean execution plans: `just plan-den ROOT --verification NAME
 [--output RELATION]`; see [the plan API](crates/plan/README.md). This exports a stable (v4,
-with `--output`) or completion (v8, whole program, no `--output`) plan under the
+with `--output`) or completion (v10, whole program, no `--output`) plan under the
 verification's input contract; it does not run the program. A completion plan settles
 every derived fact on each path that a proven rejection does not end.
 `just plan-completion-example` runs the completion reference interpreter on a small example.
