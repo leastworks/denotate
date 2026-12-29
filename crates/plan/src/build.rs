@@ -157,6 +157,14 @@ pub struct Options {
     /// Ask 43: the open premises a partial rule may have; facts over it are
     /// skipped and reported.
     pub implied_max_open: usize,
+    /// Ask 41: the wait cycles' proofs, coverage and formula proofs are
+    /// asked once per distinct frontier; a state whose frontier facts are
+    /// those of the last pass on its path makes only the choice under H
+    /// over the cycles. A skipped pass runs in full before the path stops.
+    pub converge_once_per_frontier: bool,
+    /// Ask 43: within a branch context, reuse conclusive refusals of a
+    /// formula proof while the fact's live rules keep their shape.
+    pub implied_shape_memory: bool,
     /// Completion plans (ask 44): ranking probes target the wait cycles'
     /// facts by their readers in the cycles, not the frontier's.
     pub cycle_probes: bool,
@@ -258,6 +266,8 @@ impl Default for Options {
             cycle_under_hypothesis: false,
             implied_premises: false,
             implied_max_open: 3,
+            converge_once_per_frontier: false,
+            implied_shape_memory: false,
             cycle_probes: false,
             grouped_existence: false,
             batch_frontier_forcing: false,

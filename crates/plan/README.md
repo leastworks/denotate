@@ -403,9 +403,18 @@ proved, joined or omitted values on their way), and an erased premise may not
 guard a declared result. The compute step lists the implied premises per rule
 (`implied`), the fact's whole equation is compared on accepted runs, and the
 leaf's rejected inputs are checked against H. Ranking probes target the wait
-cycles' facts by their readers there (`cycle_probes`). The library keeps these
-off by default; `plan-den` turns them on, each with a `--no-` switch, and
-`--implied-max-open N` sets the bound.
+cycles' facts by their readers there (`cycle_probes`). Two memos keep the pass
+from repeating itself (`converge_once_per_frontier`, `implied_shape_memory`).
+The cycles' proofs, coverage and formula proofs are asked once per distinct
+frontier: a state whose frontier facts equal those of the last full pass on its
+path (a peel's other arm, say) makes only the choice under H. A deferred pass
+runs in full before a block or a split limit. A pass that makes progress,
+pauses or hits a question limit cannot defer the next frontier. Within a
+branch context, a conclusive refusal of a formula proof is reused while the
+fact's live rules keep their shape. A cutoff during the proof, including its
+witness or totality checks, leaves it eligible for retry. The library
+keeps these off by default; `plan-den` turns them on, each with a `--no-`
+switch, and `--implied-max-open N` sets the bound.
 
 **Cheaper questions (ask 45).** Each has an off switch and gives the answers
 of the plain question. `grouped_existence`: coverage and formula-proof

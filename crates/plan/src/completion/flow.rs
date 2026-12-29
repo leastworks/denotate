@@ -700,6 +700,15 @@ struct State {
     /// The path context in which the converging work (asks 41 to 43) last
     /// found nothing: not asked again until the state changes.
     converged: Option<Context>,
+    /// Ask 41: the frontier facts of the last full convergence pass on this
+    /// path, inherited by its arms. Cleared on progress, pause or cutoff.
+    frontier_seen: Option<Rc<BTreeSet<A>>>,
+    /// The last convergence pass skipped the cycle's proofs, coverage and
+    /// formula proofs for an unchanged frontier: a full pass is due before
+    /// the path stops.
+    frontier_skipped: bool,
+    /// Ask 43: conclusive refusals by branch context, fact and rule shape.
+    implied_tried: Rc<BTreeSet<ImpliedShape>>,
     /// Ask 45: permitted input assignments known to reach this path, each
     /// with H's value where an acceptance question witnessed it.
     retained_runs: Rc<Vec<RetainedRun>>,
@@ -869,6 +878,12 @@ type CycleDiscovery = ((usize, usize), BTreeSet<A>, Option<Discovered>);
 /// A coverage attempt (ask 42): the branch context, the fact, and each live
 /// rule's position with its signed residual body.
 type CoverageShape = ((usize, usize), A, Vec<(usize, Vec<(A, bool)>)>);
+/// A formula proof's live rules (ask 43): per rule, its position, signed
+/// computed operands and signed open premises.
+type ImpliedRules = Vec<(usize, Vec<(A, bool)>, Vec<(A, bool)>)>;
+/// A formula proof asked (ask 43), by branch context, fact and rule shape
+/// (the rules with their operands and open premises sorted).
+type ImpliedShape = ((usize, usize), A, ImpliedRules);
 /// Forced components whose checks share one union question (ask 30).
 const BATCH: usize = 64;
 /// Scopes per batched forcing question of the wait-cycle pass (ask 41).
@@ -974,6 +989,9 @@ struct Flow<'e> {
     joins: BTreeMap<A, usize>,
     /// A confirmed lowering violation stopped the build.
     halted: bool,
+    /// Reset at the start of convergence. An optional question can run
+    /// out of work without interrupting the rest of the pass.
+    pass_cut_off: bool,
     /// The last shortlist: frontier premises, and candidates before the cap.
     shortlist: (usize, usize),
     /// A shortlist in the current path context dropped a split candidate.
@@ -1380,6 +1398,7 @@ impl Planner<'_> {
             full_trials: 0,
             joins: BTreeMap::new(),
             halted: false,
+            pass_cut_off: false,
             shortlist: (0, 0),
             truncated: false,
             turn_gains: vec![],
@@ -1558,6 +1577,9 @@ impl Flow<'_> {
             coverage_tried: Rc::new(BTreeSet::new()),
             omits: false,
             converged: None,
+            frontier_seen: None,
+            frontier_skipped: false,
+            implied_tried: Rc::new(BTreeSet::new()),
             retained_runs: Rc::new(vec![]),
             attempted: BTreeMap::new(),
             refusals: vec![],
@@ -2031,6 +2053,18 @@ impl Flow<'_> {
                 }
             }
             let Some(split) = chosen else {
+                // Ask 41: a convergence pass deferred for an unchanged
+                // frontier runs in full before the path stops.
+                if s.frontier_skipped && !self.halted {
+                    s.frontier_skipped = false;
+                    s.frontier_seen = None;
+                    s.converged = None;
+                    self.event(format!(
+                        "convergence at {}: the deferred pass is asked before the path stops",
+                        self.path_label(&s)
+                    ));
+                    continue;
+                }
                 match limit {
                     // Limit stops are summarized once per resource.
                     Some(reason) => self.limited(&s, reason),
@@ -2621,7 +2655,7 @@ impl Flow<'_> {
     /// A diagnostic question's cutoff, and the invocation's stop when its
     /// limit is the invocation's own.
     fn unanswered(
-        &self,
+        &mut self,
         question: &'static str,
         cause: Inconclusive,
     ) -> (&'static str, Inconclusive, Option<CheckError>) {
@@ -2763,7 +2797,8 @@ impl Flow<'_> {
     }
     /// A cutoff of an optional question leaves it open; the invocation's own
     /// deadline stops the build.
-    fn soft(&self, cause: Inconclusive) -> Result<Inconclusive> {
+    fn soft(&mut self, cause: Inconclusive) -> Result<Inconclusive> {
+        self.pass_cut_off = true;
         if self.invocation_over() {
             return Err(CheckError::deadline(
                 "plan construction",
@@ -5199,7 +5234,57 @@ impl Flow<'_> {
         if s.converged == Some(key) {
             return Ok(Ok(false));
         }
+        self.pass_cut_off = false;
+        let result = self.converge_pass(s, steps, key)?;
+        // A soft cutoff ends this turn, but cannot defer work in a new
+        // context. Keep any outstanding deferred pass due before a stop.
+        if self.pass_cut_off {
+            s.frontier_seen = None;
+        }
+        // A pass that settled something or paused is asked again in full.
+        if s.converged != Some(key) {
+            s.frontier_seen = None;
+            s.frontier_skipped = false;
+        }
+        Ok(result)
+    }
+    #[inline(never)]
+    fn converge_pass(
+        &mut self,
+        s: &mut State,
+        steps: &mut Vec<Step>,
+        key: Context,
+    ) -> Result<std::result::Result<bool, Inconclusive>> {
+        let o = self.options;
         let cycle = self.wait_cycle(s)?;
+        // Ask 41: on the frontier of the last full pass on this path (a
+        // peel's other arm, say), only the choice under H is made. The
+        // frontier is compared fact by fact; a skip settles nothing.
+        s.frontier_skipped = false;
+        if !cycle.is_empty() && o.converge_once_per_frontier {
+            let frontier = self.frontier_facts(s)?;
+            if s.frontier_seen.as_deref() == Some(&frontier) {
+                s.frontier_skipped = true;
+                self.event(format!(
+                    "convergence at {}: frontier of {} facts unchanged, the cycle's proofs, coverage and formula proofs deferred",
+                    self.path_label(s),
+                    frontier.len()
+                ));
+                if o.cycle_under_hypothesis {
+                    match self.settle_under_hypothesis(s, steps, Some(&cycle))? {
+                        Ok(true) => return Ok(Ok(true)),
+                        Ok(false) => {}
+                        Err(c) => return Ok(Err(c)),
+                    }
+                    if self.halted || s.paused {
+                        return Ok(Ok(false));
+                    }
+                }
+                s.converged = Some(key);
+                return Ok(Ok(false));
+            }
+            s.frontier_seen = Some(Rc::new(frontier));
+        }
         if !cycle.is_empty() {
             if o.converge_before_split {
                 match self.prove_cycle(s, steps, &cycle)? {
@@ -5309,11 +5394,11 @@ impl Flow<'_> {
         cycle: &BTreeSet<A>,
     ) -> Result<std::result::Result<bool, Inconclusive>> {
         let bound = self.options.implied_max_open;
-        let (mut skipped, mut declined, mut computed) = (0, 0, 0);
+        let memory = self.options.implied_shape_memory;
+        let context = s.context();
+        let (mut skipped, mut declined, mut remembered, mut computed) = (0, 0, 0, 0);
         let mut memo = BTreeMap::new();
-        // (fact, per live rule: position, signed operands, signed open premises).
-        type Rules = Vec<(usize, Vec<(A, bool)>, Vec<(A, bool)>)>;
-        let mut candidates: Vec<(A, Rules)> = vec![];
+        let mut candidates: Vec<(A, ImpliedRules, Option<ImpliedShape>)> = vec![];
         for &f in cycle {
             if s.known[f].is_some()
                 || self.facts[f].input
@@ -5324,7 +5409,7 @@ impl Flow<'_> {
             {
                 continue;
             }
-            let mut rules: Rules = vec![];
+            let mut rules: ImpliedRules = vec![];
             let (mut partial, mut over, mut refused) = (false, false, false);
             for (i, (body, _)) in self.facts[f].rules.iter().enumerate() {
                 self.work.tick(body.len() + 1)?;
@@ -5352,13 +5437,6 @@ impl Flow<'_> {
                     }
                     over |= open.len() > bound;
                 }
-                // The executed operands must be the interpretation's values.
-                if operands
-                    .iter()
-                    .any(|(b, _)| !self.corresponds(s, *b, &mut memo))
-                {
-                    refused = true;
-                }
                 rules.push((i, operands, open));
             }
             if !partial {
@@ -5372,14 +5450,29 @@ impl Flow<'_> {
                 declined += 1;
                 continue;
             }
+            // Within a branch context, a shape already asked has its answer.
+            let key = memory.then(|| implied_shape(context, f, &rules));
+            if key.as_ref().is_some_and(|k| s.implied_tried.contains(k)) {
+                remembered += 1;
+                continue;
+            }
+            // The executed operands must be the interpretation's values.
+            let shared = rules
+                .iter()
+                .flat_map(|(_, operands, _)| operands)
+                .all(|(b, _)| self.corresponds(s, *b, &mut memo));
             self.charge_evaluated()?;
-            candidates.push((f, rules));
+            if !shared {
+                declined += 1;
+                continue;
+            }
+            candidates.push((f, rules, key));
         }
         self.charge_evaluated()?;
         if candidates.is_empty() {
-            if skipped + declined > 0 {
+            if skipped + declined + remembered > 0 {
                 self.event(format!(
-                    "implied premises at {}: 0 asked, {skipped} skipped over {bound} open premises, {declined} declined",
+                    "implied premises at {}: 0 asked, {skipped} skipped over {bound} open premises, {declined} declined, {remembered} remembered",
                     self.path_label(s)
                 ));
             }
@@ -5397,7 +5490,7 @@ impl Flow<'_> {
         // fact's scope (grouped with ask 45).
         let per_fact: Vec<(A, Vec<Vec<(GroundAtom, bool)>>)> = candidates
             .iter()
-            .map(|(f, rules)| {
+            .map(|(f, rules, _)| {
                 let questions = rules
                     .iter()
                     .flat_map(|(_, operands, open)| open.iter().map(move |o| (operands, *o)))
@@ -5417,12 +5510,24 @@ impl Flow<'_> {
         let (answers, _) =
             self.exists_by_fact(s, &path, &per_fact, PlanHypothesis::Omitted, "implied")?;
         let mut installed = false;
-        for ((f, rules), answers) in candidates.into_iter().zip(answers) {
-            let scope = vec![self.facts[f].ground.clone()];
-            let scope = scope.as_slice();
-            if !answers.iter().all(|a| *a == Some(false)) {
+        for ((f, rules, key), answers) in candidates.into_iter().zip(answers) {
+            // Only a conclusive refusal needs remembering. A successful
+            // proof leaves the candidate set. With no counterexample, the
+            // witness and totality checks can still run out of work.
+            let remember = |s: &mut State| {
+                if let Some(key) = key {
+                    Rc::make_mut(&mut s.implied_tried).insert(key);
+                }
+            };
+            if answers.iter().any(Option::is_none) {
                 continue;
             }
+            if answers.contains(&Some(true)) {
+                remember(s);
+                continue;
+            }
+            let scope = vec![self.facts[f].ground.clone()];
+            let scope = scope.as_slice();
             // No counterexample: f's scope must still have a run at all.
             self.ask("plan_exists (implied witness)", s)?;
             let witness = self.value_questions().plan_exists(
@@ -5434,6 +5539,8 @@ impl Flow<'_> {
             if !matches!(witness, Search::Exists(_)) {
                 if let Search::Inconclusive(c) = witness {
                     self.soft(c)?;
+                } else if matches!(witness, Search::None) {
+                    remember(s);
                 }
                 continue;
             }
@@ -5448,6 +5555,8 @@ impl Flow<'_> {
                 if !matches!(original, Search::Exists(_)) {
                     if let Search::Inconclusive(c) = original {
                         self.soft(c)?;
+                    } else if matches!(original, Search::None) {
+                        remember(s);
                     }
                     continue;
                 }
@@ -5473,7 +5582,7 @@ impl Flow<'_> {
             installed = true;
         }
         self.event(format!(
-            "implied premises at {}: {asked} asked, {computed} computed, {skipped} skipped over {bound} open premises, {declined} declined",
+            "implied premises at {}: {asked} asked, {computed} computed, {skipped} skipped over {bound} open premises, {declined} declined, {remembered} remembered",
             self.path_label(s)
         ));
         Ok(Ok(installed))
@@ -8414,6 +8523,21 @@ impl Flow<'_> {
         });
         Ok(())
     }
+}
+/// The memo key of a formula proof (ask 43): its rules with their
+/// operands and open premises sorted.
+fn implied_shape(context: (usize, usize), f: A, rules: &ImpliedRules) -> ImpliedShape {
+    let mut shape: ImpliedRules = rules
+        .iter()
+        .map(|(i, operands, open)| {
+            let (mut operands, mut open) = (operands.clone(), open.clone());
+            operands.sort();
+            open.sort();
+            (*i, operands, open)
+        })
+        .collect();
+    shape.sort();
+    (context, f, shape)
 }
 /// The facts a formula reads, conditions included (ask 45), without
 /// recursion.

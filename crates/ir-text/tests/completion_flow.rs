@@ -5344,6 +5344,8 @@ fn a_cycle_choice_must_not_export_a_contradictory_rejected_terminal() {
         converge_before_split: true,
         cycle_under_hypothesis: true,
         implied_premises: true,
+        converge_once_per_frontier: true,
+        implied_shape_memory: true,
         cycle_probes: true,
         grouped_existence: true,
         batch_frontier_forcing: true,

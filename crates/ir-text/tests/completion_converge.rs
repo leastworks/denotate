@@ -1,4 +1,4 @@
-//! Plan 010 Batch 8 controls (asks 41 to 44): converging on the wait cycles
+//! Plan 010 Batch 8 controls (asks 41 to 45): converging on the wait cycles
 //! before a split. Each new behaviour is compared with its switch off, and
 //! every permitted assignment replays in both execution orders.
 mod layer_one;
@@ -457,4 +457,195 @@ fn long_acyclic_chains_are_walked_without_recursion() {
         );
         assert!(matches!(build, Build::Ready(_)), "{depth}: {events:#?}");
     }
+}
+
+/// A knot m/n that t's true arm leaves as it was: on it, m and n form a
+/// loop with two models and the path stops.
+const UNCHANGED_FRONTIER: &str = "input u(); input y();
+     relation t(); t() :- u();
+     relation m(); relation n();
+     m() :- t(), !n(); n() :- !m();
+     relation d(); d() :- m(), y();
+     verification v { semantics: completion; assumptions: []; obligations: []; }";
+
+#[test]
+fn an_unchanged_frontier_defers_the_cycle_pass_until_the_path_stops() {
+    // Ask 41's gate: t = true keeps the root's frontier, so the arm skips
+    // the cycle's proofs, coverage and formula proofs. Before the arm is
+    // blocked, the deferred pass runs in full. The outcome is the same
+    // with the gate off.
+    let p = loaded(UNCHANGED_FRONTIER);
+    let converging = Options {
+        converge_before_split: true,
+        cycle_under_hypothesis: true,
+        implied_premises: true,
+        implied_shape_memory: true,
+        ..Options::default()
+    };
+    let outcome = |build: &Build| match build {
+        Build::Problems(problems) => problems
+            .iter()
+            .map(|q| match q {
+                Problem::ProcessingAmbiguous {
+                    path, differing, ..
+                } => {
+                    format!("{path:?} {differing:?}")
+                }
+                other => panic!("{other:#?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("{other:#?}"),
+    };
+    let (build, events) = built_with_events(
+        &p,
+        &Options {
+            converge_once_per_frontier: true,
+            ..converging.clone()
+        },
+    );
+    let skipped = position(
+        &events,
+        "convergence at [t = true]: frontier of 2 facts unchanged",
+    )
+    .unwrap_or_else(|| panic!("{events:#?}"));
+    let deferred = position(
+        &events,
+        "convergence at [t = true]: the deferred pass is asked",
+    )
+    .unwrap_or_else(|| panic!("{events:#?}"));
+    let asked = events
+        .iter()
+        .rposition(|e| e.starts_with("implied premises at [t = true]"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    let blocked = position(&events, "blocked [t = true]").unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(
+        skipped < deferred && deferred < asked && asked < blocked,
+        "{events:#?}"
+    );
+    let gated = outcome(&build);
+    let (build, events) = built_with_events(&p, &converging);
+    assert!(
+        position(&events, "convergence at ").is_none(),
+        "{events:#?}"
+    );
+    assert_eq!(outcome(&build), gated);
+}
+
+/// Two implied cycles: f's formula proof holds, g's has a counterexample.
+const TWO_IMPLIED_CYCLES: &str = "input x(); input w(); input y();
+     input x2(); input w2(); input y2();
+     relation a(); a() :- x();
+     relation f(); f() :- a(), !o();
+     relation o(); o() :- !a(), w(); o() :- !a(), k();
+     relation k(); k() :- f(), y();
+     relation a2(); a2() :- x2();
+     relation g(); g() :- a2(), !o2();
+     relation o2(); o2() :- w2(); o2() :- !a2(), k2();
+     relation k2(); k2() :- g(), y2();
+     verification v { semantics: completion; assumptions: []; obligations: []; }";
+
+#[test]
+fn formula_proofs_remember_their_shapes_within_a_branch() {
+    // Ask 43's memory: f is computed on the first pass, which settles k and
+    // o and asks again. g's rules have the same shapes and g is remembered;
+    // without the memory it is asked again. The splits and plans agree.
+    let p = loaded(TWO_IMPLIED_CYCLES);
+    let options = |memory| Options {
+        implied_premises: true,
+        implied_shape_memory: memory,
+        ..Options::default()
+    };
+    let passes = |events: &[String]| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e.starts_with("implied premises at []: "))
+            .cloned()
+            .collect()
+    };
+    let (build, events) = built_with_events(&p, &options(false));
+    let asked = passes(&events);
+    assert_eq!(asked.len(), 2, "{events:#?}");
+    assert!(asked[0].contains(" 1 computed"), "{events:#?}");
+    assert!(
+        asked[1].starts_with("implied premises at []: 3 asked, 0 computed"),
+        "{events:#?}"
+    );
+    let plain = ready_plan(&p, build, &events);
+    let (build, events) = built_with_events(&p, &options(true));
+    let remembered = passes(&events);
+    assert_eq!(remembered.len(), 2, "{events:#?}");
+    assert_eq!(remembered[0], asked[0]);
+    assert!(
+        remembered[1].starts_with("implied premises at []: 0 asked")
+            && remembered[1].ends_with(" 3 remembered"),
+        "{events:#?}"
+    );
+    let memo = ready_plan(&p, build, &events);
+    assert_eq!(memo.root(), plain.root());
+    assert_eq!(validate_all(&p, &memo), validate_all(&p, &plain));
+}
+
+#[test]
+fn a_cut_off_pass_does_not_defer_the_next_frontier() {
+    let p = loaded(UNCHANGED_FRONTIER);
+    let (_, events) = built_with_events(
+        &p,
+        &Options {
+            implied_premises: true,
+            converge_once_per_frontier: true,
+            // Too little for the implication question. The split by rules
+            // alone still reaches the arm with the same two frontier facts.
+            question_work: Some(1),
+            max_split_depth: 1,
+            ..Options::default()
+        },
+    );
+    assert!(
+        position(&events, "implied premises at []: 1 asked").is_some(),
+        "{events:#?}"
+    );
+    assert!(
+        position(&events, "implied premises at [t = true]").is_some(),
+        "{events:#?}"
+    );
+    assert!(
+        position(&events, "convergence at [t = true]: frontier").is_none(),
+        "{events:#?}"
+    );
+}
+
+#[test]
+fn a_formula_whose_totality_was_cut_off_is_asked_again() {
+    // Both implications hold. Checking totality of g's larger cone takes
+    // more work than f's. After f is installed, g still needs its check.
+    let mut program = TWO_IMPLIED_CYCLES.to_owned();
+    let mut extra = String::new();
+    for i in 0..12 {
+        program.insert_str(0, &format!("input v{i}(); "));
+        extra.push_str(&format!(", v{i}()"));
+    }
+    let p = loaded(&program.replace("o2() :- w2();", &format!("o2() :- !a2(), w2(){extra};")));
+    let (_, events) = built_with_events(
+        &p,
+        &Options {
+            implied_premises: true,
+            implied_shape_memory: true,
+            validate_lowering: true,
+            question_work: Some(3000),
+            max_split_depth: 0,
+            sweep_questions: None,
+            ..Options::default()
+        },
+    );
+    assert!(
+        position(&events, "implied premises at []: 6 asked, 1 computed").is_some(),
+        "{events:#?}"
+    );
+    assert!(
+        events.iter().any(
+            |e| e.starts_with("implied premises at []: 1 asked, 0 computed")
+                && e.ends_with("2 remembered")
+        ),
+        "{events:#?}"
+    );
 }
